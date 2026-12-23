@@ -356,3 +356,277 @@ test "SimFs ENOSPC and short writes during commit poison the engine" {
     }
     assert short_failures >= 1
 }
+
+test "SimFs EINTR mask: engine raw IO helpers retry and commit stays durable" {
+    let p1a = ft_page(71)
+    let p2a = ft_page(72)
+    let p1b = ft_page(81)
+    let p2b = ft_page(82)
+    let ok = provide { std.sim.SimDisk } {
+        let committed = provide { std.sys.SimFs } {
+            try {
+                let e = Engine.open("/eintr.db")?
+                let t1 = e.begin_write(.Snapshot)?
+                t1.write(1, p1a.view_of())?
+                t1.write(2, p2a.view_of())?
+                match e.commit(move t1)? {
+                    .Committed { txid } => assert txid == 1,
+                    .Conflict => assert false,
+                }
+                let t2 = e.begin_write(.Snapshot)?
+                t2.write(1, p1b.view_of())?
+                t2.write(2, p2b.view_of())?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, eintr_mask: std.u64.MAX })
+                match e.commit(move t2)? {
+                    .Committed { txid } => assert txid == 2,
+                    .Conflict => assert false,
+                }
+                assert !e.is_poisoned()
+                let r = e.begin_read()?
+                assert r.read(e, 1)? == p1b
+                assert r.read(e, 2)? == p2b
+                e.end_read(move r)
+                Engine.close(move e)
+                true
+            } catch { err => fail err }
+        }
+        assert committed
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        std.sim.Disk.crash(5)
+        let recovered = provide { std.sys.SimFs } {
+            try {
+                let e2 = Engine.open("/eintr.db")?
+                assert e2.latest_txid() == 2
+                let r = e2.begin_read()?
+                let g1 = r.read(e2, 1)?
+                let g2 = r.read(e2, 2)?
+                e2.end_read(move r)
+                let good = g1 == p1b && g2 == p2b
+                Engine.close(move e2)
+                good
+            } catch { err => fail err }
+        }
+        recovered
+    }
+    assert ok
+}
+
+test "SimFs subsector tear: failed-sync crash keeps commits atomic across seeds" {
+    let p1a = ft_page(91)
+    let p2a = ft_page(92)
+    let p1b = ft_page(101)
+    let p2b = ft_page(102)
+    let failures: u64 = 0
+    let k: u64 = 1
+    while k <= 12 {
+        let hit = provide { std.sim.SimDisk } {
+            let faulted = provide { std.sys.SimFs } {
+                try {
+                    let e = Engine.open("/tear-eio.db")?
+                    let t1 = e.begin_write(.Snapshot)?
+                    t1.write(1, p1a.view_of())?
+                    t1.write(2, p2a.view_of())?
+                    match e.commit(move t1)? {
+                        .Committed { txid } => assert txid == 1,
+                        .Conflict => assert false,
+                    }
+                    let t2 = e.begin_write(.Snapshot)?
+                    t2.write(1, p1b.view_of())?
+                    t2.write(2, p2b.view_of())?
+                    std.sim.Disk.faults(std.sim.SimFsFaults {
+                        eio_at: k,
+                        space: 0,
+                        subsector_tear: true,
+                        drop_dirty_on_sync_eio: false,
+                    })
+                    let res: Result<CommitOutcome, Error> = try {
+                        .Ok(e.commit(move t2)?)
+                    } catch { err => .Err(err) }
+                    match res {
+                        .Ok(outcome) => {
+                            match outcome {
+                                .Committed { txid } => assert txid == 2,
+                                .Conflict => assert false,
+                            }
+                            Engine.close(move e)
+                            false
+                        },
+                        .Err(err) => {
+                            match err {
+                                Error.Io => {},
+                                _ => fail Error.Sql { msg: "expected Error.Io from tear fault" },
+                            }
+                            assert e.is_poisoned()
+                            Engine.close(move e)
+                            true
+                        },
+                    }
+                } catch { err => fail err }
+            };
+            if faulted {
+                std.sim.Disk.crash(k)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let recovered = provide { std.sys.SimFs } {
+                    try {
+                        let e2 = Engine.open("/tear-eio.db")?
+                        let r = e2.begin_read()?
+                        let g1 = r.read(e2, 1)?
+                        let g2 = r.read(e2, 2)?
+                        e2.end_read(move r)
+                        let txid = e2.latest_txid()
+                        let good = (txid == 1 && g1 == p1a && g2 == p2a)
+                            || (txid == 2 && g1 == p1b && g2 == p2b)
+                        Engine.close(move e2)
+                        good
+                    } catch { err => fail err }
+                }
+                assert recovered
+            }
+            faulted
+        };
+        if hit { failures += 1 }
+        k += 1
+    }
+    assert failures >= 1
+}
+
+test "SimFs read faults fail reads cleanly and leave committed state recoverable" {
+    let p1 = ft_page(111)
+    let p2 = ft_page(112)
+    let hits: u64 = 0
+    let k: u64 = 1
+    while k <= 20 {
+        let hit = provide { std.sim.SimDisk } {
+            let prepared = provide { std.sys.SimFs } {
+                try {
+                    let e = Engine.open("/readfault.db")?
+                    let tx = e.begin_write(.Snapshot)?
+                    tx.write(1, p1.view_of())?
+                    tx.write(2, p2.view_of())?
+                    match e.commit(move tx)? {
+                        .Committed { txid } => assert txid == 1,
+                        .Conflict => assert false,
+                    }
+                    Engine.close(move e)
+                    true
+                } catch { err => fail err }
+            }
+            assert prepared
+            let faulted = provide { std.sys.SimFs } {
+                try {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: k })
+                    let saw = false
+                    let open_res: Result<Engine, Error> = try {
+                        .Ok(Engine.open("/readfault.db")?)
+                    } catch { err => .Err(err) }
+                    match open_res {
+                        .Ok(e) => {
+                            let r = e.begin_read()?
+                            let read_res: Result<Vec<u8>, Error> = try {
+                                .Ok(r.read(e, 1)?)
+                            } catch { err => .Err(err) }
+                            e.end_read(move r)
+                            match read_res {
+                                .Ok(got) => {
+                                    assert got == p1
+                                    Engine.close(move e)
+                                },
+                                .Err(err) => match err {
+                                    Error.Io => {
+                                        saw = true
+                                        Engine.close(move e)
+                                    },
+                                    err => {
+                                        Engine.close(move e)
+                                        fail err
+                                    },
+                                },
+                            }
+                        },
+                        .Err(err) => match err {
+                            Error.Io => { saw = true },
+                            err => fail err,
+                        },
+                    }
+                    saw
+                } catch { err => fail err }
+            };
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let recovered = provide { std.sys.SimFs } {
+                try {
+                    let e2 = Engine.open("/readfault.db")?
+                    let r = e2.begin_read()?
+                    let g1 = r.read(e2, 1)?
+                    let g2 = r.read(e2, 2)?
+                    e2.end_read(move r)
+                    let good = g1 == p1 && g2 == p2
+                    Engine.close(move e2)
+                    good
+                } catch { err => fail err }
+            }
+            assert recovered
+            faulted
+        };
+        if hit { hits += 1 }
+        k += 1
+    }
+    assert hits >= 2
+}
+
+test "SimFs metadata EIO during open fails cleanly and leaves database usable" {
+    let p1 = ft_page(121)
+    let hits: u64 = 0
+    let k: u64 = 1
+    while k <= 32 {
+        let hit = provide { std.sim.SimDisk } {
+            let prepared = provide { std.sys.SimFs } {
+                try {
+                    let e = Engine.open("/metafault.db")?
+                    let tx = e.begin_write(.Snapshot)?
+                    tx.write(1, p1.view_of())?
+                    match e.commit(move tx)? {
+                        .Committed { txid } => assert txid == 1,
+                        .Conflict => assert false,
+                    }
+                    Engine.close(move e)
+                    true
+                } catch { err => fail err }
+            }
+            assert prepared
+            let faulted = provide { std.sys.SimFs } {
+                try {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: k })
+                    let res: Result<bool, Error> = try {
+                        let e = Engine.open("/metafault.db")?
+                        Engine.close(move e)
+                        .Ok(false)
+                    } catch {
+                        Error.Io => .Ok(true),
+                        err => .Err(err),
+                    }
+                    match res {
+                        .Ok(v) => v,
+                        .Err(err) => fail err,
+                    }
+                } catch { err => fail err }
+            };
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let recovered = provide { std.sys.SimFs } {
+                try {
+                    let e2 = Engine.open("/metafault.db")?
+                    let r = e2.begin_read()?
+                    let g1 = r.read(e2, 1)?
+                    e2.end_read(move r)
+                    let good = g1 == p1
+                    Engine.close(move e2)
+                    good
+                } catch { err => fail err }
+            }
+            assert recovered
+            faulted
+        };
+        if hit { hits += 1 }
+        k += 1
+    }
+    assert hits >= 1
+}

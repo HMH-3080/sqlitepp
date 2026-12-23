@@ -197,3 +197,89 @@ test "crash injection over MemFs: partial checkpoint, stale WAL tail and torn he
         Engine.close(move e5)
     }
 }
+
+test "main-file checksum sidecar detects corrupted checkpointed pages" {
+    provide { std.sys.MemFs } {
+        let path = "/checksum.db"
+        let sum_path = "$path-sum"
+        let p1 = cr_page(51)
+        let p2 = cr_page(52)
+
+        let e = Engine.open(path)?
+        let tx = e.begin_write(.Snapshot)?
+        tx.write(1, p1.view_of())?
+        tx.write(2, p2.view_of())?
+        match e.commit(move tx)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        match e.checkpoint()? {
+            .Done { txid, pages } => {
+                assert txid == 1
+                assert pages == 3
+            },
+            .Busy => assert false,
+        }
+        Engine.close(move e)
+
+        // Header 24 bytes + one CRC per page.
+        assert std.sys.Fs.stat(sum_path)?.len == 24 + 3 * 4
+
+        // A clean reopen passes and pages match the checkpoint.
+        let e_ok = Engine.open(path)?
+        let r_ok = e_ok.begin_read()?
+        assert r_ok.read(e_ok, 1)? == p1
+        assert r_ok.read(e_ok, 2)? == p2
+        e_ok.end_read(move r_ok)
+        Engine.close(move e_ok)
+
+        // Corrupt one byte inside main page 1 while the sidecar still matches
+        // the WAL base: open must fail Corrupt.
+        let raw = std.sys.Fs.read(path)?
+        let raw_b = std.bytes.Bytes.from_vec(move raw)
+        raw_b.set(PAGE_SIZE + 10, 0xaa)
+        std.sys.Fs.write(path, raw_b.into_vec())?
+        let detected: bool = try {
+            let _ = Engine.open(path)?
+            false
+        } catch {
+            Error.Corrupt => true,
+            err => fail err,
+        }
+        assert detected
+
+        // A torn/short sidecar (crash while writing it) is ignored rather than
+        // falsely rejecting an otherwise recoverable WAL.
+        let short = std.bytes.Bytes.zeroed(10)
+        std.sys.Fs.write(sum_path, short.into_vec())?
+        let e_short = Engine.open(path)?
+        let r_short = e_short.begin_read()?
+        assert r_short.read(e_short, 1)?[PAGE_SIZE - 1] == 51
+        e_short.end_read(move r_short)
+        Engine.close(move e_short)
+
+        // Restoring the checked page bytes makes open+validation pass again.
+        let fixed_main = cr_main(p1, p2)
+        std.sys.Fs.write(path, fixed_main)?
+        // Write a clean matching sidecar by opening and checkpointing once; the
+        // short sidecar is ignored on open, then checkpoint rewrites it.
+        let e_fix = Engine.open(path)?
+        let tx_fix = e_fix.begin_write(.Snapshot)?
+        tx_fix.write(1, p1.view_of())?
+        match e_fix.commit(move tx_fix)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+        match e_fix.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+        Engine.close(move e_fix)
+        assert std.sys.Fs.stat(sum_path)?.len == 24 + 3 * 4
+        let e_final = Engine.open(path)?
+        let r_final = e_final.begin_read()?
+        assert r_final.read(e_final, 1)? == p1
+        e_final.end_read(move r_final)
+        Engine.close(move e_final)
+    }
+}
