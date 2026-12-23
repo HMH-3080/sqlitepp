@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **87 tests passing**. All benchmark databases are temporary and
+findings**, **89 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -562,7 +562,11 @@ leads `disjoint`/`ranges` by ~5–6%.
 division in Sqlite++ (`SUM/COUNT` semantics), while SQLite3 returns REAL.
 Backup `.backup` copies the `<path>-sum` checksum sidecar with the main file;
 opening such a backup validates its pages (loose WAL-base matching for fresh
-WAL) and detects corruption.
+WAL) and detects corruption. `.restore` now builds the restored database in a
+temporary DB first (checkpoints it, swaps main+sum after closing the old
+engine, cleans target WAL/idx/alloc, reopens shared/non-shared mode), so an
+invalid restore script leaves the live database untouched; shared reopen also
+rejects checkpointed main-page checksum corruption.
 
 ## 9. Reproducing and extending
 

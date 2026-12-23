@@ -109,3 +109,11 @@ M4zf fresh results (`16×300×32`):
 - `batch_insert`: 12,146 tx/s (~389k rows/s, 56 conflicts) vs SQLite3 9,606 (~307k, 314k busy) → **1.26× ahead**.
 
 Also see `examples/differential_test.py` for randomized SQL differential checks against SQLite3 (seeds 1/42/7 matched 44 statements each).
+
+## 7) Differential SQL check
+
+```sh
+python3 examples/differential_test.py --seed 42 --sqlpp /tmp/sqlpp
+```
+
+Generates deterministic random rows/WHERE expressions and compares 44 SQL statements against SQLite3 (observed seeds 1/42/7 matched; AVG integer-division difference is documented and excluded). `.restore` builds into a temporary DB first, so failed restores do not drop existing tables.

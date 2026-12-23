@@ -20,6 +20,7 @@ pub struct Db {
     /// Active SQL-session transaction started by `BEGIN` (separate from
     /// explicit `SqlTx` handles returned by `Db.begin_tx`).
     priv session: Option<WriteTx>
+    priv shared: bool
 }
 
 pub struct SqlTx {
@@ -30,16 +31,16 @@ pub struct SqlTx {
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let engine = Engine.open(path)?
-    Db { engine, path: path.clone(), session: .None }
+    Db { engine, path: path.clone(), session: .None, shared: false }
 }
 
 pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let engine = Engine.open_shared(path)?
-    Db { engine, path: path.clone(), session: .None }
+    Db { engine, path: path.clone(), session: .None, shared: true }
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs } {
-    let Db { engine, path, session } = db
+    let Db { engine, path, session, shared: _ } = db
     let _ = path
     let e = engine
     match session {
@@ -356,20 +357,74 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs } fails
             b.to_str()?
         } catch { std.Malformed { .. } => fail Error.Sql { msg: "restore file is not valid SQL or a Sqlite++ backup" } }
     }
-    let names = Db.table_names(mut db)?
-    let i: u64 = 0
-    while i < names.len() {
-        let sql: str = "DROP TABLE ${names[i]}"
-        let res: Result<ExecResult, Error> = try {
-            .Ok(db.exec(sql)?)
-        } catch { err => .Err(err) }
-        match res {
-            .Ok(_) => {},
-            .Err(err) => fail err,
+
+    // Build the restored database in a temporary file first; if the script
+    // fails, the live database is untouched (atomic SQL-level restore).
+    let pid = std.os.current_pid()
+    let tmp_path = "${open_path}.restore-${pid}"
+    let cleanup_files: Vec<str> = [
+        tmp_path.clone(), "${tmp_path}-wal", "${tmp_path}-lock", "${tmp_path}-snaps",
+        "${tmp_path}-sum", "${tmp_path}-idx", "${tmp_path}-alloc",
+    ]
+    for f in cleanup_files { try { if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)? } } catch { std.sys.IoError { .. } => fail Error.Io } }
+
+    let tmp_db = Db.open(tmp_path)?
+    let populate: Result<(), Error> = try {
+        let _ = tmp_db.exec_script(script)?
+        match Db.checkpoint(mut tmp_db)? {
+            .Done { .. } => {},
+            .Busy => fail Error.Sql { msg: "restore checkpoint busy" },
         }
-        i += 1
+        .Ok(())
+    } catch { err => .Err(err) }
+    Db.close(move tmp_db)
+    match populate {
+        .Ok(_) => {},
+        .Err(err) => {
+            for f in cleanup_files {
+                let cleaned: bool = try {
+                    if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)?; true } else { true }
+                } catch { std.sys.IoError { .. } => false }
+                let _ = cleaned
+            }
+            fail err
+        },
     }
-    let _ = db.exec_script(script)?
+
+    // Swap the materialized temp database into place, then reopen through the
+    // same shared/non-shared mode as before.
+    let tmp_sum: str = "${tmp_path}-sum"
+    let dst_sum: str = "${open_path}-sum"
+    Engine.close_in_place(mut db.engine)
+    let remove_sides: Vec<str> = ["${open_path}-wal", "${open_path}-idx", "${open_path}-alloc"]
+    for f in remove_sides {
+        try {
+            if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)? }
+        } catch { std.sys.IoError { .. } => fail Error.Io }
+    }
+    try {
+        let _ = std.sys.Fs.copy_file(tmp_path, open_path)?
+        if std.sys.Fs.exists(tmp_sum)? {
+            let _ = std.sys.Fs.copy_file(tmp_sum, dst_sum)?
+        }
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    let fresh: Result<Engine, Error> = try {
+        if db.shared {
+            .Ok(Engine.open_shared(open_path)?)
+        } else {
+            .Ok(Engine.open(open_path)?)
+        }
+    } catch { err => .Err(err) }
+    match fresh {
+        .Ok(eng) => { db.engine = eng },
+        .Err(err) => fail err,
+    }
+    for f in cleanup_files {
+        let cleaned: bool = try {
+            if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)?; true } else { true }
+        } catch { std.sys.IoError { .. } => false }
+        let _ = cleaned
+    }
 }
 
 const DOT_HELP: str = ".help              show this help\n.tables            list table names\n.schema [TABLE]    show CREATE TABLE/INDEX statements\n.read FILE         execute SQL statements from FILE\n.dump [FILE]       SQL dump to stdout or FILE\n.backup FILE       checkpoint and write a binary backup\n.restore FILE      restore from a SQL dump or binary backup\n.checkpoint        checkpoint WAL into the main database file\n.quit / .exit      leave the shell\nSQL statements run when a line ends with ';' (multi-line accumulates).\n"

@@ -399,3 +399,35 @@ test "shared engines recover from corrupted WAL index and missing allocator side
         Engine.close(move e3)
     }
 }
+
+test "shared checkpoint checksum detects corrupted main page on reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-cksum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let p1 = t_page(101)
+        let p2 = t_page(102)
+        let e = Engine.open_shared(path)?
+        let tx = e.begin_write(.Snapshot)?
+        tx.write(1, p1.view_of())?
+        tx.write(2, p2.view_of())?
+        let c = e.commit(move tx)?
+        assert c is .Committed
+        match e.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+        Engine.close(move e)
+        // Corrupt one byte of checkpointed main page 1; copied/updated -sum
+        // sidecar must reject the shared reopen as Corrupt.
+        let raw = std.sys.Fs.read(path)?
+        let b = std.bytes.Bytes.from_vec(move raw)
+        b.set(PAGE_SIZE + 17, 0xbe)
+        std.sys.Fs.write(path, b.into_vec())?
+        let detected: bool = try {
+            let _ = Engine.open_shared(path)?
+            false
+        } catch { Error.Corrupt => true, err => fail err }
+        assert detected
+    }
+}

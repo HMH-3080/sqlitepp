@@ -1037,6 +1037,28 @@ pub fn Engine.open_shared(path: str) -> Engine needs { std.sys.Fs } fails { Erro
     open_engine(path, true)?
 }
 
+/// Closes underlying OS descriptors without consuming the Engine value; used
+/// when the owning Db replaces/reopens its storage handle atomically.
+pub fn Engine.close_in_place(mut e: Engine) needs { std.sys.Fs } {
+    std.sys.close_quiet(std.os.from_raw(e.db_raw))
+    std.sys.close_quiet(std.os.from_raw(e.wal_raw))
+    std.sys.close_quiet(std.os.from_raw(e.sum_raw))
+    if e.shared {
+        std.sys.close_quiet(std.os.from_raw(e.lock_raw))
+        std.sys.close_quiet(std.os.from_raw(e.snaps_raw))
+        std.sys.close_quiet(std.os.from_raw(e.idx_raw))
+        std.sys.close_quiet(std.os.from_raw(e.alloc_raw))
+    }
+    e.db_raw = -1
+    e.wal_raw = -1
+    e.sum_raw = -1
+    e.lock_raw = -1
+    e.snaps_raw = -1
+    e.idx_raw = -1
+    e.alloc_raw = -1
+    e.poisoned = true
+}
+
 /// Closes all descriptors. Any open transactions must be finished first.
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     close_raw(move e)

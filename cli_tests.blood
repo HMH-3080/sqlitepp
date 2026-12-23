@@ -231,3 +231,31 @@ test "CLI .read executes SQL file and backup checksum detects corruption" {
         assert detected
     }
 }
+
+test "CLI restore is atomic on invalid SQL and preserves existing data" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-cli-atomic-restore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let bad_path = std.r#test.TempDir.join(tmp, "bad.sql")?
+        let db = Db.open(path)?
+        t_changed(db.exec("CREATE TABLE keep (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO keep VALUES (1, 'alive')")?)?
+        let bad = std.bytes.Bytes.new()
+        bad.push_str("CREATE TABLE intermediate (id INTEGER PRIMARY KEY);\nINSERT INTO keep VALUES (2, 'partial');\n")
+        bad.push_str("THIS IS NOT VALID SQL;\n")
+        std.sys.Fs.write(bad_path, bad.into_vec())?
+        let failed: bool = try {
+            let _ = ct_output(mut db, ".restore ${bad_path}")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert failed
+        // Old data/schema must be untouched and temporary restore DB cleaned.
+        let rows = ct_rows(db.exec("SELECT v FROM keep WHERE id = 1")?)?
+        assert rows.len() == 1 && ct_is_text(rows[0][0], "alive")
+        assert ct_output(mut db, ".tables")? == "keep\n"
+        let leftover = std.sys.Fs.exists("${path}.restore-${std.os.current_pid()}")?
+        assert !leftover
+        Db.close(move db)
+    }
+}
