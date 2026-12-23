@@ -210,14 +210,14 @@ multiwriter_hot: 200 tx committed by 4 workers (50 tx/worker), conflicts=0 attem
 4, 8 and 16 workers with the same per-worker transaction count and reports
 throughput + speedup relative to the 1-worker rate.
 
-Fresh observed output (`TXNS=300`):
+Fresh observed output (`TXNS=300`, M4y):
 
 ```text
-scaling_disjoint: workers=1 txns=300 committed=300 conflicts=0 attempts=300 in 6912 us (43396 tx/s, speedup=100% vs 1 worker)
-scaling_disjoint: workers=2 txns=300 committed=600 conflicts=0 attempts=600 in 13755 us (43617 tx/s, speedup=100% vs 1 worker)
-scaling_disjoint: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 29730 us (40362 tx/s, speedup=93% vs 1 worker)
-scaling_disjoint: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 86407 us (27775 tx/s, speedup=64% vs 1 worker)
-scaling_disjoint: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 263776 us (18197 tx/s, speedup=41% vs 1 worker)
+scaling_disjoint: workers=1 txns=300 committed=300 conflicts=0 attempts=300 in 5826 us (51490 tx/s, speedup=100% vs 1 worker)
+scaling_disjoint: workers=2 txns=300 committed=600 conflicts=0 attempts=600 in 10081 us (59515 tx/s, speedup=115% vs 1 worker)
+scaling_disjoint: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 23099 us (51948 tx/s, speedup=100% vs 1 worker)
+scaling_disjoint: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 72085 us (33293 tx/s, speedup=64% vs 1 worker)
+scaling_disjoint: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 240514 us (19957 tx/s, speedup=38% vs 1 worker)
 ```
 
 Observations:
@@ -357,49 +357,58 @@ layers inside each worker:
 - `exec_prepared`: `SqlTx.exec_prepared` (AST bind + SQL UPDATE execution)
 - `commit_tx`: `Db.commit_tx` (shared lock wait + refresh/validate + WAL append/sync + publish)
 
-Parent output also reports total wall time/tx/s. Fresh observed runs:
+Parent output also reports total wall time/tx/s. Fresh observed runs (after M4y: buffered header scan, adaptive spin-then-block
+lock, snapshot registry protected by the main lock instead of its own extra
+flock):
 
 ```text
 === 1 worker × 500 tx ===
-bench_profile: workers=1 txns=500 committed=500 conflicts=0 attempts=500 in 10958 us (45627 tx/s)
-  begin_tx: avg=4 us (23%)
-  exec_prepared: avg=5 us (27%)
-  commit_tx: avg=9 us (48%)
+bench_profile: workers=1 txns=500 committed=500 conflicts=0 attempts=500 in 8761 us (57064 tx/s)
+  begin_tx: avg=3 us (22%)
+  exec_prepared: avg=4 us (28%)
+  commit_tx: avg=7 us (49%)
 === 4 workers × 300 tx ===
-bench_profile: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 28797 us (41670 tx/s)
-  begin_tx: avg=7 us (8%)
-  exec_prepared: avg=5 us (6%)
-  commit_tx: avg=72 us (84%)
+bench_profile: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 25457 us (47136 tx/s)
+  begin_tx: avg=27 us (36%)
+  exec_prepared: avg=6 us (8%)
+  commit_tx: avg=42 us (55%)
 === 8 workers × 300 tx ===
-bench_profile: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 85139 us (28188 tx/s)
-  begin_tx: avg=15 us (5%)
-  exec_prepared: avg=8 us (2%)
-  commit_tx: avg=248 us (91%)
+bench_profile: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 72758 us (32985 tx/s)
+  begin_tx: avg=63 us (28%)
+  exec_prepared: avg=7 us (3%)
+  commit_tx: avg=150 us (67%)
 === 16 workers × 300 tx ===
-bench_profile: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 280270 us (17126 tx/s)
-  begin_tx: avg=88 us (9%)
-  exec_prepared: avg=12 us (1%)
-  commit_tx: avg=802 us (88%)
+bench_profile: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 248300 us (19331 tx/s)
+  begin_tx: avg=172 us (21%)
+  exec_prepared: avg=10 us (1%)
+  commit_tx: avg=613 us (76%)
 ```
 
 | Workers | tx/s (parent) | begin_tx avg | exec_prepared avg | commit_tx avg |
 |---:|---:|---:|---:|---:|
-| 1 | 45,627 | 4 µs (23%) | 5 µs (27%) | 9 µs (48%) |
-| 4 | 41,670 | 7 µs (8%) | 5 µs (6%) | 72 µs (84%) |
-| 8 | 28,188 | 15 µs (5%) | 8 µs (2%) | 248 µs (91%) |
-| 16 | 17,126 | 88 µs (9%) | 12 µs (1%) | 802 µs (88%) |
+| 1 | 57,064 | 3 µs (22%) | 4 µs (28%) | 7 µs (49%) |
+| 4 | 47,136 | 27 µs (36%) | 6 µs (8%) | 42 µs (55%) |
+| 8 | 32,985 | 63 µs (28%) | 7 µs (3%) | 150 µs (67%) |
+| 16 | 19,331 | 172 µs (21%) | 10 µs (1%) | 613 µs (76%) |
+
+Before M4y (`1×500`: 45,627 tx/s, commit 9 µs; `16×300`: 17,126 tx/s,
+commit 802 µs): single-worker throughput rose ~25%, 16-worker ~13%, and
+2-worker disjoint scaling reached 115% vs one worker; 8/16 still degrade
+because the remaining `<path>-lock` serialization/wakeup cost is cross-process
+and still dominates (`commit_tx` 55–76%).
 
 Interpretation:
-- At one worker the transaction path is short and balanced: commit ~48%,
-  begin ~23%, prepared SQL execution ~27%.
-- Adding workers leaves `exec_prepared` tiny (1–6%) while `commit_tx` grows
-  from 9 µs to **802 µs** (88–91% of transaction time), mostly waiting on the
-  shared `<path>-lock` + refresh/serialize path. `begin_tx` also grows (4→88 µs)
-  from the same lock contention.
-- This confirms the lock-free/shared-directory rewrite should target
-  **commit/begin synchronization** (WTX/WAL commit path), not SQL execution or
-  page-cache hit rate first. A file-syscall directory prototype was tried and
-  regressed; the next attempt needs an mmap/blocking-wait design.
+- At one worker the path is balanced: commit ~49%, begin ~22%, SQL execution
+  ~28%.
+- Adding workers leaves `exec_prepared` tiny (1–8%) while `commit_tx` and
+  `begin_tx` waiting grow; at 16 workers commit is 613 µs (76%) and begin
+  172 µs (21%), mostly queueing on the shared lock.
+- Buffered header scan (one ~128 KiB pread instead of per-record preads) and
+  removing the extra `<path>-snaps` flock helped absolute latency; adaptive
+  spin-handoff helps 2–4 workers but cannot remove serialization at 8–16.
+- Remaining work: eliminate serialized `<path>-lock` commit ownership via
+  mmap shared directory / blocked-wait / WAL lanes (prior file-syscall
+  prototype regressed and was reverted).
 
 ## 7. SQLite3 WAL comparison
 

@@ -210,6 +210,27 @@ priv fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { Error } {
 priv fn lock_raw(raw: i32, how: std.os.FlockMode) -> () needs { std.sys.Fs } fails { Error } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
+    // Adaptive exclusive lock: brief non-blocking spin can hand the lock off
+    // without a kernel sleep/wake cycle for very short (~10 us) critical
+    // sections; fall back to blocking flock for long waits/overload.
+    if how is .Exclusive {
+        let spins: u64 = 0
+        while spins < 32 {
+            let got: bool = try {
+                std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+                true
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => false,
+                std.sys.IoError { kind, .. } => if kind.is_interrupted() {
+                    false
+                } else {
+                    fail Error.Io
+                },
+            }
+            if got { return }
+            spins += 1
+        }
+    }
     loop {
         let again = false
         try { std.sys.Fs.lock(fd, how)? } catch {
@@ -231,6 +252,21 @@ priv fn unlock_quiet_raw(raw: i32) -> bool needs { std.sys.Fs } {
         std.sys.Fs.lock(fd, .Unlock)?
         true
     } catch { std.sys.IoError { .. } => false }
+}
+
+/// Quiet exclusive lock for release paths that cannot fail their signature.
+priv fn lock_quiet_raw(raw: i32) -> bool needs { std.sys.Fs } {
+    try {
+        lock_raw(raw, .Exclusive)?
+        true
+    } catch {
+        Error.Io => false,
+        Error.Corrupt => false,
+        Error.NotFound => false,
+        Error.StaleSnapshot => false,
+        Error.BadPageSize => false,
+        Error.Sql { .. } => false,
+    }
 }
 
 /// Best-effort cut of a failed WAL append; the next open also cuts any torn tail.
@@ -409,8 +445,8 @@ priv fn pid_alive(pid: u32) -> bool needs { std.sys.Fs } {
 /// Takes a free slot in the shared snapshot registry for `txid`, writes it
 /// under the registry lock, and answers `(slot, token)`.
 priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
-    lock_raw(e.snaps_raw, .Exclusive)?
-    defer { let _ = unlock_quiet_raw(e.snaps_raw) }
+    // Caller holds the shared main lock; all snap-registry mutations use that
+    // same lock (removing a second flock acquisition from begin/commit).
     let buf = std.bytes.Bytes.with_capacity(SNAP_FILE_SIZE)
     let got = read_into_raw(e.snaps_raw, 0, SNAP_FILE_SIZE, mut buf)?
     if got != SNAP_FILE_SIZE { fail Error.Corrupt }
@@ -454,12 +490,7 @@ priv fn snap_release(e: view Engine, slot: u64, token: u64) -> bool needs { std.
     if slot >= SNAP_SLOTS { return false }
     let fd = std.os.from_raw(e.snaps_raw)
     defer { let _ = std.os.into_raw(move fd) }
-    let locked: bool = try {
-        std.sys.Fs.lock(fd, .Exclusive)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if !locked { return false }
-    defer { let _ = unlock_quiet_raw(e.snaps_raw) }
+    // Caller holds the shared main lock.
     try {
         let cur = std.bytes.Bytes.with_capacity(SNAP_SLOT_SIZE)
         let got = std.sys.Fs.read_at(fd, slot * SNAP_SLOT_SIZE, SNAP_SLOT_SIZE, mut cur)?
@@ -480,8 +511,7 @@ priv fn snap_release(e: view Engine, slot: u64, token: u64) -> bool needs { std.
 
 /// Whether any process has an active transaction registered in `<path>-snaps`.
 priv fn snap_any_active(e: view Engine) -> bool needs { std.sys.Fs } fails { Error } {
-    lock_raw(e.snaps_raw, .Exclusive)?
-    defer { let _ = unlock_quiet_raw(e.snaps_raw) }
+    // Caller holds the shared main lock.
     let buf = std.bytes.Bytes.with_capacity(SNAP_FILE_SIZE)
     let got = read_into_raw(e.snaps_raw, 0, SNAP_FILE_SIZE, mut buf)?
     if got != SNAP_FILE_SIZE { fail Error.Corrupt }
@@ -571,6 +601,77 @@ priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64, verify_pages
         sync_raw(e.wal_raw)?
     }
     e.wal_end = committed_end
+}
+
+/// Buffered header-only WAL scan used by incremental/refresh paths: reads the
+/// WAL tail in chunks (one pread per ~128 KiB instead of one pread per record)
+/// and parses record headers in memory, skipping page payloads/CRCs. Initial
+/// open/recovery still uses `scan_wal_from(..., verify_pages: true)`.
+priv fn scan_wal_headers_buffered(mut e: Engine, start_pos: u64, wal_size: u64, truncate_tail: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    let pending: Vec<PendingPage> = []
+    let pending_txid: u64 = 0
+    let pos: u64 = start_pos
+    let committed_end: u64 = start_pos
+    let chunk_cap: u64 = 131072
+    let outer_done = false
+    while !outer_done && pos + RECORD_HEADER_SIZE <= wal_size {
+        let remaining = wal_size - pos
+        let want: u64 = if remaining < chunk_cap { remaining } else { chunk_cap }
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let got = read_into_raw(e.wal_raw, pos, want, mut buf)?
+        if got < RECORD_HEADER_SIZE { break }
+        let local: u64 = 0
+        let stop = false
+        while !stop && local + RECORD_HEADER_SIZE <= got {
+            let head: RecordHead = match decode_record_head(buf.view_range(local, local + RECORD_HEADER_SIZE)) {
+                .Some(h) => h,
+                .None => { stop = true; break },
+            }
+            if head.kind == KIND_PAGE {
+                if head.len != PAGE_SIZE.to_u32() { stop = true; break }
+                if local + RECORD_HEADER_SIZE + PAGE_SIZE > got { stop = true; break }
+                if head.txid <= e.last_txid { stop = true; break }
+                if pending.len() > 0 && pending_txid != head.txid { stop = true; break }
+                pending_txid = head.txid
+                pending.push(PendingPage { page: head.page_no, offset: pos + local + RECORD_HEADER_SIZE })
+                local += RECORD_HEADER_SIZE + PAGE_SIZE
+            } else if head.kind == KIND_COMMIT {
+                if head.len != 0 { stop = true; break }
+                let none: Vec<u8> = []
+                if !record_crc_ok(buf.view_range(local, local + RECORD_HEADER_SIZE), head, none.view_of()) {
+                    stop = true
+                    break
+                }
+                if head.txid <= e.last_txid { stop = true; break }
+                if pending.len() > 0 && pending_txid != head.txid { stop = true; break }
+                for i in 0..pending.len() {
+                    add_version(mut e.versions, pending[i].page, Version { txid: head.txid, offset: pending[i].offset })
+                }
+                e.sizes.push(SizeMark { txid: head.txid, pages: head.page_no })
+                e.last_txid = head.txid
+                e.page_count = head.page_no
+                pending.clear()
+                pending_txid = 0
+                local += RECORD_HEADER_SIZE
+                committed_end = pos + local
+            } else {
+                stop = true
+                break
+            }
+        }
+        if local == 0 { outer_done = true; break }
+        pos += local
+    }
+    if committed_end != wal_size {
+        if !truncate_tail {
+            e.wal_end = committed_end
+            return false
+        }
+        truncate_raw(e.wal_raw, committed_end)?
+        sync_raw(e.wal_raw)?
+    }
+    e.wal_end = committed_end
+    true
 }
 
 /// Initializes/reset the WAL as an empty log anchored at `db_pages` pages in
@@ -834,7 +935,9 @@ pub fn Engine.begin_read(mut e: Engine) -> ReadTx needs { std.sys.Fs } fails { E
 /// Releases a read snapshot.
 pub fn Engine.end_read(mut e: Engine, move r: ReadTx) needs { std.sys.Fs } {
     if e.shared {
+        let locked: bool = lock_quiet_raw(e.lock_raw)
         let _ = snap_release(e, r.snap_slot, r.snap_token)
+        if locked { let _ = unlock_quiet_raw(e.lock_raw) }
         return
     }
     let _ = e.active.remove(r.handle)
@@ -1152,7 +1255,9 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
 /// released.
 pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) needs { std.sys.Fs } {
     if e.shared {
+        let locked: bool = lock_quiet_raw(e.lock_raw)
         let _ = snap_release(e, tx.snap_slot, tx.snap_token)
+        if locked { let _ = unlock_quiet_raw(e.lock_raw) }
         return
     }
     let _ = e.active.remove(tx.handle)
