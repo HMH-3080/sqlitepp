@@ -1853,7 +1853,6 @@ test "SQL INNER JOIN with aliases, qualified columns, multi-join and aggregates"
         assert t_sql_fails(mut db, "SELECT u.name FROM users u JOIN missing m ON u.id = m.id")?
         assert t_sql_fails(mut db, "SELECT * FROM users JOIN depts ON users.dept_id = depts.nope")?
         assert t_sql_fails(mut db, "SELECT * FROM users u JOIN depts u ON u.id = u.id")?
-        assert t_sql_fails(mut db, "SELECT * FROM users RIGHT JOIN depts ON users.dept_id = depts.id")?
         assert t_sql_fails(mut db, "SELECT * FROM users JOIN depts ON users.dept_id = depts.id AND depts.nope = 1")?
     }
 }
@@ -1918,8 +1917,6 @@ test "SQL LEFT OUTER JOIN, CROSS JOIN and multi-condition ON" {
         // Validation errors for unsupported/malformed joins.
         assert t_sql_fails(mut db, "SELECT * FROM a CROSS JOIN b ON a.id = b.id")?
         assert t_sql_fails(mut db, "SELECT * FROM a LEFT JOIN b")?
-        assert t_sql_fails(mut db, "SELECT * FROM a RIGHT JOIN b ON a.id = b.a_id")?
-        assert t_sql_fails(mut db, "SELECT * FROM a FULL JOIN b ON a.id = b.a_id")?
         assert t_sql_fails(mut db, "SELECT * FROM a JOIN b ON a.id = b.nope")?
         assert t_sql_fails(mut db, "SELECT * FROM a JOIN b ON a.id = b.id AND b.nope = 1")?
     }
@@ -2835,5 +2832,73 @@ test "SQL aggregate expressions, GROUP BY expressions and scalar HAVING" {
         assert t_sql_fails(mut db, "SELECT AVG(tag) FROM grp")?
         assert t_sql_fails(mut db, "UPDATE grp SET amount = SUM(amount)")?
         assert t_sql_fails(mut db, "SELECT COUNT(*) FROM grp ORDER BY missing + 1")?
+    }
+}
+
+
+test "SQL RIGHT/FULL/USING/comma joins" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-joins-m7a5")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE jl (id INTEGER PRIMARY KEY, name TEXT)")?)?
+        t_changed(db.exec("INSERT INTO jl VALUES (1, 'a'), (2, 'b'), (3, 'c')")?)?
+        t_changed(db.exec("CREATE TABLE jr (id INTEGER PRIMARY KEY, lid INTEGER, note TEXT)")?)?
+        t_changed(db.exec("INSERT INTO jr VALUES (10, 1, 'x'), (20, 2, 'y'), (30, 4, 'z')")?)?
+
+        let (_, ri) = t_rows(db.exec("SELECT jl.id, jr.id FROM jl JOIN jr ON jl.id = jr.lid ORDER BY jl.id")?)?
+        assert ri.len() == 2 && t_is_int(ri[0][0], 1) && t_is_int(ri[0][1], 10) && t_is_int(ri[1][1], 20)
+        let (_, rl) = t_rows(db.exec("SELECT jl.id, jr.id FROM jl LEFT JOIN jr ON jl.id = jr.lid ORDER BY jl.id")?)?
+        assert rl.len() == 3 && t_is_int(rl[2][0], 3) && t_is_null(rl[2][1])
+        let (_, rr) = t_rows(db.exec("SELECT jl.id, jr.id FROM jl RIGHT JOIN jr ON jl.id = jr.lid ORDER BY jr.id")?)?
+        assert rr.len() == 3 && t_is_int(rr[0][1], 10) && t_is_int(rr[1][1], 20)
+        assert t_is_null(rr[2][0]) && t_is_int(rr[2][1], 30)
+        let (_, rf) = t_rows(db.exec("SELECT jl.id, jr.id FROM jl FULL OUTER JOIN jr ON jl.id = jr.lid ORDER BY COALESCE(jl.id, jr.lid)")?)?
+        assert rf.len() == 4
+        assert t_is_int(rf[0][0], 1) && t_is_int(rf[0][1], 10)
+        assert t_is_int(rf[1][0], 2) && t_is_int(rf[1][1], 20)
+        assert t_is_int(rf[2][0], 3) && t_is_null(rf[2][1])
+        assert t_is_null(rf[3][0]) && t_is_int(rf[3][1], 30)
+        let (_, rro) = t_rows(db.exec("SELECT jl.id FROM jl RIGHT OUTER JOIN jr ON jl.id = jr.lid WHERE jl.id IS NULL")?)?
+        assert rro.len() == 1 && t_is_null(rro[0][0])
+
+        // Comma joins parse as CROSS JOIN and can be filtered by WHERE.
+        t_changed(db.exec("CREATE TABLE ca (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO ca VALUES (1, 'a'), (2, 'b')")?)?
+        t_changed(db.exec("CREATE TABLE cb (id INTEGER PRIMARY KEY, w TEXT)")?)?
+        t_changed(db.exec("INSERT INTO cb VALUES (10, 'x'), (20, 'y')")?)?
+        let (_, rc) = t_rows(db.exec("SELECT ca.id, cb.id FROM ca, cb WHERE ca.id * cb.id > 11 ORDER BY ca.id, cb.id")?)?
+        assert rc.len() == 3
+        assert t_is_int(rc[0][0], 1) && t_is_int(rc[0][1], 20)
+        assert t_is_int(rc[1][0], 2) && t_is_int(rc[1][1], 10)
+        assert t_is_int(rc[2][0], 2) && t_is_int(rc[2][1], 20)
+
+        // USING merges join columns for unqualified references and SELECT *.
+        t_changed(db.exec("CREATE TABLE ua (id INTEGER PRIMARY KEY, av TEXT)")?)?
+        t_changed(db.exec("INSERT INTO ua VALUES (1, 'a1'), (2, 'a2'), (3, 'a3')")?)?
+        t_changed(db.exec("CREATE TABLE ub (id INTEGER PRIMARY KEY, bv TEXT)")?)?
+        t_changed(db.exec("INSERT INTO ub VALUES (2, 'b2'), (3, 'b3'), (4, 'b4')")?)?
+        let (_, ru) = t_rows(db.exec("SELECT id, av, bv FROM ua JOIN ub USING(id) ORDER BY id")?)?
+        assert ru.len() == 2 && t_is_int(ru[0][0], 2) && t_is_text(ru[0][1], "a2") && t_is_text(ru[0][2], "b2")
+        assert t_is_int(ru[1][0], 3) && t_is_text(ru[1][2], "b3")
+        let (cu, rstar) = t_rows(db.exec("SELECT * FROM ua JOIN ub USING(id) ORDER BY id")?)?
+        assert cu.len() == 3 && cu[0] == "id" && cu[1] == "av" && cu[2] == "bv"
+        assert rstar.len() == 2 && t_is_int(rstar[0][0], 2)
+        let (_, rul) = t_rows(db.exec("SELECT id, av, bv FROM ua LEFT JOIN ub USING(id) ORDER BY id")?)?
+        assert rul.len() == 3 && t_is_int(rul[0][0], 1) && t_is_null(rul[0][2])
+        assert t_is_int(rul[1][0], 2) && t_is_text(rul[2][2], "b3")
+        let (_, rur) = t_rows(db.exec("SELECT id, av, bv FROM ua RIGHT JOIN ub USING(id) ORDER BY id")?)?
+        assert rur.len() == 3 && t_is_int(rur[0][0], 2) && t_is_int(rur[1][0], 3)
+        assert t_is_int(rur[2][0], 4) && t_is_null(rur[2][1]) && t_is_text(rur[2][2], "b4")
+        let (_, ruf) = t_rows(db.exec("SELECT id, av, bv FROM ua FULL JOIN ub USING(id) ORDER BY COALESCE(id, 0)")?)?
+        assert ruf.len() == 4
+        assert t_is_int(ruf[0][0], 1) && t_is_null(ruf[0][2])
+        assert t_is_int(ruf[1][0], 2) && t_is_text(ruf[1][2], "b2")
+        assert t_is_int(ruf[2][0], 3) && t_is_text(ruf[2][1], "a3")
+        assert t_is_int(ruf[3][0], 4) && t_is_null(ruf[3][1])
+        assert t_sql_fails(mut db, "SELECT * FROM ua JOIN ub USING(nope)")?
+        assert t_sql_fails(mut db, "SELECT * FROM jl JOIN jr USING(name)")?
     }
 }

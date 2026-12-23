@@ -2538,8 +2538,26 @@ priv fn apply_limit(move rows: Vec<Vec<Value>>, limit: Option<Value>, offset: Op
 
 priv enum ProjItem {
     Col { idx: u64 }
+    Merge { left: u64, right: u64 }
     Agg { call: AggCall, ci: u64 }
     Expr { expr: ScalarExpr }
+}
+
+priv fn coalesced_value(row: Vec<Value>, left: u64, right: u64) -> Value {
+    let lv = row[left].clone()
+    if value_is_null(lv) { row[right].clone() } else { lv }
+}
+
+priv fn using_merge_for(scope: ColumnScope, name: str) -> Option<UsingMerge> {
+    let i: u64 = 0
+    while i < scope.using_merges.len() {
+        if scope.using_merges[i].name == name {
+            let m = scope.using_merges[i]
+            return .Some(UsingMerge { name: m.name.clone(), left: m.left, right: m.right, index: m.index })
+        }
+        i += 1
+    }
+    .None
 }
 
 
@@ -2586,6 +2604,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
         cols: cols.clone(),
         joined: false,
         sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
+        using_merges: [],
     }
     let set_idx: Vec<u64> = []
     let set_vals: Vec<Value> = []
@@ -3098,6 +3117,7 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
         cols: cols.clone(),
         joined: false,
         sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
+        using_merges: [],
     }
     let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(cols, preds)?
@@ -3221,10 +3241,18 @@ priv enum SourceData {
     Derived { rows: Vec<Vec<Value>> }
 }
 
+priv struct UsingMerge {
+    name: str
+    left: u64
+    right: u64
+    index: u64
+}
+
 priv struct ColumnScope {
     cols: Vec<Column>
     joined: bool
     sources: Vec<JoinSource>
+    using_merges: Vec<UsingMerge>
 }
 
 priv struct ScopeBuild {
@@ -3325,7 +3353,74 @@ priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: Ta
         join_data.push(jd)
         ji += 1
     }
-    ScopeBuild { scope: ColumnScope { cols, joined: joins.len() > 0, sources }, base_data, join_data }
+    let using_merges: Vec<UsingMerge> = []
+    let uj: u64 = 0
+    while uj < joins.len() {
+        let ucols = joins[uj].using_cols.clone()
+        let ui: u64 = 0
+        while ui < ucols.len() {
+            let cname = ucols[ui].clone()
+            let rs = sources[uj + 1]
+            let right_found = false
+            let right_idx: u64 = 0
+            let rk: u64 = 0
+            while rk < rs.ncols {
+                if cols[rs.start + rk].name == cname {
+                    right_found = true
+                    right_idx = rs.start + rk
+                    break
+                }
+                rk += 1
+            }
+            if !right_found { fail Error.Sql { msg: "no such column in USING: $cname" } }
+            let left_found = false
+            let left_idx: u64 = 0
+            let lsi: u64 = 0
+            while lsi <= uj {
+                let ls = sources[lsi]
+                let lk: u64 = 0
+                while lk < ls.ncols {
+                    if cols[ls.start + lk].name == cname {
+                        if left_found { fail Error.Sql { msg: "ambiguous column in USING: $cname" } }
+                        left_found = true
+                        left_idx = ls.start + lk
+                    }
+                    lk += 1
+                }
+                lsi += 1
+            }
+            if !left_found { fail Error.Sql { msg: "no such column in USING: $cname" } }
+            let chosen = if joins[uj].kind is .Right || joins[uj].kind is .Full { right_idx } else { left_idx }
+            let found = false
+            let mi: u64 = 0
+            while mi < using_merges.len() {
+                if using_merges[mi].name == cname {
+                    found = true
+                    using_merges[mi].right = right_idx
+                    if joins[uj].kind is .Right || joins[uj].kind is .Full {
+                        using_merges[mi].index = chosen
+                    }
+                    break
+                }
+                mi += 1
+            }
+            if !found {
+                using_merges.push(UsingMerge { name: cname.clone(), left: left_idx, right: right_idx, index: chosen })
+            }
+            ui += 1
+        }
+        uj += 1
+    }
+    ScopeBuild { scope: ColumnScope { cols, joined: joins.len() > 0, sources, using_merges }, base_data, join_data }
+}
+
+priv fn using_merge_opt(scope: ColumnScope, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < scope.using_merges.len() {
+        if scope.using_merges[i].name == name { return .Some(scope.using_merges[i].index) }
+        i += 1
+    }
+    .None
 }
 
 priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
@@ -3351,7 +3446,7 @@ priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
     }
     if parts.len() != 1 { fail Error.Sql { msg: "invalid column reference: $name" } }
     let cname = parts[0]
-    let found = false
+    let found_count: u64 = 0
     let found_idx: u64 = 0
     let si: u64 = 0
     while si < scope.sources.len() {
@@ -3360,16 +3455,19 @@ priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
         let j: u64 = 0
         while j < n {
             if scope.cols[start + j].name == cname {
-                if found { fail Error.Sql { msg: "ambiguous column: $cname" } }
-                found = true
-                found_idx = start + j
+                if found_count == 0 { found_idx = start + j }
+                found_count += 1
             }
             j += 1
         }
         si += 1
     }
-    if !found { fail Error.Sql { msg: "no such column: $cname" } }
-    found_idx
+    if found_count == 0 { fail Error.Sql { msg: "no such column: $cname" } }
+    if found_count == 1 { return found_idx }
+    match using_merge_opt(scope, cname) {
+        .Some(mi) => mi,
+        .None => fail Error.Sql { msg: "ambiguous column: $cname" },
+    }
 }
 
 priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
@@ -3395,7 +3493,7 @@ priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
     }
     if parts.len() != 1 { return .None }
     let cname = parts[0]
-    let found = false
+    let count: u64 = 0
     let idx: u64 = 0
     let si: u64 = 0
     while si < scope.sources.len() {
@@ -3404,15 +3502,16 @@ priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
         let j: u64 = 0
         while j < n {
             if scope.cols[start + j].name == cname {
-                if found { return .None }
-                found = true
-                idx = start + j
+                if count == 0 { idx = start + j }
+                count += 1
             }
             j += 1
         }
         si += 1
     }
-    if found { .Some(idx) } else { .None }
+    if count == 1 { return .Some(idx) }
+    if count > 1 { return using_merge_opt(scope, cname) }
+    .None
 }
 
 priv fn base_col_name(name: str) -> str {
@@ -3802,7 +3901,20 @@ priv fn eval_scalar(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, id: u
 priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, id: u64) -> Value fails { Error } {
     match expr.nodes[id] {
         .Literal { value } => value.clone(),
-        .Column { name } => row[scope_col_index(scope, name)?].clone(),
+        .Column { name } => {
+            let parts = name.split(".")
+            if parts.len() == 1 {
+                match using_merge_for(scope, name) {
+                    .Some(m) => {
+                        let lv = row[m.left].clone()
+                        if value_is_null(lv) { return row[m.right].clone() }
+                        return lv
+                    },
+                    .None => {},
+                }
+            }
+            row[scope_col_index(scope, name)?].clone()
+        },
         .Agg { call } => {
             if !allow_agg { fail Error.Sql { msg: "aggregate functions are not allowed here" } }
             let ci: u64 = 0
@@ -4217,6 +4329,7 @@ priv fn validate_nonagg_order(scope: ColumnScope, projections: Vec<ProjItem>, ou
                 if out_names[k] == name {
                     match projections[k] {
                         .Col { idx: _ } => { found = true },
+                        .Merge { left: _, right: _ } => { found = true },
                         .Expr { expr: _ } => { found = true },
                         .Agg { call: _, ci: _ } => {},
                     }
@@ -4247,6 +4360,7 @@ priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, o
                         if out_names[k] == name {
                             match projections[k] {
                                 .Col { idx } => { val = row[idx].clone(); found = true; break },
+                                .Merge { left, right } => { val = coalesced_value(row, left, right); found = true; break },
                                 .Expr { expr } => { val = eval_scalar(scope, expr, row, expr.root)?; found = true; break },
                                 .Agg { call: _, ci: _ } => {},
                             }
@@ -4311,6 +4425,7 @@ priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: V
                     while pi < projections.len() {
                         match projections[pi] {
                             .Col { idx } => { if idx == ci { return out_row[pi].clone() } },
+                            .Merge { left, right } => { if left == ci || right == ci { return out_row[pi].clone() } },
                             _ => {},
                         }
                         pi += 1
@@ -4342,6 +4457,61 @@ priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: V
             eval_scalar_ctx(scope, expr, rep, matched, grp, true, expr.root)?
         },
     }
+}
+
+priv fn using_where(scope: ColumnScope, ji: u64, cols: Vec<str>) -> Where fails { Error } {
+    let nodes: Vec<ExprNode> = []
+    let root: Option<u64> = .None
+    let ui: u64 = 0
+    while ui < cols.len() {
+        let cname = cols[ui].clone()
+        let rs = scope.sources[ji + 1]
+        let right_found = false
+        let rk: u64 = 0
+        while rk < rs.ncols {
+            if scope.cols[rs.start + rk].name == cname {
+                right_found = true
+                break
+            }
+            rk += 1
+        }
+        if !right_found { fail Error.Sql { msg: "no such column in USING: $cname" } }
+        let left_found = false
+        let left_qual: str = ""
+        let lsi: u64 = 0
+        while lsi <= ji {
+            let ls = scope.sources[lsi]
+            let lk: u64 = 0
+            while lk < ls.ncols {
+                if scope.cols[ls.start + lk].name == cname {
+                    if left_found { fail Error.Sql { msg: "ambiguous column in USING: $cname" } }
+                    left_found = true
+                    left_qual = ls.qualifier.clone()
+                }
+                lk += 1
+            }
+            lsi += 1
+        }
+        if !left_found { fail Error.Sql { msg: "no such column in USING: $cname" } }
+        let lname = left_qual
+        lname.push(".")
+        lname.push(cname)
+        let rname = rs.qualifier.clone()
+        rname.push(".")
+        rname.push(cname)
+        let nid = nodes.len()
+        nodes.push(ExprNode.ColCmp { left: lname, op: .Eq, right: rname })
+        match root {
+            .Some(prev) => {
+                let aid = nodes.len()
+                nodes.push(ExprNode.And { left: prev, right: nid })
+                root = .Some(aid)
+            },
+            .None => root = .Some(nid),
+        }
+        ui += 1
+    }
+    Where { nodes, root }
 }
 
 priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -4391,11 +4561,47 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
 
     let out_names: Vec<str> = []
     let projections: Vec<ProjItem> = []
+    let skip_using: Vec<u64> = []
+    let ujs: u64 = 0
+    while ujs < joins.len() {
+        let ucols = joins[ujs].using_cols.clone()
+        let rc = scope.sources[ujs + 1]
+        let ui: u64 = 0
+        while ui < ucols.len() {
+            let cname = ucols[ui].clone()
+            let ck: u64 = 0
+            while ck < rc.ncols {
+                if scope.cols[rc.start + ck].name == cname {
+                    let idx = rc.start + ck
+                    if !skip_using.contains(idx) { skip_using.push(idx) }
+                    break
+                }
+                ck += 1
+            }
+            ui += 1
+        }
+        ujs += 1
+    }
     if star_select {
         let i: u64 = 0
         while i < all_cols.len() {
-            out_names.push(all_cols[i].name.clone())
-            projections.push(ProjItem.Col { idx: i })
+            if !skip_using.contains(i) {
+                let mut_merge = false
+                let mj: u64 = 0
+                while mj < scope.using_merges.len() {
+                    if scope.using_merges[mj].left == i {
+                        out_names.push(all_cols[i].name.clone())
+                        projections.push(ProjItem.Merge { left: scope.using_merges[mj].left, right: scope.using_merges[mj].right })
+                        mut_merge = true
+                        break
+                    }
+                    mj += 1
+                }
+                if !mut_merge {
+                    out_names.push(all_cols[i].name.clone())
+                    projections.push(ProjItem.Col { idx: i })
+                }
+            }
             i += 1
         }
     } else {
@@ -4411,7 +4617,18 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                     .None => base_col_name(name),
                 }
                 out_names.push(oname)
-                projections.push(ProjItem.Col { idx: ci })
+                let parts = name.split(".")
+                let merged = false
+                if parts.len() == 1 {
+                    match using_merge_for(scope, name) {
+                        .Some(m) => {
+                            projections.push(ProjItem.Merge { left: m.left, right: m.right })
+                            merged = true
+                        },
+                        .None => {},
+                    }
+                }
+                if !merged { projections.push(ProjItem.Col { idx: ci }) }
             },
             .Aggregate { call, alias } => {
                 let ci: u64 = 0
@@ -4566,16 +4783,29 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                 },
             }
             let kind = joins[ji].kind
-            let join_cond = joins[ji].cond
+            let join_cond = if joins[ji].using_cols.len() > 0 {
+                using_where(scope, ji, joins[ji].using_cols.clone())?
+            } else {
+                joins[ji].cond.clone()
+            }
             if where_has_agg(join_cond) { fail Error.Sql { msg: "aggregate functions are not allowed in ON" } }
             validate_where_scalars(scope, join_cond)?
             let join_col_map = resolve_where_cols_scope(scope, join_cond)?
             let join_subs = prepare_subs(e, mut tx, catalog, join_cond)?
             let next_rows: Vec<Vec<Value>> = []
             let old_rows = cur_rows
+            let left_width = scope.sources[ji + 1].start
+            let right_matched: Vec<bool> = []
+            let rmi: u64 = 0
+            while rmi < jrows.len() {
+                right_matched.push(false)
+                rmi += 1
+            }
             for row in move old_rows {
                 let any_match = false
-                for jr in jrows {
+                let jri: u64 = 0
+                while jri < jrows.len() {
+                    let jr = jrows[jri]
                     let ext: Vec<Value> = []
                     let a: u64 = 0
                     while a < row.len() {
@@ -4594,10 +4824,12 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                     }
                     if ok {
                         any_match = true
+                        if kind is .Right || kind is .Full { right_matched[jri] = true }
                         next_rows.push(ext)
                     }
+                    jri += 1
                 }
-                if kind is .Left && !any_match {
+                if (kind is .Left || kind is .Full) && !any_match {
                     let ext: Vec<Value> = []
                     let a: u64 = 0
                     while a < row.len() {
@@ -4610,6 +4842,27 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                         b += 1
                     }
                     next_rows.push(ext)
+                }
+            }
+            if kind is .Right || kind is .Full {
+                let rmi2: u64 = 0
+                while rmi2 < jrows.len() {
+                    if !right_matched[rmi2] {
+                        let ext: Vec<Value> = []
+                        let a: u64 = 0
+                        while a < left_width {
+                            ext.push(Value.Null)
+                            a += 1
+                        }
+                        let jr = jrows[rmi2]
+                        let b: u64 = 0
+                        while b < jr.len() {
+                            ext.push(jr[b].clone())
+                            b += 1
+                        }
+                        next_rows.push(ext)
+                    }
+                    rmi2 += 1
                 }
             }
             cur_rows = next_rows
@@ -4664,6 +4917,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             while j < projections.len() {
                 match projections[j] {
                     .Col { idx } => out_row.push(row[idx].clone()),
+                    .Merge { left, right } => out_row.push(coalesced_value(row, left, right)),
                     .Agg { call: _, ci: _ } => fail Error.Corrupt,
                     .Expr { expr } => out_row.push(eval_scalar(scope, expr, row, expr.root)?),
                 }
@@ -4748,6 +5002,10 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                         .Col { idx } => {
                             if grp.len() == 0 { fail Error.Sql { msg: "non-aggregate column in empty group" } }
                             out_row.push(matched[grp[0]][idx].clone())
+                        },
+                        .Merge { left, right } => {
+                            if grp.len() == 0 { fail Error.Sql { msg: "non-aggregate column in empty group" } }
+                            out_row.push(coalesced_value(matched[grp[0]], left, right))
                         },
                         .Agg { call, ci } => {
                             out_row.push(eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?)

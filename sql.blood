@@ -148,6 +148,8 @@ pub struct TableRef {
 pub enum JoinKind {
     Inner
     Left
+    Right
+    Full
     Cross
 }
 
@@ -155,6 +157,7 @@ pub struct JoinClause {
     pub kind: JoinKind
     pub table: TableRef
     pub cond: Where
+    pub using_cols: Vec<str>
 }
 
 pub enum Stmt {
@@ -935,8 +938,8 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
             let new_table = bind_table_ref(table, params)?
             let new_joins: Vec<JoinClause> = []
             for j in joins {
-                let JoinClause { kind, table: jt, cond: jc } = j
-                new_joins.push(JoinClause { kind, table: bind_table_ref(jt.clone(), params)?, cond: bind_where(jc.clone(), params)? })
+                let JoinClause { kind, table: jt, cond: jc, using_cols } = j
+                new_joins.push(JoinClause { kind, table: bind_table_ref(jt.clone(), params)?, cond: bind_where(jc.clone(), params)?, using_cols: using_cols.clone() })
             }
             let new_cols: SelectList = match cols {
                 .All => SelectList.All,
@@ -1435,7 +1438,7 @@ priv fn parse_select_item(mut p: Parser) -> SelectItem fails { Error } {
 }
 
 priv fn table_clause_word(word: str) -> bool {
-    ci_eq(word, "JOIN") || ci_eq(word, "INNER") || ci_eq(word, "LEFT") || ci_eq(word, "RIGHT") || ci_eq(word, "CROSS") || ci_eq(word, "OUTER") || ci_eq(word, "WHERE") || ci_eq(word, "GROUP") || ci_eq(word, "HAVING") || ci_eq(word, "ORDER") || ci_eq(word, "LIMIT") || ci_eq(word, "OFFSET") || ci_eq(word, "ON")
+    ci_eq(word, "JOIN") || ci_eq(word, "INNER") || ci_eq(word, "LEFT") || ci_eq(word, "RIGHT") || ci_eq(word, "FULL") || ci_eq(word, "CROSS") || ci_eq(word, "OUTER") || ci_eq(word, "WHERE") || ci_eq(word, "GROUP") || ci_eq(word, "HAVING") || ci_eq(word, "ORDER") || ci_eq(word, "LIMIT") || ci_eq(word, "OFFSET") || ci_eq(word, "ON") || ci_eq(word, "USING") || ci_eq(word, "UNION") || ci_eq(word, "INTERSECT") || ci_eq(word, "EXCEPT")
 }
 
 priv fn parse_table_ref(mut p: Parser) -> TableRef fails { Error } {
@@ -1491,31 +1494,64 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "FROM")?
     let table = parse_table_ref(mut p)?
     let joins: Vec<JoinClause> = []
-    while tok_is_word(p, "INNER") || tok_is_word(p, "JOIN") || tok_is_word(p, "LEFT") || tok_is_word(p, "CROSS") {
-        let kind: JoinKind = if tok_is_word(p, "CROSS") {
+    let more_joins = true
+    while more_joins {
+        if tok_is_sym(p, ",") {
             p.pos += 1
-            expect_word(mut p, "JOIN")?
-            JoinKind.Cross
-        } else if tok_is_word(p, "LEFT") {
-            p.pos += 1
-            if tok_is_word(p, "OUTER") { p.pos += 1 }
-            expect_word(mut p, "JOIN")?
-            JoinKind.Left
+            let jt = parse_table_ref(mut p)?
+            joins.push(JoinClause { kind: JoinKind.Cross, table: jt, cond: Where { nodes: [], root: .None }, using_cols: [] })
+        } else if tok_is_word(p, "INNER") || tok_is_word(p, "JOIN") || tok_is_word(p, "LEFT") || tok_is_word(p, "RIGHT") || tok_is_word(p, "FULL") || tok_is_word(p, "CROSS") {
+            let kind: JoinKind = if tok_is_word(p, "CROSS") {
+                p.pos += 1
+                expect_word(mut p, "JOIN")?
+                JoinKind.Cross
+            } else if tok_is_word(p, "LEFT") {
+                p.pos += 1
+                if tok_is_word(p, "OUTER") { p.pos += 1 }
+                expect_word(mut p, "JOIN")?
+                JoinKind.Left
+            } else if tok_is_word(p, "RIGHT") {
+                p.pos += 1
+                if tok_is_word(p, "OUTER") { p.pos += 1 }
+                expect_word(mut p, "JOIN")?
+                JoinKind.Right
+            } else if tok_is_word(p, "FULL") {
+                p.pos += 1
+                if tok_is_word(p, "OUTER") { p.pos += 1 }
+                expect_word(mut p, "JOIN")?
+                JoinKind.Full
+            } else {
+                if tok_is_word(p, "INNER") { p.pos += 1 }
+                expect_word(mut p, "JOIN")?
+                JoinKind.Inner
+            }
+            let jt = parse_table_ref(mut p)?
+            if kind is .Cross {
+                joins.push(JoinClause { kind, table: jt, cond: Where { nodes: [], root: .None }, using_cols: [] })
+            } else if tok_is_word(p, "USING") {
+                p.pos += 1
+                expect_sym(mut p, "(")?
+                let ucols: Vec<str> = []
+                let umore = true
+                while umore {
+                    ucols.push(take_name(mut p)?)
+                    if tok_is_sym(p, ",") {
+                        p.pos += 1
+                    } else {
+                        umore = false
+                    }
+                }
+                expect_sym(mut p, ")")?
+                joins.push(JoinClause { kind, table: jt, cond: Where { nodes: [], root: .None }, using_cols: ucols })
+            } else {
+                expect_word(mut p, "ON")?
+                let nodes: Vec<ExprNode> = []
+                let root = parse_or(mut p, mut nodes)?
+                joins.push(JoinClause { kind, table: jt, cond: Where { nodes, root: .Some(root) }, using_cols: [] })
+            }
         } else {
-            if tok_is_word(p, "INNER") { p.pos += 1 }
-            expect_word(mut p, "JOIN")?
-            JoinKind.Inner
+            more_joins = false
         }
-        let jt = parse_table_ref(mut p)?
-        let cond: Where = if kind is .Cross {
-            Where { nodes: [], root: .None }
-        } else {
-            expect_word(mut p, "ON")?
-            let nodes: Vec<ExprNode> = []
-            let root = parse_or(mut p, mut nodes)?
-            Where { nodes, root: .Some(root) }
-        }
-        joins.push(JoinClause { kind, table: jt, cond })
     }
     let cond = parse_where(mut p)?
     let group_by: Vec<ScalarExpr> = []
