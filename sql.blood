@@ -40,6 +40,7 @@ pub enum Stmt {
     Update { table: str, sets: Vec<Assignment>, preds: Vec<Pred> }
     Delete { table: str, preds: Vec<Pred> }
     Select { table: str, cols: SelectList, preds: Vec<Pred> }
+    Vacuum
 }
 
 @derive(Copy, Eq)
@@ -249,6 +250,10 @@ priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
     if tok_is_word(p, "UPDATE") { return parse_update(mut p)? }
     if tok_is_word(p, "DELETE") { return parse_delete(mut p)? }
     if tok_is_word(p, "SELECT") { return parse_select(mut p)? }
+    if tok_is_word(p, "VACUUM") {
+        p.pos += 1
+        return Stmt.Vacuum
+    }
     fail Error.Sql { msg: "unsupported statement" }
 }
 

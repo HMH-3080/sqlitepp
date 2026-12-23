@@ -145,3 +145,177 @@ test "btree orders entries, splits leaves and internal nodes, and survives reope
         e2.rollback(move rtx)
     }
 }
+
+test "btree delete merges leaves and reuses freelist pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-del")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open(path)?
+        defer Engine.close(move e)
+
+        let tx1 = e.begin_write(.Snapshot)?
+        let cat0 = encode_catalog(Catalog { tables: [], free_head: NONE_PAGE })?
+        tx1.write(0, cat0.view_of())?
+        let emp = btree_empty_leaf()
+        tx1.write(1, emp.view_of())?
+        let root: u64 = 1
+        let val = bt_val(5, 200)
+        let i: u64 = 0
+        while i < 80 {
+            root = btree_insert(e, mut tx1, root, i, val.view_of())?
+            i += 1
+        }
+        match e.commit(move tx1)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+        let pages_before = e.committed_pages()
+        assert pages_before > 5
+
+        // Deleting most keys merges leaves and collapses the internal root.
+        let tx2 = e.begin_write(.Snapshot)?
+        let k: u64 = 0
+        while k < 70 {
+            let out = btree_delete(e, mut tx2, root, k)?
+            assert out.removed
+            root = out.root
+            k += 1
+        }
+        let missing = btree_delete(e, mut tx2, root, 999)?
+        assert !missing.removed && missing.root == root
+        let after_del = btree_collect(e, mut tx2, root)?
+        assert after_del.len() == 10
+        assert after_del[0].key == 70 && after_del[9].key == 79
+        match btree_get(e, mut tx2, root, 75)? {
+            .Some(v) => assert v.len() == 200 && v[0] == 5,
+            .None => assert false,
+        }
+        match btree_max_key(e, mut tx2, root)? {
+            .Some(top) => assert top == 79,
+            .None => assert false,
+        }
+        let rpv = tx2.read(e, root)?
+        assert btree_page_kind(std.bytes.Bytes.from_vec(move rpv)) == NODE_LEAF
+        let cpv = tx2.read(e, 0)?
+        let cat_after = decode_catalog(std.bytes.Bytes.from_vec(move cpv))?
+        assert cat_after.free_head != NONE_PAGE
+        match e.commit(move tx2)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+        assert e.committed_pages() == pages_before
+
+        // Reinsertion consumes freed pages instead of growing the file.
+        let tx3 = e.begin_write(.Snapshot)?
+        let r3 = root
+        let j: u64 = 0
+        while j < 50 {
+            r3 = btree_insert(e, mut tx3, r3, 100 + j, val.view_of())?
+            j += 1
+        }
+        let final = btree_collect(e, mut tx3, r3)?
+        assert final.len() == 60
+        assert final[0].key == 70 && final[59].key == 149
+        match e.commit(move tx3)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+        assert e.committed_pages() <= pages_before
+
+        // Delete every remaining key; the root stays a single empty leaf.
+        let tx4 = e.begin_write(.Snapshot)?
+        let r4 = r3
+        let cur = btree_collect(e, mut tx4, r4)?
+        for ent in move cur {
+            let del = btree_delete(e, mut tx4, r4, ent.key)?
+            assert del.removed
+            r4 = del.root
+        }
+        let empty_after = btree_collect(e, mut tx4, r4)?
+        assert empty_after.len() == 0
+        match btree_max_key(e, mut tx4, r4)? {
+            .Some(_) => assert false,
+            .None => {},
+        }
+        match e.commit(move tx4)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+        let tx5 = e.begin_write(.Snapshot)?
+        let r5 = btree_insert(e, mut tx5, r4, 7, val.view_of())?
+        let one = btree_collect(e, mut tx5, r5)?
+        assert one.len() == 1 && one[0].key == 7
+        match e.commit(move tx5)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+    }
+}
+
+test "btree bulk build packs sequential pages and survives mass delete" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-bulk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open(path)?
+        defer Engine.close(move e)
+
+        let tx = e.begin_write(.Snapshot)?
+        let cat0 = encode_catalog(Catalog { tables: [], free_head: NONE_PAGE })?
+        tx.write(0, cat0.view_of())?
+        let entries: Vec<LeafEntry> = []
+        let big = bt_val(3, 200)
+        let i: u64 = 0
+        while i < 340 {
+            let v: Vec<u8> = []
+            v.push_bytes(big.view_of())
+            entries.push(LeafEntry { key: i, value: v })
+            i += 1
+        }
+        let built = btree_bulk_build(e, mut tx, move entries, 1)?
+        // 19 entries per leaf -> 18 leaves, 2 internal level-1 nodes, 1 root.
+        assert built.root == 21
+        assert built.next_page == 22
+        let all = btree_collect(e, mut tx, built.root)?
+        assert all.len() == 340
+        assert all[0].key == 0 && all[339].key == 339
+        match btree_get(e, mut tx, built.root, 169)? {
+            .Some(v) => assert v.len() == 200 && v[0] == 3,
+            .None => assert false,
+        }
+        let ranged = btree_scan_range(e, mut tx, built.root, KeyBounds { has_lo: true, lo: 250, has_hi: true, hi: 260 })?
+        assert ranged.len() == 11
+        assert ranged[0].key == 250 && ranged[10].key == 260
+
+        // Delete most entries across all branches: internal nodes collapse to
+        // leaves and leaves merge, leaving a heterogeneous tree that still works.
+        let root = built.root
+        let k: u64 = 0
+        while k < 320 {
+            let del = btree_delete(e, mut tx, root, k)?
+            assert del.removed
+            root = del.root
+            k += 1
+        }
+        let rest = btree_collect(e, mut tx, root)?
+        assert rest.len() == 20
+        assert rest[0].key == 320 && rest[19].key == 339
+        match btree_get(e, mut tx, root, 333)? {
+            .Some(v) => assert v.len() == 200,
+            .None => assert false,
+        }
+        let j: u64 = 0
+        while j < 5 {
+            root = btree_insert(e, mut tx, root, 340 + j, big.view_of())?
+            j += 1
+        }
+        let rest2 = btree_collect(e, mut tx, root)?
+        assert rest2.len() == 25
+        assert rest2[0].key == 320 && rest2[24].key == 344
+        match e.commit(move tx)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+    }
+}

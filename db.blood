@@ -50,6 +50,18 @@ pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs } {
     Engine.rollback(mut db.engine, move wt)
 }
 
+/// The latest committed page count (after `VACUUM`, this is the compacted
+/// logical size; the main file shrinks on the next checkpoint).
+pub fn Db.page_count(db: Db) -> u64 {
+    Engine.committed_pages(db.engine)
+}
+
+/// Materializes the committed state into the main file and resets the WAL when
+/// no active snapshot blocks it (in shared mode: no active transaction).
+pub fn Db.checkpoint(mut db: Db) -> CheckpointOutcome needs { std.sys.Fs } fails { Error } {
+    Engine.checkpoint(mut db.engine)?
+}
+
 /// Runs one statement inside the explicit transaction.
 pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let stmt = parse_sql(sql)?
@@ -194,18 +206,25 @@ priv fn run_in_tx(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> Result<Ex
     } catch { err => .Err(err) }
 }
 
-priv fn load_schema(e: view Engine, mut tx: WriteTx) -> Vec<TableInfo> needs { std.sys.Fs } fails { Error } {
-    let pages = Engine.snapshot_pages(e, tx.snapshot())
-    if pages == 0 { return [] }
-    let page_vec = tx.read(e, 0)?
-    let page = std.bytes.Bytes.from_vec(move page_vec)
-    let tables = decode_catalog(page)?
-    tables
+priv fn load_catalog(e: view Engine, mut tx: WriteTx) -> Catalog needs { std.sys.Fs } fails { Error } {
+    let page_opt: Option<Vec<u8>> = try {
+        .Some(tx.read(e, 0)?)
+    } catch {
+        Error.NotFound => .None,
+        _ => ?,
+    }
+    match page_opt {
+        .None => Catalog { tables: [], free_head: NONE_PAGE },
+        .Some(v) => {
+            let page = std.bytes.Bytes.from_vec(move v)
+            decode_catalog(page)?
+        },
+    }
 }
 
-priv fn alloc_page(e: view Engine, tx: WriteTx) -> u64 {
-    let np = WriteTx.next_page(tx, e)
-    if np == 0 { 1 } else { np }
+priv fn write_catalog(mut tx: WriteTx, catalog: Catalog) fails { Error } {
+    let cat = encode_catalog(catalog)?
+    tx.write(0, cat.view_of())?
 }
 
 priv fn table_index(schema: Vec<TableInfo>, name: str) -> u64 fails { Error } {
@@ -235,20 +254,26 @@ priv fn check_value(v: Value, kind: ColKind) -> bool {
 }
 
 priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
-    let schema = load_schema(e, mut tx)?
     match stmt {
-        .Create { table, cols } => exec_create(e, mut tx, table, cols, mut schema)?,
-        .Insert { table, cols, values } => exec_insert(e, mut tx, table, cols, values, mut schema)?,
-        .Update { table, sets, preds } => exec_update(e, mut tx, table, sets, preds, schema)?,
-        .Delete { table, preds } => exec_delete(e, mut tx, table, preds, schema)?,
-        .Select { table, cols, preds } => exec_select(e, mut tx, table, cols, preds, schema)?,
+        .Vacuum => exec_vacuum(e, mut tx)?,
+        other => {
+            let catalog = load_catalog(e, mut tx)?
+            match move other {
+                .Create { table, cols } => exec_create(e, mut tx, table, cols, catalog)?,
+                .Insert { table, cols, values } => exec_insert(e, mut tx, table, cols, values, catalog)?,
+                .Update { table, sets, preds } => exec_update(e, mut tx, table, sets, preds, catalog)?,
+                .Delete { table, preds } => exec_delete(e, mut tx, table, preds, catalog)?,
+                .Select { table, cols, preds } => exec_select(e, mut tx, table, cols, preds, catalog)?,
+                .Vacuum => exec_vacuum(e, mut tx)?,
+            }
+        },
     }
 }
 
-priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, mut schema: Vec<TableInfo>) -> ExecResult fails { Error } {
+priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let i: u64 = 0
-    while i < schema.len() {
-        if schema[i].name == table { fail Error.Sql { msg: "table already exists: $table" } }
+    while i < catalog.tables.len() {
+        if catalog.tables[i].name == table { fail Error.Sql { msg: "table already exists: $table" } }
         i += 1
     }
     let pk_col: u64 = NO_PK
@@ -261,16 +286,18 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
         }
         ci += 1
     }
-    let root = alloc_page(e, tx)
+    let root = btree_alloc_page(e, mut tx)?
     let root_page = btree_empty_leaf()
     tx.write(root, root_page.view_of())?
     let tcols: Vec<Column> = []
     for c in cols {
         tcols.push(Column { name: c.name.clone(), kind: c.kind })
     }
-    schema.push(TableInfo { name: table.clone(), root, pk_col, cols: tcols })
-    let cat = encode_catalog(schema)?
-    tx.write(0, cat.view_of())?
+    // Reload page 0: btree_alloc_page may have popped a freelist page and
+    // updated the free head, which must be preserved in the new catalog.
+    let fresh = load_catalog(e, mut tx)?
+    fresh.tables.push(TableInfo { name: table.clone(), root, pk_col, cols: tcols })
+    write_catalog(mut tx, fresh)?
     .Changed { affected: 0 }
 }
 
@@ -281,11 +308,11 @@ priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { st
     }
 }
 
-priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, values: Vec<Value>, mut schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
-    let ti = table_index(schema, table)?
-    let root = schema[ti].root
-    let pk_col = schema[ti].pk_col
-    let cols: Vec<Column> = schema[ti].cols.clone()
+priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, values: Vec<Value>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(catalog.tables, table)?
+    let root = catalog.tables[ti].root
+    let pk_col = catalog.tables[ti].pk_col
+    let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let row: Vec<Value> = []
     match colnames {
         .None => {
@@ -334,9 +361,10 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
     let cell = encode_row(row)
     let new_root = btree_insert(e, mut tx, root, key, cell.view_of())?
     if new_root != root {
-        schema[ti].root = new_root
-        let cat = encode_catalog(schema)?
-        tx.write(0, cat.view_of())?
+        // Reload page 0 to keep any freelist head updated by page allocation.
+        let fresh = load_catalog(e, mut tx)?
+        fresh.tables[ti].root = new_root
+        write_catalog(mut tx, fresh)?
     }
     .Changed { affected: 1 }
 }
@@ -441,11 +469,11 @@ priv fn update_rec(e: view Engine, mut tx: WriteTx, page_id: u64, cols: Vec<Colu
     total
 }
 
-priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, preds: Vec<Pred>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
-    let ti = table_index(schema, table)?
-    let root = schema[ti].root
-    let pk_col = schema[ti].pk_col
-    let cols: Vec<Column> = schema[ti].cols.clone()
+priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, preds: Vec<Pred>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(catalog.tables, table)?
+    let root = catalog.tables[ti].root
+    let pk_col = catalog.tables[ti].pk_col
+    let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let set_idx: Vec<u64> = []
     for a in sets {
         let ci = column_index(cols, a.col)?
@@ -458,51 +486,107 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     .Changed { affected }
 }
 
-priv fn delete_rec(e: view Engine, mut tx: WriteTx, page_id: u64, cols: Vec<Column>, preds: Vec<Pred>, pred_idx: Vec<u64>) -> u64 needs { std.sys.Fs } fails { Error } {
-    let pv = tx.read(e, page_id)?
-    let page = std.bytes.Bytes.from_vec(move pv)
-    let kind = btree_page_kind(page)
-    if kind == NODE_LEAF {
-        let entries = btree_decode_leaf(page)?
+priv fn candidate_entries(e: view Engine, mut tx: WriteTx, root: u64, pk_col: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs } fails { Error } {
+    let rk = key_range(pk_col, preds, pred_idx)
+    if rk.empty { return [] }
+    if rk.narrowed && rk.has_lo && rk.has_hi && rk.lo == rk.hi {
         let out: Vec<LeafEntry> = []
-        let affected: u64 = 0
-        let changed = false
-        for ent in move entries {
-            let key = ent.key
-            let cell = std.bytes.Bytes.from_vec(move ent.value)
-            let row = decode_row(cell)?
-            if row.len() != cols.len() { fail Error.Corrupt }
-            if row_matches(row, preds, pred_idx) {
-                affected += 1
-                changed = true
-            } else {
-                out.push(LeafEntry { key, value: cell.into_vec() })
-            }
+        match btree_get(e, mut tx, root, rk.lo)? {
+            .Some(val) => out.push(LeafEntry { key: rk.lo, value: val }),
+            .None => {},
         }
-        if changed {
-            let newp = btree_encode_leaf(out)?
-            tx.write(page_id, newp.view_of())?
-        }
-        return affected
+        return out
     }
-    if kind != NODE_INTERNAL { fail Error.Corrupt }
-    let kids = btree_children(page)?
-    let total: u64 = 0
-    let i: u64 = 0
-    while i < kids.len() {
-        total += delete_rec(e, mut tx, kids[i], cols, preds, pred_idx)?
-        i += 1
+    if rk.narrowed {
+        return btree_scan_range(e, mut tx, root, KeyBounds { has_lo: rk.has_lo, lo: rk.lo, has_hi: rk.has_hi, hi: rk.hi })?
     }
-    total
+    btree_collect(e, mut tx, root)?
 }
 
-priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, preds: Vec<Pred>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
-    let ti = table_index(schema, table)?
-    let root = schema[ti].root
-    let cols: Vec<Column> = schema[ti].cols.clone()
+priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, preds: Vec<Pred>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(catalog.tables, table)?
+    let root_initial = catalog.tables[ti].root
+    let pk_col = catalog.tables[ti].pk_col
+    let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let pred_idx = resolve_pred_cols(cols, preds)?
-    let affected = delete_rec(e, mut tx, root, cols, preds, pred_idx)?
+    let candidates = candidate_entries(e, mut tx, root_initial, pk_col, preds, pred_idx)?
+    let keys: Vec<u64> = []
+    for ent in move candidates {
+        let cell = std.bytes.Bytes.from_vec(move ent.value)
+        let row = decode_row(cell)?
+        if row.len() != cols.len() { fail Error.Corrupt }
+        if row_matches(row, preds, pred_idx) {
+            keys.push(ent.key)
+        }
+    }
+    let root = root_initial
+    let affected: u64 = 0
+    for k in keys {
+        let del = btree_delete(e, mut tx, root, k)?
+        if del.removed {
+            affected += 1
+            root = del.root
+        }
+    }
+    if root != root_initial {
+        // Reload page 0 so freelist changes done by B-tree merges survive.
+        let fresh = load_catalog(e, mut tx)?
+        fresh.tables[ti].root = root
+        write_catalog(mut tx, fresh)?
+    }
     .Changed { affected }
+}
+
+/// Compacts every table B+tree into sequential page ids starting at 1, clears
+/// the freelist, marks old tail pages dirty for conflict validation, rewrites
+/// the catalog and shrinks the committed page count. Data-changing statements
+/// retry on conflict like any other write.
+priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let catalog = load_catalog(e, mut tx)?
+    let snap_pages = Engine.snapshot_pages(e, tx.snapshot())
+    let written = WriteTx.high_water(tx)
+    let old_pages: u64 = if snap_pages > written { snap_pages } else { written }
+    if old_pages == 0 && catalog.tables.len() == 0 {
+        return .Changed { affected: 0 }
+    }
+    let ntab = catalog.tables.len()
+    let entries: Vec<Vec<LeafEntry>> = []
+    let i: u64 = 0
+    while i < ntab {
+        let root = catalog.tables[i].root
+        let es = btree_collect(e, mut tx, root)?
+        entries.push(es)
+        i += 1
+    }
+    let next_id: u64 = 1
+    let new_tables: Vec<TableInfo> = []
+    let t: u64 = 0
+    for es in move entries {
+        let info = catalog.tables[t]
+        let built = btree_bulk_build(e, mut tx, move es, next_id)?
+        new_tables.push(TableInfo {
+            name: info.name.clone(),
+            root: built.root,
+            pk_col: info.pk_col,
+            cols: info.cols.clone(),
+        })
+        next_id = built.next_page
+        t += 1
+    }
+    let fresh = Catalog { tables: new_tables, free_head: NONE_PAGE }
+    write_catalog(mut tx, fresh)?
+    // Mark pages beyond the compacted layout dirty so concurrent writers that
+    // touch any pre-vacuum page conflict at commit instead of resurrecting it.
+    if old_pages > next_id {
+        let zero = std.bytes.Bytes.zeroed(PAGE_SIZE)
+        let p: u64 = next_id
+        while p < old_pages {
+            tx.write(p, zero.view_of())?
+            p += 1
+        }
+    }
+    WriteTx.set_page_count(mut tx, next_id)?
+    .Changed { affected: 0 }
 }
 
 /// Inclusive key range derived from predicates on an `INTEGER PRIMARY KEY`
@@ -583,10 +667,10 @@ priv fn key_range(pk_col: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> KeyRange
     rk
 }
 
-priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList, preds: Vec<Pred>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
-    let ti = table_index(schema, table)?
-    let root = schema[ti].root
-    let all_cols: Vec<Column> = schema[ti].cols.clone()
+priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList, preds: Vec<Pred>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(catalog.tables, table)?
+    let root = catalog.tables[ti].root
+    let all_cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let out_names: Vec<str> = []
     let out_idx: Vec<u64> = []
     match sel {
@@ -607,21 +691,8 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList
         },
     }
     let pred_idx = resolve_pred_cols(all_cols, preds)?
-    let rk = key_range(schema[ti].pk_col, preds, pred_idx)
-    let candidates: Vec<LeafEntry> = []
-    if !rk.empty {
-        if rk.narrowed && rk.has_lo && rk.has_hi && rk.lo == rk.hi {
-            // Exact INTEGER PRIMARY KEY equality: single point lookup.
-            match btree_get(e, mut tx, root, rk.lo)? {
-                .Some(val) => candidates.push(LeafEntry { key: rk.lo, value: val }),
-                .None => {},
-            }
-        } else if rk.narrowed {
-            candidates = btree_scan_range(e, mut tx, root, KeyBounds { has_lo: rk.has_lo, lo: rk.lo, has_hi: rk.has_hi, hi: rk.hi })?
-        } else {
-            candidates = btree_collect(e, mut tx, root)?
-        }
-    }
+    let pk_col = catalog.tables[ti].pk_col
+    let candidates = candidate_entries(e, mut tx, root, pk_col, preds, pred_idx)?
     let rows: Vec<Vec<Value>> = []
     for ent in move candidates {
         let cell = std.bytes.Bytes.from_vec(move ent.value)

@@ -453,3 +453,155 @@ test "SQL rollback hides buffered writes that were visible inside the tx" {
         assert after.len() == 0
     }
 }
+
+test "SQL DELETE merges leaves, freelist reuses pages and VACUUM compacts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-vacuum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+
+        // VACUUM before any table exists is a no-op that commits cleanly.
+        t_changed(db.exec("VACUUM")?)?
+        t_changed(db.exec("CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT)")?)?
+
+        let long = t_long_text(300)
+        let tx = db.begin_tx(.Snapshot)?
+        let i: u64 = 0
+        while i < 100 {
+            let sql: str = "INSERT INTO big VALUES (${i + 1}, '${long}')"
+            t_changed(tx.exec(db, sql)?)?
+            i += 1
+        }
+        let _ = t_committed(db.commit_tx(move tx)?)?
+        let pages_full = Db.page_count(db)
+        assert pages_full > 5
+
+        // Deleting a large suffix merges leaves and collapses the tree to one
+        // leaf, pushing freed pages onto the catalog freelist.
+        assert t_affected(db.exec("DELETE FROM big WHERE id > 10")?)? == 90
+        assert Db.page_count(db) == pages_full
+        let (_, rleft) = t_rows(db.exec("SELECT id FROM big")?)?
+        assert rleft.len() == 10
+        assert t_is_int(rleft[0][0], 1) && t_is_int(rleft[9][0], 10)
+        let (_, rspot) = t_rows(db.exec("SELECT v FROM big WHERE id = 5")?)?
+        assert rspot.len() == 1 && t_is_text(rspot[0][0], long)
+
+        // Reinserting reuses freed pages: the logical page count does not grow.
+        let tx2 = db.begin_tx(.Snapshot)?
+        let j: u64 = 0
+        while j < 60 {
+            let sql: str = "INSERT INTO big VALUES (${101 + j}, '${long}')"
+            t_changed(tx2.exec(db, sql)?)?
+            j += 1
+        }
+        let _ = t_committed(db.commit_tx(move tx2)?)?
+        assert Db.page_count(db) <= pages_full
+        let (_, rr) = t_rows(db.exec("SELECT id FROM big WHERE id >= 155 AND id <= 160")?)?
+        assert rr.len() == 6
+        assert t_is_int(rr[0][0], 155) && t_is_int(rr[5][0], 160)
+
+        // Delete the suffix again, then VACUUM compacts tables into a dense
+        // sequential layout and shrinks the logical page count.
+        assert t_affected(db.exec("DELETE FROM big WHERE id > 10")?)? == 60
+        assert Db.page_count(db) == pages_full
+        t_changed(db.exec("VACUUM")?)?
+        let compact_pages = Db.page_count(db)
+        assert compact_pages < pages_full
+        assert compact_pages >= 2
+        let (_, rv) = t_rows(db.exec("SELECT id, v FROM big")?)?
+        assert rv.len() == 10
+        assert t_is_int(rv[0][0], 1) && t_is_int(rv[9][0], 10)
+        assert t_is_text(rv[4][1], long)
+        let (_, rv_spot) = t_rows(db.exec("SELECT v FROM big WHERE id = 7")?)?
+        assert rv_spot.len() == 1 && t_is_text(rv_spot[0][0], long)
+
+        // Inserts after VACUUM work on the rebuilt tree; a second VACUUM keeps
+        // them and produces the same compact layout.
+        t_changed(db.exec("INSERT INTO big VALUES (200, 'after')")?)?
+        let (_, r200) = t_rows(db.exec("SELECT v FROM big WHERE id = 200")?)?
+        assert r200.len() == 1 && t_is_text(r200[0][0], "after")
+        t_changed(db.exec("VACUUM")?)?
+        let (_, rv2) = t_rows(db.exec("SELECT id FROM big")?)?
+        assert rv2.len() == 11 && t_is_int(rv2[10][0], 200)
+        let final_pages = Db.page_count(db)
+
+        // Checkpoint cuts the WAL and main file to the compacted page count.
+        match Db.checkpoint(mut db)? {
+            .Done { pages, .. } => assert pages == final_pages,
+            .Busy => assert false,
+        }
+        assert std.sys.Fs.stat(path)?.len == final_pages * PAGE_SIZE
+        Db.close(move db)
+
+        // Reopen persists the compacted database.
+        let db2 = Db.open(path)?
+        defer Db.close(move db2)
+        assert Db.page_count(db2) == final_pages
+        let (_, rv3) = t_rows(db2.exec("SELECT id, v FROM big")?)?
+        assert rv3.len() == 11
+        assert t_is_int(rv3[0][0], 1) && t_is_int(rv3[10][0], 200)
+        assert t_is_text(rv3[10][1], "after")
+    }
+}
+
+test "SQL VACUUM conflicts with a concurrent writer on old pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-vacuum-mw")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE cv (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO cv VALUES (1, 'old')")?)?
+
+        let tv = db.begin_tx(.Snapshot)?
+        t_changed(tv.exec(db, "VACUUM")?)?
+        let tu = db.begin_tx(.Snapshot)?
+        assert t_affected(tu.exec(db, "UPDATE cv SET v = 'new' WHERE id = 1")?)? == 1
+        // Vacuum commits first; the concurrent update touched a pre-vacuum
+        // page that VACUUM rewrote/touched, so it must conflict and retry.
+        let _ = t_committed(db.commit_tx(move tv)?)?
+        assert t_conflict(db.commit_tx(move tu)?)
+        let (_, rv) = t_rows(db.exec("SELECT v FROM cv WHERE id = 1")?)?
+        assert rv.len() == 1 && t_is_text(rv[0][0], "old")
+        assert t_affected(db.exec("UPDATE cv SET v = 'new' WHERE id = 1")?)? == 1
+        let (_, rv2) = t_rows(db.exec("SELECT v FROM cv WHERE id = 1")?)?
+        assert rv2.len() == 1 && t_is_text(rv2[0][0], "new")
+    }
+}
+
+test "SQL VACUUM empty tables and DELETE all rows reset auto rowid" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-vacuum-empty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("VACUUM")?)?
+        let (_, e0) = t_rows(db.exec("SELECT * FROM t")?)?
+        assert e0.len() == 0
+        t_changed(db.exec("INSERT INTO t VALUES (NULL, 'a')")?)?
+        t_changed(db.exec("INSERT INTO t VALUES (NULL, 'b')")?)?
+        let (_, r2) = t_rows(db.exec("SELECT id FROM t")?)?
+        assert r2.len() == 2
+        assert t_is_int(r2[0][0], 1) && t_is_int(r2[1][0], 2)
+
+        // DELETE with no WHERE removes all rows; the empty table still exists
+        // and the next auto rowid restarts at 1.
+        assert t_affected(db.exec("DELETE FROM t")?)? == 2
+        let (_, e1) = t_rows(db.exec("SELECT * FROM t")?)?
+        assert e1.len() == 0
+        t_changed(db.exec("INSERT INTO t VALUES (NULL, 'c')")?)?
+        let (_, r3) = t_rows(db.exec("SELECT id, v FROM t")?)?
+        assert r3.len() == 1
+        assert t_is_int(r3[0][0], 1) && t_is_text(r3[0][1], "c")
+        t_changed(db.exec("VACUUM")?)?
+        let (_, r4) = t_rows(db.exec("SELECT id, v FROM t")?)?
+        assert r4.len() == 1
+        assert t_is_int(r4[0][0], 1) && t_is_text(r4[0][1], "c")
+    }
+}

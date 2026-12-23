@@ -9,9 +9,11 @@
 ///
 /// Mutations rebuild the touched page bytes. A page that outgrows 4096 bytes
 /// splits into two pages and returns `SplitInfo { sep, right }` to its parent;
-/// the root may be replaced by a new internal page. Insertions only add keys;
-/// SQL UPDATE/DELETE rewrite leaf entries in place through the exposed leaf
-/// helpers without rebalancing empty leaves yet.
+/// the root may be replaced by a new internal page. Deletes remove a key,
+/// merge underfull/empty leaves with a sibling when the combined entries fit,
+/// collapse unary internal nodes, and push freed pages onto the catalog's
+/// freelist so later allocations reuse them. `btree_bulk_build` rebuilds a
+/// compact tree at explicit sequential page ids for SQL `VACUUM`.
 namespace sqlpp
 
 pub const NODE_LEAF: u8 = 1
@@ -168,11 +170,56 @@ priv fn child_for(node: InternalNode, key: u64) -> u64 {
     node.rightmost
 }
 
-/// Next page id in the transaction, reserving page 1 first when page 0 is the
-/// catalog of a fresh database.
-priv fn alloc_btree_page(e: view Engine, tx: WriteTx) -> u64 {
+/// Extends the file with the next page id, reserving page 1 first when the
+/// fresh database has only the catalog page 0 (or nothing yet).
+priv fn extend_btree_page(e: view Engine, tx: WriteTx) -> u64 {
     let np = WriteTx.next_page(tx, e)
     if np == 0 { 1 } else { np }
+}
+
+/// Allocates a page for a B+tree node: pops the catalog freelist head when
+/// one exists, otherwise extends the transaction's page range. Updating the
+/// catalog free head dirties page 0, so concurrent allocations from the same
+/// freelist page conflict at commit (first committer wins).
+pub fn btree_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs } fails { Error } {
+    let cat_opt: Option<Vec<u8>> = try {
+        .Some(tx.read(e, 0)?)
+    } catch {
+        Error.NotFound => .None,
+        _ => ?,
+    }
+    match cat_opt {
+        .None => return extend_btree_page(e, tx),
+        .Some(v) => {
+            let cat = std.bytes.Bytes.from_vec(move v)
+            let head = catalog_free_head(cat)?
+            if head == NONE_PAGE {
+                return extend_btree_page(e, tx)
+            }
+            if head == 0 { fail Error.Corrupt }
+            let fv = tx.read(e, head)?
+            let fp = std.bytes.Bytes.from_vec(move fv)
+            let next = decode_free_page(fp)?
+            catalog_set_free_head(mut cat, next)?
+            tx.write(0, cat.view_of())?
+            head
+        },
+    }
+}
+
+/// Frees `page_id` by stamping it as a free page pointing at the old freelist
+/// head and making it the new head in catalog page 0. Writing both pages keeps
+/// validation aware of the freed page so concurrent writers conflict instead
+/// of silently resurrecting/merging stale references.
+priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () needs { std.sys.Fs } fails { Error } {
+    if page_id == 0 { fail Error.Corrupt }
+    let cv = tx.read(e, 0)?
+    let cat = std.bytes.Bytes.from_vec(move cv)
+    let old_head = catalog_free_head(cat)?
+    let fp = encode_free_page(old_head)
+    tx.write(page_id, fp.view_of())?
+    catalog_set_free_head(mut cat, page_id)?
+    tx.write(0, cat.view_of())?
 }
 
 /// Inserts `key -> value` into the tree rooted at `root` and answers the
@@ -183,7 +230,7 @@ pub fn btree_insert(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value:
     match split {
         .None => root,
         .Some(sp) => {
-            let new_root = alloc_btree_page(e, tx)
+            let new_root = btree_alloc_page(e, mut tx)?
             let entries: Vec<InternalEntry> = [InternalEntry { sep: sp.sep, child: root }]
             let page = encode_internal(entries, sp.right)?
             tx.write(new_root, page.view_of())?
@@ -242,7 +289,7 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
             fail Error.Sql { msg: "row too large for a page" }
         }
         let sep = right[0].key
-        let right_id = alloc_btree_page(e, tx)
+        let right_id = btree_alloc_page(e, mut tx)?
         let right_page = btree_encode_leaf(right)?
         tx.write(right_id, right_page.view_of())?
         let left_page = btree_encode_leaf(left)?
@@ -302,7 +349,7 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
                     }
                     q += 1
                 }
-                let right_id = alloc_btree_page(e, tx)
+                let right_id = btree_alloc_page(e, mut tx)?
                 let right_page = encode_internal(right_entries, new_rightmost)?
                 tx.write(right_id, right_page.view_of())?
                 let left_page = encode_internal(left_entries, left_right)?
@@ -444,4 +491,295 @@ priv fn max_rec(e: view Engine, mut tx: WriteTx, page_id: u64) -> Option<u64> ne
         }
     }
     .None
+}
+
+// ---------------------------------------------------------------------------
+// Bulk build (VACUUM compaction).
+// ---------------------------------------------------------------------------
+
+/// Result of `btree_bulk_build`: the new root page id and the first unused
+/// page id after the built tree.
+@derive(Copy)
+pub struct BulkBuildResult {
+    pub root: u64
+    pub next_page: u64
+}
+
+@derive(Copy)
+priv struct BuiltChild {
+    page: u64
+    min_key: u64
+}
+
+/// Builds a compact B+tree from sorted `entries` at sequential page ids
+/// starting at `start_page`, without touching the freelist or catalog. Leaves
+/// are packed greedily up to PAGE_SIZE; internal levels group children evenly
+/// with at most `MAX_INTERNAL_KEYS + 1` children per node. An empty table
+/// becomes one empty leaf at `start_page`. Fails `Error.Sql` when a single
+/// entry does not fit a leaf page.
+pub fn btree_bulk_build(e: view Engine, mut tx: WriteTx, move entries: Vec<LeafEntry>, start_page: u64) -> BulkBuildResult fails { Error } {
+    let next_id = start_page
+    if entries.len() == 0 {
+        let emp = btree_empty_leaf()
+        tx.write(next_id, emp.view_of())?
+        return BulkBuildResult { root: next_id, next_page: next_id + 1 }
+    }
+    let level: Vec<BuiltChild> = []
+    let leaf_entries: Vec<LeafEntry> = []
+    let leaf_bytes: u64 = NODE_HEADER
+    for ent in move entries {
+        let need = 12 + ent.value.len()
+        if leaf_entries.len() > 0 && leaf_bytes + need > PAGE_SIZE {
+            let first_key = leaf_entries[0].key
+            let lp = btree_encode_leaf(leaf_entries)?
+            tx.write(next_id, lp.view_of())?
+            level.push(BuiltChild { page: next_id, min_key: first_key })
+            next_id += 1
+            leaf_entries.clear()
+            leaf_bytes = NODE_HEADER
+        }
+        if NODE_HEADER + need > PAGE_SIZE {
+            fail Error.Sql { msg: "row too large for a page" }
+        }
+        leaf_entries.push(ent)
+        leaf_bytes += need
+    }
+    if leaf_entries.len() > 0 {
+        let first_key = leaf_entries[0].key
+        let lp = btree_encode_leaf(leaf_entries)?
+        tx.write(next_id, lp.view_of())?
+        level.push(BuiltChild { page: next_id, min_key: first_key })
+        next_id += 1
+    }
+    while level.len() > 1 {
+        let n = level.len()
+        let max_children = MAX_INTERNAL_KEYS + 1
+        let groups = (n + max_children - 1) / max_children
+        let base = n / groups
+        let rem = n % groups
+        let next_level: Vec<BuiltChild> = []
+        let at: u64 = 0
+        let g: u64 = 0
+        while g < groups {
+            let sz = base + (if g < rem { 1 } else { 0 })
+            let sep_entries: Vec<InternalEntry> = []
+            let i: u64 = 0
+            while i + 1 < sz {
+                sep_entries.push(InternalEntry { sep: level[at + i + 1].min_key, child: level[at + i].page })
+                i += 1
+            }
+            let rightmost = level[at + sz - 1].page
+            let min_key = level[at].min_key
+            let ip = encode_internal(sep_entries, rightmost)?
+            tx.write(next_id, ip.view_of())?
+            next_level.push(BuiltChild { page: next_id, min_key })
+            next_id += 1
+            at += sz
+            g += 1
+        }
+        level = next_level
+    }
+    let root = level[0].page
+    BulkBuildResult { root, next_page: next_id }
+}
+
+// ---------------------------------------------------------------------------
+// Deletion: leaf merge, internal collapse and freelist release.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct BTreeDelete {
+    pub root: u64
+    pub removed: bool
+}
+
+@derive(Copy)
+priv struct NodeDelete {
+    removed: bool
+    has_replacement: bool
+    replacement: u64
+}
+
+@derive(Copy)
+priv struct ChildPick {
+    child: u64
+    is_entry: bool
+    index: u64
+}
+
+priv fn pick_child(node: InternalNode, key: u64) -> ChildPick {
+    let i: u64 = 0
+    while i < node.entries.len() {
+        if key < node.entries[i].sep {
+            return ChildPick { child: node.entries[i].child, is_entry: true, index: i }
+        }
+        i += 1
+    }
+    ChildPick { child: node.rightmost, is_entry: false, index: 0 }
+}
+
+/// Merges two adjacent leaves into `left_id` when their combined entries fit
+/// one page, frees `right_id`, and answers whether the merge happened.
+priv fn try_merge_leaves(e: view Engine, mut tx: WriteTx, left_id: u64, right_id: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let lpv = tx.read(e, left_id)?
+    let lpage = std.bytes.Bytes.from_vec(move lpv)
+    if btree_page_kind(lpage) != NODE_LEAF { return false }
+    let rpv = tx.read(e, right_id)?
+    let rpage = std.bytes.Bytes.from_vec(move rpv)
+    if btree_page_kind(rpage) != NODE_LEAF { return false }
+    let lentries = btree_decode_leaf(lpage)?
+    let rentries = btree_decode_leaf(rpage)?
+    let lsize = leaf_size(lentries)
+    let rsize = leaf_size(rentries)
+    if lsize + rsize - NODE_HEADER > PAGE_SIZE { return false }
+    let merged: Vec<LeafEntry> = []
+    for ent in move lentries { merged.push(ent) }
+    for ent in move rentries { merged.push(ent) }
+    let mp = btree_encode_leaf(merged)?
+    tx.write(left_id, mp.view_of())?
+    free_btree_page(e, mut tx, right_id)?
+    true
+}
+
+/// After a child leaf lost a key, merges it with its right sibling when
+/// possible, else with its left sibling, provided it is empty or under half a
+/// page and the combined entries fit. Updates `node`'s entries/rightmost to
+/// keep separators attached to the surviving children.
+priv fn rebalance_leaf(e: view Engine, mut tx: WriteTx, mut node: InternalNode, is_entry: bool, idx: u64, child_id: u64, child_page: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    let centries = btree_decode_leaf(child_page)?
+    let csize = leaf_size(centries)
+    if centries.len() > 0 && csize * 2 >= PAGE_SIZE { return false }
+    if is_entry {
+        let right_is_entry = idx + 1 < node.entries.len()
+        let right_id = if right_is_entry { node.entries[idx + 1].child } else { node.rightmost }
+        if try_merge_leaves(e, mut tx, child_id, right_id)? {
+            if right_is_entry {
+                let sep = node.entries[idx + 1].sep
+                let new_entries: Vec<InternalEntry> = []
+                let i: u64 = 0
+                while i < node.entries.len() {
+                    if i == idx {
+                        new_entries.push(InternalEntry { sep, child: node.entries[i].child })
+                    } else if i == idx + 1 {
+                    } else {
+                        new_entries.push(node.entries[i])
+                    }
+                    i += 1
+                }
+                node.entries = new_entries
+            } else {
+                let new_entries: Vec<InternalEntry> = []
+                let i: u64 = 0
+                while i < idx {
+                    new_entries.push(node.entries[i])
+                    i += 1
+                }
+                node.entries = new_entries
+                node.rightmost = child_id
+            }
+            return true
+        }
+        if idx > 0 {
+            let left_id = node.entries[idx - 1].child
+            if try_merge_leaves(e, mut tx, left_id, child_id)? {
+                let sep = node.entries[idx].sep
+                let new_entries: Vec<InternalEntry> = []
+                let i: u64 = 0
+                while i < node.entries.len() {
+                    if i == idx - 1 {
+                        new_entries.push(InternalEntry { sep, child: node.entries[i].child })
+                    } else if i == idx {
+                    } else {
+                        new_entries.push(node.entries[i])
+                    }
+                    i += 1
+                }
+                node.entries = new_entries
+                return true
+            }
+        }
+        return false
+    }
+    if node.entries.len() == 0 { return false }
+    let li = node.entries.len() - 1
+    let left_id = node.entries[li].child
+    if try_merge_leaves(e, mut tx, left_id, child_id)? {
+        let new_entries: Vec<InternalEntry> = []
+        let i: u64 = 0
+        while i < li {
+            new_entries.push(node.entries[i])
+            i += 1
+        }
+        node.entries = new_entries
+        node.rightmost = left_id
+        return true
+    }
+    false
+}
+
+priv fn delete_node(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64) -> NodeDelete needs { std.sys.Fs } fails { Error } {
+    let pv = tx.read(e, page_id)?
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kind = btree_page_kind(page)
+    if kind == NODE_LEAF {
+        let entries = btree_decode_leaf(page)?
+        let out: Vec<LeafEntry> = []
+        let removed = false
+        for ent in move entries {
+            if ent.key == key {
+                removed = true
+            } else {
+                out.push(ent)
+            }
+        }
+        if !removed { return NodeDelete { removed: false, has_replacement: false, replacement: 0 } }
+        let newp = btree_encode_leaf(out)?
+        tx.write(page_id, newp.view_of())?
+        return NodeDelete { removed: true, has_replacement: false, replacement: 0 }
+    }
+    if kind != NODE_INTERNAL { fail Error.Corrupt }
+    let node = decode_internal(page)?
+    let pick = pick_child(node, key)
+    let cres = delete_node(e, mut tx, pick.child, key)?
+    if !cres.removed { return NodeDelete { removed: false, has_replacement: false, replacement: 0 } }
+    let node_changed = false
+    if cres.has_replacement {
+        if pick.is_entry {
+            node.entries[pick.index].child = cres.replacement
+        } else {
+            node.rightmost = cres.replacement
+        }
+        free_btree_page(e, mut tx, pick.child)?
+        node_changed = true
+    } else {
+        let cpv = tx.read(e, pick.child)?
+        let cpage = std.bytes.Bytes.from_vec(move cpv)
+        if btree_page_kind(cpage) == NODE_LEAF {
+            if rebalance_leaf(e, mut tx, mut node, pick.is_entry, pick.index, pick.child, cpage)? {
+                node_changed = true
+            }
+        }
+    }
+    if node.entries.len() == 0 {
+        return NodeDelete { removed: true, has_replacement: true, replacement: node.rightmost }
+    }
+    if node_changed {
+        let outp = encode_internal(node.entries, node.rightmost)?
+        tx.write(page_id, outp.view_of())?
+    }
+    NodeDelete { removed: true, has_replacement: false, replacement: 0 }
+}
+
+/// Deletes one key from the tree rooted at `root`: rewrites the leaf, merges
+/// underfull/empty leaves with a neighbor when they fit, collapses unary
+/// internal nodes, frees removed pages onto the catalog freelist and answers
+/// the possibly new root plus whether the key was present.
+pub fn btree_delete(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> BTreeDelete needs { std.sys.Fs } fails { Error } {
+    let res = delete_node(e, mut tx, root, key)?
+    if !res.removed { return BTreeDelete { root, removed: false } }
+    if res.has_replacement && res.replacement != root {
+        free_btree_page(e, mut tx, root)?
+        return BTreeDelete { root: res.replacement, removed: true }
+    }
+    BTreeDelete { root, removed: true }
 }

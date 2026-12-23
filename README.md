@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4): `Db.exec` / explicit transactions for `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and `SELECT ... WHERE`, and flock/snapshot-registry coordination so multiple processes can write concurrently. No secondary indexes, joins or pagination yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
+**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`, `SELECT ... WHERE` and `VACUUM`, and flock/snapshot-registry coordination so multiple processes can write concurrently. No secondary indexes, joins or pagination yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
 
 ## What works today
 
@@ -27,9 +27,12 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 - `Db.open(path)` wraps the engine. `Db.exec(sql)` parses and runs one statement in an auto-commit transaction, retrying optimistic conflicts up to 16 times.
 - Explicit transactions: `Db.begin_tx(mode)` → `SqlTx.exec(db, sql)` → `Db.commit_tx` (`.Committed`/`.Conflict`) or `Db.rollback_tx`.
 - Supported SQL: `CREATE TABLE name (col INTEGER|TEXT, ...)`, `INSERT INTO name [(cols)] VALUES (literals)`, `UPDATE name SET col = literal, ... [WHERE ...]`, `DELETE FROM name [WHERE ...]`, `SELECT * | col, ... FROM name [WHERE col <op> literal [AND ...]]`. Keywords are case-insensitive; strings use `''` escaping.
-- UPDATE/DELETE rewrite affected B-tree leaf pages in place (preserving key order); empty leaves are not merged/reclaimed yet, updating an `INTEGER PRIMARY KEY` column is refused, and a row that no longer fits its leaf page fails with a SQL error.
-- Storage: page 0 is the catalog; each table is an ordered B+tree keyed by rowid (hidden, or the `INTEGER PRIMARY KEY` column) whose leaf entries hold tagged row values (NULL, i64, UTF-8 text). `SELECT` walks rows in key order, `INTEGER PRIMARY KEY` inserts reject duplicates (NULL gets max+1), and rows keep sorted order across splits.
-- Concurrent writers on different tables touch disjoint pages and both commit; two writers inserting into the same table touch the same tail page, so the second gets `.Conflict` and retries.
+- UPDATE rewrites affected B-tree leaf pages in place (preserving key order); updating an `INTEGER PRIMARY KEY` column is refused, and a row that no longer fits its leaf page fails with a SQL error.
+- DELETE removes matching keys through `btree_delete`: leaves below half a page (or empty) merge with a sibling when their combined entries fit, unary internal nodes collapse into their remaining child, the root may become a leaf, and every removed leaf/internal page is pushed onto a `FREE`-stamped page freelist.
+- `btree_alloc_page` pops freelist pages before extending the file, so freed pages are reused by later splits/new tables; freelist updates rewrite catalog page 0 (preserving tables) and participate in optimistic conflict validation.
+- `VACUUM` rebuilds every table into a dense B+tree at sequential page ids starting at 1, clears the freelist, touches all old pages for conflict detection, rewrites catalog page 0 and shrinks the committed page count. `Db.checkpoint()` materializes the compacted state and truncates the main file to the shrunk page count; active snapshots still read pre-shrink pages.
+- Storage: page 0 is the catalog (`CAT3`: table metadata + freelist head); each table is an ordered B+tree keyed by rowid (hidden, or the `INTEGER PRIMARY KEY` column) whose leaf entries hold tagged row values (NULL, i64, UTF-8 text). `SELECT` walks rows in key order, `INTEGER PRIMARY KEY` inserts reject duplicates (NULL gets max+1), and rows keep sorted order across splits and merges.
+- Concurrent writers on different tables touch disjoint pages and both commit; writers that allocate from the freelist, split a root or `VACUUM` touch catalog page 0 (and `VACUUM` touches all old pages), so overlapping writers get `.Conflict` and retry.
 
 ## Layout
 
@@ -37,15 +40,15 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 |---|---|
 | `engine.blood` | `Engine`, `WriteTx`, `ReadTx`: open/recovery, reads, validation/commit, checkpoint, shared-mode locks/registry |
 | `wal.blood` | Constants, errors and the on-disk WAL header/record codec |
-| `storage.blood` | Row encoding, slotted heap pages, catalog page |
-| `btree.blood` | Ordered B+tree pages: leaf/internal encoding, insert/splits, get, collect, max key |
+| `storage.blood` | Row encoding, slotted heap pages, `CAT3` catalog, free-page codec |
+| `btree.blood` | Ordered B+tree: leaf/internal encoding, insert/splits, delete/merge, freelist allocation, bulk build, get/scan/collect, max key |
 | `sql.blood` | Lexer, parser and AST for the SQL subset |
 | `db.blood` | `Db`, `SqlTx`, execution, auto-commit retry, scripts, TSV formatting |
 | `main.blood` | CLI entry (`sqlpp.main`): runs SQL arguments or stdin, prints TSV rows |
-| `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery |
-| `storage_tests.blood` | Row/page/catalog round-trips |
-| `btree_tests.blood` | B+tree ordering, lookups, duplicates, splits, persistence |
-| `sql_tests.blood` | SQL end-to-end, explicit transactions, conflicts, rollback, B-tree tables |
+| `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery, explicit page-count shrink |
+| `storage_tests.blood` | Row/page/catalog/free-page codecs |
+| `btree_tests.blood` | B+tree ordering, lookups, duplicates, splits, delete/merge, freelist reuse, bulk build, persistence |
+| `sql_tests.blood` | SQL end-to-end, explicit transactions, conflicts, rollback, B-tree tables, freelist reuse, `VACUUM` |
 | `shared_tests.blood` | Cross-engine shared mode: disjoint commits, conflicts, snapshots, checkpoint, SQL |
 
 ## CLI
@@ -92,6 +95,9 @@ match db.exec("SELECT name FROM users WHERE id = 1")? {
     .Rows { columns, rows } => { /* columns: [name]; rows: [[Text("Alice")]] */ },
     .Changed { .. } => {},
 }
+let _ = db.exec("DELETE FROM users WHERE id = 1")?
+let _ = db.exec("VACUUM")?          // compact, shrink logical page count
+let _ = db.checkpoint()?            // materialize + truncate WAL/main file
 sqlpp.Db.close(move db)
 ```
 

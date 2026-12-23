@@ -96,20 +96,40 @@ test "catalog round-trips table and column metadata" {
             ],
         },
     ]
-    let page = encode_catalog(tables)?
+    let page = encode_catalog(Catalog { tables, free_head: 42 })?
+    assert catalog_free_head(page)? == 42
     let back = decode_catalog(page)?
-    assert back.len() == 2
-    assert back[0].name == "users"
-    assert back[0].root == 3
-    assert back[0].pk_col == 0
-    assert back[0].cols.len() == 2
-    assert back[0].cols[0].name == "id"
-    assert back[0].cols[0].kind is .Int
-    assert back[0].cols[1].name == "name"
-    assert back[0].cols[1].kind is .Text
-    assert back[1].name == "notes"
-    assert back[1].root == 9
-    assert back[1].pk_col == NO_PK
-    assert back[1].cols.len() == 1
-    assert back[1].cols[0].name == "body"
+    assert back.free_head == 42
+    assert back.tables.len() == 2
+    assert back.tables[0].name == "users"
+    assert back.tables[0].root == 3
+    assert back.tables[0].pk_col == 0
+    assert back.tables[0].cols.len() == 2
+    assert back.tables[0].cols[0].name == "id"
+    assert back.tables[0].cols[0].kind is .Int
+    assert back.tables[0].cols[1].name == "name"
+    assert back.tables[0].cols[1].kind is .Text
+    assert back.tables[1].name == "notes"
+    assert back.tables[1].root == 9
+    assert back.tables[1].pk_col == NO_PK
+    assert back.tables[1].cols.len() == 1
+    assert back.tables[1].cols[0].name == "body"
+
+    // Rewriting just the freelist head keeps tables intact.
+    let page2 = page
+    catalog_set_free_head(mut page2, NONE_PAGE)?
+    assert catalog_free_head(page2)? == NONE_PAGE
+    let back2 = decode_catalog(page2)?
+    assert back2.tables.len() == 2 && back2.free_head == NONE_PAGE
+}
+
+test "free page codec records next pointer and rejects bad magic" {
+    let p = encode_free_page(77)
+    assert decode_free_page(p)? == 77
+    let bad = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    let res: Option<Error> = try {
+        let _ = decode_free_page(bad)?
+        .None
+    } catch { err => .Some(err) }
+    assert t_is_corrupt(res)
 }

@@ -12,8 +12,12 @@ pub const NO_PK: u64 = 0xffff_ffff_ffff_ffff
 
 const PAGE_HEADER: u64 = 16
 const SLOT_SIZE: u64 = 4
-/// Little-endian u32 for the ASCII bytes `CAT2`.
-priv const CATALOG_MAGIC: u32 = 0x3254_4143
+/// Little-endian u32 for the ASCII bytes `CAT3`.
+priv const CATALOG_MAGIC: u32 = 0x3354_4143
+/// Little-endian u32 for the ASCII bytes `FREE` that starts a free page.
+priv const FREE_MAGIC: u32 = 0x4545_5246
+/// Free-page header: u32 magic, u32 reserved, u64 next free page id.
+priv const FREE_HEADER: u64 = 16
 
 /// Column storage kind supported by the SQL subset.
 @derive(Copy, Eq)
@@ -54,6 +58,32 @@ pub struct TableInfo {
     /// `NO_PK` when the table has only the hidden rowid.
     pub pk_col: u64
     pub cols: Vec<Column>
+}
+
+/// Page-0 catalog contents: table metadata plus the freelist head page id
+/// (`NONE_PAGE` when the freelist is empty).
+pub struct Catalog {
+    pub tables: Vec<TableInfo>
+    pub free_head: u64
+}
+
+// ---------------------------------------------------------------------------
+// Free pages.
+// ---------------------------------------------------------------------------
+
+/// Encodes a free page: `FREE` magic, zero reserved field, next free page id.
+pub fn encode_free_page(next: u64) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    p.put_u32_le(0, FREE_MAGIC)
+    p.put_u64_le(8, next)
+    p
+}
+
+/// Validates a free page and answers the next free page id.
+pub fn decode_free_page(p: std.bytes.Bytes) -> u64 fails { Error } {
+    if p.len() < FREE_HEADER { fail Error.Corrupt }
+    if b_u32(p, 0) != FREE_MAGIC { fail Error.Corrupt }
+    b_u64(p, 8)
 }
 
 // ---------------------------------------------------------------------------
@@ -208,12 +238,14 @@ priv fn kind_byte(kind: ColKind) -> u8 {
     if kind is .Int { 1 } else { 2 }
 }
 
-/// Serializes the catalog; fails `Error.Sql` when it cannot fit page 0.
-pub fn encode_catalog(tables: Vec<TableInfo>) -> std.bytes.Bytes fails { Error } {
+/// Serializes the catalog (CAT3: magic, table count, freelist head, tables);
+/// fails `Error.Sql` when it cannot fit page 0.
+pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
     let out = std.bytes.Bytes.new()
     out.push_u32_le(CATALOG_MAGIC)
-    out.push_u32_le(tables.len().to_u32())
-    for t in tables {
+    out.push_u32_le(catalog.tables.len().to_u32())
+    out.push_u64_le(catalog.free_head)
+    for t in catalog.tables {
         out.push_u16_le(t.name.len().to_u16())
         out.push_str(t.name)
         out.push_u64_le(t.root)
@@ -228,6 +260,20 @@ pub fn encode_catalog(tables: Vec<TableInfo>) -> std.bytes.Bytes fails { Error }
     if out.len() > PAGE_SIZE { fail Error.Sql { msg: "catalog page is full" } }
     out.resize(PAGE_SIZE, 0)
     out
+}
+
+/// Reads the freelist head from an encoded catalog page.
+pub fn catalog_free_head(page: std.bytes.Bytes) -> u64 fails { Error } {
+    if page.len() < FREE_HEADER { fail Error.Corrupt }
+    if b_u32(page, 0) != CATALOG_MAGIC { fail Error.Corrupt }
+    b_u64(page, 8)
+}
+
+/// Rewrites just the freelist head of an encoded catalog page in place.
+pub fn catalog_set_free_head(mut page: std.bytes.Bytes, head: u64) fails { Error } {
+    if page.len() < FREE_HEADER { fail Error.Corrupt }
+    if b_u32(page, 0) != CATALOG_MAGIC { fail Error.Corrupt }
+    page.put_u64_le(8, head)
 }
 
 priv fn take_u16(page: std.bytes.Bytes, mut pos: u64) -> u64 fails { Error } {
@@ -253,12 +299,13 @@ priv fn take_str(page: std.bytes.Bytes, mut pos: u64, len: u64) -> str fails { E
     txt
 }
 
-pub fn decode_catalog(page: std.bytes.Bytes) -> Vec<TableInfo> fails { Error } {
-    if page.len() < 8 { fail Error.Corrupt }
+pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
+    if page.len() < FREE_HEADER { fail Error.Corrupt }
     if b_u32(page, 0) != CATALOG_MAGIC { fail Error.Corrupt }
     let count = b_u32(page, 4).to_u64()
+    let free_head = b_u64(page, 8)
     let out: Vec<TableInfo> = []
-    let pos: u64 = 8
+    let pos: u64 = 16
     let ti: u64 = 0
     while ti < count {
         let name_len = take_u16(page, mut pos)?
@@ -287,5 +334,5 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Vec<TableInfo> fails { Error } {
         out.push(TableInfo { name: tname, root, pk_col, cols })
         ti += 1
     }
-    out
+    Catalog { tables: out, free_head }
 }

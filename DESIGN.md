@@ -11,10 +11,10 @@ Done in M1 (storage engine):
 - Validation at commit for the write set (always) and read set (`.Serializable`).
 - Recovery that cuts torn/uncommitted tails, and a safe full checkpoint gated on oldest active snapshot.
 
-Done in M4 (B+tree tables):
+Done in M4 (B+tree tables, fast paths, space reclamation and vacuum):
 
-- `btree.blood`: ordered B+tree over engine pages (leaf/internal nodes, insert with leaf and internal splits, point get, ordered collect, max key). Table rows are keyed by rowid (`u64` key with sign-bit transform so unsigned order matches signed rowid order).
-- SQL tables now live in B+trees instead of heap page chains: catalog stores each table's root page and `pk_col` (column index aliasing the rowid, or `NO_PK` for a hidden auto rowid). `INTEGER PRIMARY KEY` rejects duplicates and auto-assigns max+1 for NULL; `SELECT` returns rows in key order; `UPDATE`/`DELETE` rewrite affected leaf entries in place.
+- `btree.blood`: ordered B+tree over engine pages (leaf/internal nodes, insert with leaf and internal splits, point get, ordered collect, range scan, max key, deletion with leaf merging and internal collapse, freelist page allocation, bulk build). Table rows are keyed by rowid (`u64` key with sign-bit transform so unsigned order matches signed rowid order).
+- SQL tables live in B+trees instead of heap page chains: catalog (`CAT3`) stores each table's root page, `pk_col` (column index aliasing the rowid, or `NO_PK` for a hidden auto rowid) and the freelist head. `INTEGER PRIMARY KEY` rejects duplicates and auto-assigns max+1 for NULL; `SELECT` returns rows in key order and uses point/range fast paths for IPK predicates; `UPDATE` rewrites affected leaf entries in place; `DELETE` removes keys through `btree_delete`, merging underfull leaves and freeing dead pages to the freelist; `VACUUM` rebuilds tables densely and shrinks the committed page count (engine `WriteTx.set_page_count`; checkpoint truncates the main file).
 
 Done in M3 (cross-process shared mode):
 
@@ -29,16 +29,16 @@ Done in M2 (minimal SQL layer):
 
 Not yet (see Roadmap):
 
-- Secondary indexes, joins/aggregates/ORDER BY, point/range fast paths using the B-tree, updating an `INTEGER PRIMARY KEY`; leaf merges/freelist/free-space reclamation and vacuum; overflow pages for rows larger than a leaf.
-- Cross-process writers (shared-memory index + file locks), or internal thread synchronization.
+- Secondary indexes, joins/aggregates/ORDER BY, updating an `INTEGER PRIMARY KEY`; overflow pages for rows larger than a leaf.
+- Cross-process writers beyond the coarse `<path>-lock` + WAL rescan (shared-memory index + byte-range locks + group commit), stale snapshot-slot cleanup, or internal thread synchronization.
 - Row-level conflict resolution/merge on hot pages.
-- Incremental checkpointing, WAL recycling beyond full reset, vacuum/GC of old versions.
+- Incremental checkpointing, WAL recycling beyond full reset, version/WAL GC for active snapshots, crash-injection/model-checked verification.
 
 ## Files and format
 
 ### Main file `<path>`
 
-Raw pages, page `p` at byte offset `p * PAGE_SIZE` (`PAGE_SIZE = 4096`). It contains exactly the state materialized by the last checkpoint (`base_txid`, `base_pages` recorded in the WAL header). Pages never shrink; a commit can grow the page count. Pages between `base_pages` and a committed `page_count` that have no WAL version read as zero pages.
+Raw pages, page `p` at byte offset `p * PAGE_SIZE` (`PAGE_SIZE = 4096`). It contains exactly the state materialized by the last checkpoint (`base_txid`, `base_pages` recorded in the WAL header). A commit can grow the page count, or shrink it when the transaction requested an explicit page count (`WriteTx.set_page_count`, used by `VACUUM`); checkpoint truncates the main file to the committed `page_count`. Pages between `base_pages` and a committed `page_count` that have no WAL version read as zero pages.
 
 ### WAL file `<path>-wal`
 
@@ -65,11 +65,11 @@ Record header (32 bytes), followed by `payload_len` payload bytes:
 | 4 | 1 | kind | `1` = page record, `2` = commit record |
 | 5 | 3 | reserved | zeros |
 | 8 | 8 | txid | committing transaction id |
-| 16 | 8 | page_no | page number for `KIND_PAGE`; new page count for `KIND_COMMIT` |
+| 16 | 8 | page_no | page number for `KIND_PAGE`; committed page count for `KIND_COMMIT` (may shrink below the previous count) |
 | 24 | 4 | payload_len | `4096` for page records, `0` for commit records |
 | 28 | 4 | crc | CRC-32 of header bytes 0..28 followed by the payload |
 
-A transaction's records are appended contiguously in one write: all page records for its dirty pages (each carrying the full page), then one commit record with the final page count. The commit record is the commit point.
+A transaction's records are appended contiguously in one write: all page records for its dirty pages (each carrying the full page), then one commit record with the final page count. The commit record is the commit point. A shrinking transaction (`VACUUM`) may carry page frames whose page id is `>= page_no`; they stay in the WAL for older snapshots and conflict validation but are invisible to new snapshots (which see `page_no` pages), and are dropped when the checkpoint truncates the file.
 
 ## Transactions and concurrency
 
@@ -83,7 +83,7 @@ State in memory (`Engine`):
 ### Begin
 
 - `begin_read` / `begin_write` capture `snapshot = last_txid` and register an active snapshot.
-- A writer owns a private `dirty: Map<page, [u8; 4096]>`, `max_page`, a `reads` set, and its isolation mode.
+- A writer owns a private `dirty: Map<page, [u8; 4096]>`, `max_page`, a `reads` set, its isolation mode, and an optional `trim_pages` final page count (`WriteTx.set_page_count`).
 
 ### Execution
 
@@ -94,7 +94,7 @@ State in memory (`Engine`):
 
 1. **Validate**: for every dirty page, conflict if `latest_txid(page) > snapshot`. For `.Serializable`, also conflict if a read page not in the write set has `latest_txid(page) > snapshot`. Snapshot isolation = write-write validation only.
 2. On conflict: unregister the snapshot and return `.Conflict`; no txid is assigned and nothing is written. The caller retries on a fresh snapshot.
-3. Assign `txid = last_txid + 1` and compute `new_pages = max(page_count, tx.max_page)`.
+3. Assign `txid = last_txid + 1` and compute `new_pages`: `trim_pages` when explicitly set, otherwise `max(page_count, tx.max_page)`. Dirty frames beyond `new_pages` are still written (and validated) for older snapshots/conflict detection.
 4. Encode all page records plus the commit record into one buffer and append at `wal_end` with one `write_at`, then sync (`std.sys.Fs.sync(..., .Stable)`). If append/sync fails: best-effort truncate back to `wal_end`, return `Error.Io`; reopen before trusting the outcome.
 5. Publish in memory: add versions, push the size mark, advance `last_txid`, `page_count`, `wal_end`. Note `wal_end` and versions are updated only after the write and sync succeed.
 
@@ -123,7 +123,7 @@ Conflict granularity is per page: writers on disjoint pages all commit, while tw
 - Scan records from offset 64:
   - Require a complete 32-byte header with valid magic, a known kind, exact payload length (`4096` for page, `0` for commit), full payload bytes, and matching record CRC; otherwise stop scanning (torn tail).
   - Accumulate page frames of one txid (a page frame with txid `<= last_txid` or a commit record with txid `<= last_txid` is `.Corrupt`; a txid change before the commit record ends the scan as a torn tail).
-  - A commit record with txid `> last_txid`, matching any pending frames, and `page_no >= page_count` applies all pending page versions, records its size mark, advances `last_txid`/`page_count`, and moves `committed_end` to the end of that commit record.
+  - A commit record with txid `> last_txid` and matching pending frames applies all pending page versions, records its size mark (`page_no`, which may be smaller than the previous `page_count` after `VACUUM`), advances `last_txid`/`page_count`, and moves `committed_end` to the end of that commit record.
 - If bytes remain after the last committed record (torn header/payload, bad CRC, uncommitted page frames, garbage), truncate the WAL to `committed_end` and sync.
 
 Crash-safety argument: records are self-checking and applied only through a valid commit record, so a crash during append leaves an incomplete or uncommitted tail that recovery cuts; a torn page payload before a commit record invalidates the scan before the commit record can be reached.
@@ -132,8 +132,8 @@ Crash-safety argument: records are self-checking and applied only through a vali
 
 The oldest active snapshot is the horizon. If any active snapshot (reader or writer) is `< last_txid`, return `.Busy` without touching files. Otherwise:
 
-1. For every page with at least one WAL version, read its latest committed version and write it to the main file at `page * PAGE_SIZE`.
-2. Truncate the main file to `page_count * PAGE_SIZE` (fills gaps/new pages with zeros) and sync it (`Stable`).
+1. For every page `< page_count` with at least one WAL version, read its latest committed version and write it to the main file at `page * PAGE_SIZE` (frames beyond `page_count` left by a shrinking transaction are skipped).
+2. Truncate the main file to `page_count * PAGE_SIZE` (fills gaps/new pages with zeros and drops tail pages after `VACUUM`) and sync it (`Stable`).
 3. Write a fresh WAL header with `salt + 1`, `base_txid = last_txid`, `base_pages = page_count`, truncate the WAL to 64 bytes, and sync it.
 4. Clear in-memory versions/sizes and reset `wal_end = 64`, `base_txid`, `base_pages`.
 
@@ -143,10 +143,10 @@ Ordering makes a crash between steps safe: if it happens before the WAL reset, t
 
 Pages are opaque to the engine; the SQL layer gives them meaning:
 
-- **Page 0 — catalog.** Serialized (`CAT1` magic, table count, then per table: name, root page, column count, columns with `Int`/`Text` kind) and zero-padded to 4096 bytes. `CREATE TABLE` rewrites page 0; `INSERT`/`SELECT` only read it, and Snapshot isolation does not validate the read set, so concurrent inserts into different tables do not conflict on the catalog.
+- **Page 0 — catalog.** In M2 this was `CAT1`; M4 replaced it with `CAT3` (magic, table count, freelist head, then per table: name, root page, `pk_col`, column count, columns with `Int`/`Text` kind), zero-padded to 4096 bytes. `SELECT` only reads it; DDL/root changes and freelist updates rewrite page 0.
 - **Table pages — slotted heap (M2; superseded by B+tree in M4).** `storage.blood` keeps the slotted page helpers and tests; SQL tables now use the B+tree described in the M4 section.
 - **Row cells.** Tagged fields: `0` NULL, `1` followed by little-endian i64, `2` followed by u32 byte length and UTF-8 bytes.
-- **Page allocation (unchanged in M4).** A transaction takes the next page id as `max(snapshot_page_count, highest_written_page + 1)`, with page 1 as the first data page when the catalog page 0 is being created on a fresh database (page 0 is reserved). No allocator page is updated on INSERT, so writers touching different tables stay on disjoint pages. Two writers that both grow from the same snapshot pick the same new page id; the engine's page validation turns that into `.Conflict` for the second committer, which retries on a fresh snapshot. B+tree splits allocate pages the same way, immediately writing each new page so ids stay distinct within a transaction; a root split rewrites catalog page 0, which can serialize concurrent splitters.
+- **Page allocation (M4d).** Page 0 is reserved for the catalog; data pages start at 1. `btree_alloc_page` first pops the catalog freelist head (reading the `FREE` page's next pointer and rewriting the catalog free head) and otherwise takes `max(snapshot_page_count, highest_written_page + 1)`. Allocation from the freelist or extension that requires a root-split catalog rewrite dirties page 0, so overlapping allocations conflict optimistically. Freed pages are stamped with `FREE` magic + next pointer and pushed onto the freelist; writing the freed page and catalog head makes concurrent writers touching that page conflict instead of resurrecting stale references.
 - **SQL execution.** `exec_stmt` loads the catalog through the transaction (so DDL/DML/rows of the same transaction are visible to it), then dispatches:
   - `CREATE TABLE`: rejects duplicates, allocates the root page, writes the empty root page and the updated catalog page.
   - `INSERT`: resolves the target columns (full row or named subset), type-checks each value against the column kind (NULL always allowed), encodes the row and appends it to the table's last page with room; if none has room, it allocates a new page, links it from the previous last page, and writes both.
@@ -179,32 +179,36 @@ File `btree.blood`. Pages are either leaves (`type=1`) or internal nodes (`type=
 
 - **Leaf**: entries sorted ascending by `u64 key`: `u64 key`, `u32 value_len`, value bytes, packed after offset 16; count at offset 2. A leaf needing > 4096 bytes splits at `len/2`: left stays in the original page, right is a freshly allocated page, and the first key of the right leaf becomes the separator returned to the parent. Inserting a duplicate key fails `Error.Sql`.
 - **Internal**: up to `MAX_INTERNAL_KEYS = 16` prototype separators stored as fixed 16-byte `(u64 sep, u64 left_child)` entries after offset 16, plus `rightmost_child`. Invariant: every key in `left_child` is `< sep`, and the next child's keys are `>= sep`. Search descends to the first `left_child` whose `sep > key`, else `rightmost_child`. When a child splits at index `at`, the parent inserts `(sp.sep, old_child)` at `at` and replaces the old entry's child (or its rightmost) with `sp.right`; if the parent exceeds 16 separators it splits at `len/2`, promoting that middle separator and returning a new `SplitInfo` upward. A root split allocates a new root internal page with one entry `(sep, old_root)` and rightmost `sp.right`, and the SQL layer updates the catalog root.
-- **Lookups/scans**: `btree_get` walks one path to a leaf and linearly checks entries; `btree_collect` recursively walks all leaves in order; `btree_scan_range(has_lo, lo, has_hi, hi)` walks only subtrees that can intersect the inclusive range (skips a child when its separator `<= lo`, skips children whose lower separator `> hi`, stops once a separator exceeds `hi`, and filters leaf entries); `btree_max_key` walks from the rightmost child leftward to the first non-empty leaf (empty leaves can result from DELETE).
+- **Delete / merge**: `btree_delete` finds the leaf, removes the key (or returns `removed=false`), then walks back up. An internal node whose child was replaced (collapsed) updates its pointer and frees the old child page. A leaf that is empty or under half a page merges with its right sibling when their combined entries fit one page (else with its left sibling, if it is a leaf), keeping the left page, freeing the right page, and transferring the right child's upper separator to the survivor; a rightmost child merges into its left sibling and becomes the new rightmost. If a node's entries become empty it collapses to its `rightmost` child (returned to the parent as a replacement); the root collapses to that child and frees the old root page. Root leaf stays as a single empty leaf when the last key is deleted. Because bulk-built trees collapse internal nodes to leaves, trees can become heterogeneous in depth; lookups/scans/inserts still work, and leaf merges only combine with leaf siblings. Separators may become stale lower bounds after deleting a subtree minimum, which remains valid (`max(left) < sep <= min(right)`).
+- **Bulk build**: `btree_bulk_build(entries, start_page)` packs sorted entries greedily into leaves of up to 4096 bytes (one empty leaf for an empty table), then builds internal levels bottom-up in `O(log_17 leaves)` levels, distributing children evenly into groups of at most 17 (16 separators + rightmost) and assigning sequential page ids without touching the freelist/catalog. It returns `{ root, next_page }`.
+- **Lookups/scans**: `btree_get` walks one path to a leaf and linearly checks entries; `btree_collect` recursively walks all leaves in order; `btree_scan_range(KeyBounds{has_lo, lo, has_hi, hi})` walks only subtrees that can intersect the inclusive range (skips a child when its separator `<= lo`, skips children whose lower separator `> hi`, stops once a separator exceeds `hi`, and filters leaf entries); `btree_max_key` walks from the rightmost child leftward to the first non-empty leaf (only a root leaf can be empty after deletes).
 - **Rowid mapping**: `btree_key_of_rowid(n) = n.to_u64() ^ 0x8000_0000_0000_0000` so unsigned key order equals signed rowid order; `btree_rowid_of_key` reverses it.
 
 SQL integration (`db.blood`, `storage.blood`, `sql.blood`):
 
-- Catalog format `CAT2`: each `TableInfo` stores `name`, `root`, `pk_col` (`NO_PK = 2^64-1` for a hidden rowid), columns. `ColSpec` carries `primary`; `CREATE TABLE` accepts at most one `INTEGER PRIMARY KEY` and refuses other primary-key declarations.
-- `INSERT`: builds the row, then picks the key. With an `INTEGER PRIMARY KEY` column: an `Int` column value is the key, `NULL` assigns `max_key.rowid + 1` into that column. Without an explicit key, the hidden rowid is `max_key.rowid + 1` (1 on an empty tree). Encoding the row and calling `btree_insert` returns the possibly new root; when it changed, the catalog page 0 is rewritten. NULL/type checks happen before the insert.
+- Catalog format `CAT3`: magic `CAT3`, table count, `free_head` (`NONE_PAGE = 2^64-1` when empty), then each `TableInfo` (`name`, `root`, `pk_col` with `NO_PK` for a hidden rowid, columns). `ColSpec` carries `primary`; `CREATE TABLE` accepts at most one `INTEGER PRIMARY KEY` and refuses other primary-key declarations. `catalog_free_head`/`catalog_set_free_head` patch just the head field in place so B-tree allocation/free does not decode/rewrite the table list.
+- `INSERT`: builds the row, then picks the key. With an `INTEGER PRIMARY KEY` column: an `Int` column value is the key, `NULL` assigns `max_key.rowid + 1` into that column. Without an explicit key, the hidden rowid is `max_key.rowid + 1` (1 on an empty tree). Encoding the row and calling `btree_insert` returns the possibly new root; splits/root replacement call `btree_alloc_page` (which may pop the freelist and update catalog page 0), and when the root changed the catalog is reloaded from page 0 (preserving the updated `free_head`), its root updated and page 0 re-encoded. NULL/type checks happen before the insert. `CREATE TABLE` uses the same reload pattern after allocating its root; `DELETE` reloads page 0 when a merge/collapse changes the root so freelist updates survive.
 - `SELECT`: `key_range` derives an inclusive key range from predicates on the `INTEGER PRIMARY KEY` column (`=` tightens both bounds, `>=`/`>` lower, `<=`/`<` upper, `>` at key `u64::MAX` or `<` at key `0` marks the range empty, non-integer/NULL comparisons mark it empty, `!=` does not narrow). If a single point remains (`lo == hi`) the query does one `btree_get`; if any bound narrowed it runs `btree_scan_range`; otherwise it uses `btree_collect`. Every candidate row is still decoded and checked by the full AND predicate filter (so `!=` combinations stay correct), then output columns are projected in key order.
 - `UPDATE`: refuses changing an `INTEGER PRIMARY KEY` column (`Error.Sql`); otherwise recursively walks internal children to leaves, decodes matching rows, applies assignments, re-encodes entries (keys unchanged) and rewrites only changed leaves.
-- `DELETE`: recursively rewrites leaves omitting matching entries; empty leaves stay in the tree (no rebalancing/merging/freelist yet), and internal separators remain valid because deleting keys only raises subtree minima.
-- **Limits**: no leaf merging/free-space reclamation; a single value/row still must fit a 4096-byte leaf (no overflow pages); low prototype fanout (16 keys per internal page); no secondary indexes; range/point fast paths only cover the `INTEGER PRIMARY KEY` column, not other columns.
+- `DELETE`: uses `candidate_entries` (the same IPK point/range fast path as `SELECT`) to find matching keys, then calls `btree_delete` for each key, updating the local root; when the root changes the catalog page 0 is reloaded (keeping freelist changes) and its table root rewritten. Unchanged leaves and non-matching rows are untouched.
+- `VACUUM` (`Stmt.Vacuum`, auto-commit/retry like any write): collects all entries per table in order, calls `btree_bulk_build` starting at page 1 to lay all table trees sequentially, rewrites catalog page 0 with the new roots and `free_head = NONE_PAGE`, dirties every old page beyond the compact layout with a zero page (so concurrent writers on pre-vacuum pages conflict even though those pages are being truncated), and calls `WriteTx.set_page_count(next_id)`. Data is preserved; logical `committed_pages` shrinks; `Db.checkpoint()` (or `Engine.checkpoint`) truncates the main file and drops tail WAL frames. Old snapshots still see their pre-vacuum versions/page count because WAL version selection is by txid and `pages_at(snapshot)` uses the snapshot's size mark.
+- **Limits**: a single value/row still must fit a 4096-byte leaf (no overflow pages); low prototype fanout (16 keys per internal page); no secondary indexes; range/point fast paths only cover the `INTEGER PRIMARY KEY` column; UPDATE still refuses changing an `INTEGER PRIMARY KEY` column and cannot move a row between pages; B-tree internal nodes only collapse when unary (no proactive internal redistribution), and leaf merges need combined entries to fit one page; `VACUUM` rewrites the whole database and conflicts with any concurrent writer that touched a pre-vacuum page; allocator/freelist updates serialize on catalog page 0.
 
 ## Testing
 
 `engine_tests.blood` covers:
 
 - commit, page growth with zero-filled gaps, checkpoint, close/reopen recovery;
+- explicit `WriteTx.set_page_count` shrinking committed pages, keeping older snapshots readable, checkpoint cutting the main file, and WAL-only recovery of a shrink;
 - two writers on disjoint pages committing from the same snapshot;
 - same-page conflict: first wins, second gets `.Conflict`, no txid consumed, retry succeeds;
 - old snapshot still readable after a later commit; checkpoint `.Busy` while it is pinned, succeeds after release; reader at the checkpointed snapshot still reads;
 - `.Serializable` aborting on read-write conflict while `.Snapshot` commits;
 - recovery cutting a valid-but-uncommitted page frame plus trailing garbage, and cutting a torn partial page record at the WAL tail.
 
-`storage_tests.blood` covers row encode/decode (NULL, negative ints, text, truncated cells), slotted page insert/read/full behaviour, and catalog round-trips.
+`storage_tests.blood` covers row encode/decode (NULL, negative ints, text, truncated cells), slotted page insert/read/full behaviour, `CAT3` catalog round-trips with freelist head patching, and free-page codec validation.
 
-`btree_tests.blood` covers B+tree ordering, point lookups, duplicate rejection, ~400-entry bulk insert forcing leaf and internal splits, max-key lookup, range-scan bounds/pruning, and persistence across close/reopen. `sql_tests.blood` additionally covers `INTEGER PRIMARY KEY` ordering, duplicate rejection, NULL auto-rowid, hidden rowids on tables without a primary key, 160 inserts with 500-byte values through one explicit transaction forcing B-tree splits, and `INTEGER PRIMARY KEY` point/range fast paths including negative rowids, empty/NULL/text bounds, and the `i64::MAX` upper boundary.
+`btree_tests.blood` covers B+tree ordering, point lookups, duplicate rejection, ~400-entry bulk insert forcing leaf and internal splits, max-key lookup, range-scan bounds/pruning, persistence across close/reopen, deletion merging leaves and collapsing internal roots onto the freelist, freelist reuse without file growth, emptying/reusing a tree, compact bulk building with asserted sequential page counts, and mass deletion across a multi-level bulk tree (mixed-depth collapse). `sql_tests.blood` additionally covers `INTEGER PRIMARY KEY` ordering, duplicate rejection, NULL auto-rowid, hidden rowids on tables without a primary key, 160 inserts with 500-byte values through one explicit transaction forcing B-tree splits, `INTEGER PRIMARY KEY` point/range fast paths including negative rowids, empty/NULL/text bounds and the `i64::MAX` upper boundary, SQL DELETE leaf merges/freelist reuse, `VACUUM` compaction/logical shrink/main-file truncation after checkpoint/reopen, VACUUM conflict against a concurrent writer on old pages, and VACUUM on empty tables plus DELETE-all rowid reset.
 
 `shared_tests.blood` covers two `Engine.open_shared`/`Db.open_shared` handles on one path: disjoint page commits refreshing each other, same-page conflict after WAL refresh with successful retry, snapshot isolation across handles, conservative checkpoint `.Busy` with active snapshots and recovery after another handle's checkpoint (salt change), and SQL transactions on two shared `Db` handles.
 
@@ -215,5 +219,5 @@ SQL integration (`db.blood`, `storage.blood`, `sql.blood`):
 1. **M1 (done):** optimistic multi-writer page store + WAL v2 + recovery + checkpoint + tests.
 2. **M2 (done):** minimal SQL layer with slotted heap pages, catalog and `Db` transactions. `pkg/bsqlite`'s SQL engine is ~26k lines coupled to its own pager/schema, so this is a compact standalone subset; reusing its front-end/B-tree remains an option for later SQLite-format compatibility.
 3. **M3 (done, coarse):** cross-process coordination with whole-file `flock` on `<path>-lock` and a file-backed snapshot registry `<path>-snaps`; each transaction refreshes from the WAL. A later refinement can replace the coarse lock + rescan with a shared-memory index (`std.SharedReadWriteMap`) and byte-range locks, plus group commit.
-4. **M4 (B+tree tables + IPK fast paths done) — Less contention / richer SQL:** secondary indexes and UPDATE of key columns; leaf merges/freelist/free-space reclamation and vacuum; overflow pages; row-level conflict detection/merge for updates to different rows on the same hot page; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum.
+4. **M4 (B+tree tables, IPK fast paths, leaf merges/freelist/VACUUM done) — Less contention / richer SQL:** secondary indexes and UPDATE of key columns; overflow pages; row-level conflict detection/merge for updates to different rows on the same hot page; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum; replacing `VACUUM`'s full rewrite with incremental page defragmentation if needed.
 5. **M5 — Verification:** model-check the commit/checkpoint/recovery protocol with `pkg/verify`; crash-injection tests over `std.sys.MemFs`; differential checks against stock `sqlite3` through bsqlite's oracle once the SQL/file format is compatible.

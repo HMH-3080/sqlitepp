@@ -63,6 +63,10 @@ pub struct WriteTx {
     priv reads: Set<u64>
     priv snap_slot: u64
     priv snap_token: u64
+    /// Optional final page count requested via `WriteTx.set_page_count`
+    /// (VACUUM compaction). Ignored when `.None`, in which case the page count
+    /// only grows.
+    priv trim_pages: Option<u64>
 }
 
 /// An open database. Holds raw descriptors so the engine stays an ordinary
@@ -359,7 +363,8 @@ priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64) needs { std.
             if !record_crc_ok(hdr.view_of(), head, none.view_of()) { break }
             if head.txid <= e.last_txid { fail Error.Corrupt }
             if pending.len() > 0 && pending_txid != head.txid { break }
-            if head.page_no < e.page_count { fail Error.Corrupt }
+            // `page_no` may be smaller than `e.page_count` when a transaction
+            // explicitly shrinks the database (VACUUM).
             for i in 0..pending.len() {
                 add_version(mut e.versions, pending[i].page, Version { txid: head.txid, offset: pending[i].offset })
             }
@@ -619,6 +624,7 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             reads: Set.new(),
             snap_slot: slot,
             snap_token: token,
+            trim_pages: .None,
         }
     }
     let h = e.next_handle
@@ -633,6 +639,7 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
         reads: Set.new(),
         snap_slot: 0,
         snap_token: 0,
+        trim_pages: .None,
     }
 }
 
@@ -641,6 +648,19 @@ pub fn ReadTx.snapshot(r: ReadTx) -> u64 { r.snapshot }
 
 /// The snapshot transaction id a writer started from.
 pub fn WriteTx.snapshot(tx: WriteTx) -> u64 { tx.snapshot }
+
+/// The exclusive upper page bound this transaction has written so far
+/// (`max_page`: every written page id is `< high_water`).
+pub fn WriteTx.high_water(tx: WriteTx) -> u64 { tx.max_page }
+
+/// Requests the committed database to contain exactly `pages` pages. Pages
+/// with ids `>= pages` become unreadable for new snapshots (older snapshots
+/// keep their visible page count) and are dropped at the next checkpoint.
+/// Used by SQL `VACUUM` to compact the file.
+pub fn WriteTx.set_page_count(mut tx: WriteTx, pages: u64) fails { Error } {
+    if pages == 0 { fail Error.BadPageSize }
+    tx.trim_pages = .Some(pages)
+}
 
 /// The next free page id for this transaction: the snapshot page count or one
 /// past the highest page this transaction has already written. Writers that
@@ -704,7 +724,10 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
     if validate_conflict(e, tx) { return .Conflict }
     let dirty_pages: Vec<u64> = tx.dirty.keys()
     let txid: u64 = e.last_txid + 1
-    let new_pages: u64 = if tx.max_page > e.page_count { tx.max_page } else { e.page_count }
+    let new_pages: u64 = match tx.trim_pages {
+        .Some(n) => n,
+        .None => if tx.max_page > e.page_count { tx.max_page } else { e.page_count },
+    }
     let start: u64 = e.wal_end
     let per_page: u64 = RECORD_HEADER_SIZE + PAGE_SIZE
     let batch = std.bytes.Bytes.with_capacity(dirty_pages.len() * per_page + RECORD_HEADER_SIZE)

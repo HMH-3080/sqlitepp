@@ -278,6 +278,86 @@ test "serializable mode aborts on read-write conflicts, snapshot mode does not" 
     }
 }
 
+test "explicit page-count shrink trims snapshots and main file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shrink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open(path)?
+        let p1 = t_page(21)
+        let p2 = t_page(22)
+        let p3 = t_page(23)
+        let p4 = t_page(24)
+        let seed = e.begin_write(.Snapshot)?
+        seed.write(1, p1.view_of())?
+        seed.write(2, p2.view_of())?
+        seed.write(3, p3.view_of())?
+        seed.write(4, p4.view_of())?
+        check_no_conflict(e.commit(move seed)?)
+        assert e.committed_pages() == 5
+
+        let old_reader = e.begin_read()?
+        let new_p1 = t_page(31)
+        let shrink = e.begin_write(.Snapshot)?
+        shrink.write(1, new_p1.view_of())?
+        // Also dirty a tail page to be dropped; frames beyond the new page
+        // count still serve conflict validation for snapshots.
+        shrink.write(4, p4.view_of())?
+        WriteTx.set_page_count(mut shrink, 2)?
+        check_no_conflict(e.commit(move shrink)?)
+        assert e.committed_pages() == 2
+        // Old snapshot still sees the pre-shrink layout and pages.
+        assert old_reader.read(e, 4)? == p4
+        let fresh = e.begin_read()?
+        assert fresh.read(e, 1)? == new_p1
+        let gone: bool = try {
+            let _ = fresh.read(e, 2)?
+            false
+        } catch {
+            Error.NotFound => true,
+            _ => ?,
+        }
+        assert gone
+        e.end_read(move fresh)
+        // Checkpoint is blocked by the old snapshot, then succeeds and cuts
+        // both the WAL and the main file.
+        match e.checkpoint()? {
+            .Busy => {},
+            .Done { .. } => assert false,
+        }
+        e.end_read(move old_reader)
+        match e.checkpoint()? {
+            .Done { pages, .. } => assert pages == 2,
+            .Busy => assert false,
+        }
+        assert std.sys.Fs.stat(path)?.len == 2 * PAGE_SIZE
+        Engine.close(move e)
+
+        // Reopen after checkpoint.
+        let e2 = Engine.open(path)?
+        assert e2.committed_pages() == 2
+        let r = e2.begin_read()?
+        assert r.read(e2, 1)? == new_p1
+        e2.end_read(move r)
+
+        // Recover a shrink directly from the WAL (no checkpoint) too.
+        let p0 = t_page(20)
+        let t2 = e2.begin_write(.Snapshot)?
+        t2.write(0, p0.view_of())?
+        WriteTx.set_page_count(mut t2, 1)?
+        check_no_conflict(e2.commit(move t2)?)
+        assert e2.committed_pages() == 1
+        Engine.close(move e2)
+
+        let e3 = Engine.open(path)?
+        defer Engine.close(move e3)
+        assert e3.committed_pages() == 1
+        let r3 = e3.begin_read()?
+        assert r3.read(e3, 0)? == p0
+        e3.end_read(move r3)
+    }
+}
+
 test "recovery cuts uncommitted frames and garbage after the last commit" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-recover")?
