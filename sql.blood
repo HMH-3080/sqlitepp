@@ -28,9 +28,16 @@ pub enum SelectList {
     Names(Vec<str>)
 }
 
+pub struct Assignment {
+    pub col: str
+    pub value: Value
+}
+
 pub enum Stmt {
     Create { table: str, cols: Vec<ColSpec> }
     Insert { table: str, cols: Option<Vec<str>>, values: Vec<Value> }
+    Update { table: str, sets: Vec<Assignment>, preds: Vec<Pred> }
+    Delete { table: str, preds: Vec<Pred> }
     Select { table: str, cols: SelectList, preds: Vec<Pred> }
 }
 
@@ -238,6 +245,8 @@ pub fn parse_sql(sql: str) -> Stmt fails { Error } {
 priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
     if tok_is_word(p, "CREATE") { return parse_create(mut p)? }
     if tok_is_word(p, "INSERT") { return parse_insert(mut p)? }
+    if tok_is_word(p, "UPDATE") { return parse_update(mut p)? }
+    if tok_is_word(p, "DELETE") { return parse_delete(mut p)? }
     if tok_is_word(p, "SELECT") { return parse_select(mut p)? }
     fail Error.Sql { msg: "unsupported statement" }
 }
@@ -332,6 +341,52 @@ priv fn parse_pred(mut p: Parser) -> Pred fails { Error } {
     Pred { col, op, value }
 }
 
+priv fn parse_where(mut p: Parser) -> Vec<Pred> fails { Error } {
+    let preds: Vec<Pred> = []
+    if tok_is_word(p, "WHERE") {
+        p.pos += 1
+        let more = true
+        while more {
+            preds.push(parse_pred(mut p)?)
+            if tok_is_word(p, "AND") {
+                p.pos += 1
+            } else {
+                more = false
+            }
+        }
+    }
+    preds
+}
+
+priv fn parse_update(mut p: Parser) -> Stmt fails { Error } {
+    expect_word(mut p, "UPDATE")?
+    let table = take_name(mut p)?
+    expect_word(mut p, "SET")?
+    let sets: Vec<Assignment> = []
+    let more = true
+    while more {
+        let col = take_name(mut p)?
+        expect_sym(mut p, "=")?
+        let value = parse_literal(mut p)?
+        sets.push(Assignment { col, value })
+        if tok_is_sym(p, ",") {
+            p.pos += 1
+        } else {
+            more = false
+        }
+    }
+    let preds = parse_where(mut p)?
+    Stmt.Update { table, sets, preds }
+}
+
+priv fn parse_delete(mut p: Parser) -> Stmt fails { Error } {
+    expect_word(mut p, "DELETE")?
+    expect_word(mut p, "FROM")?
+    let table = take_name(mut p)?
+    let preds = parse_where(mut p)?
+    Stmt.Delete { table, preds }
+}
+
 priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "SELECT")?
     let cols: SelectList = if tok_is_sym(p, "*") {
@@ -352,18 +407,6 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
     }
     expect_word(mut p, "FROM")?
     let table = take_name(mut p)?
-    let preds: Vec<Pred> = []
-    if tok_is_word(p, "WHERE") {
-        p.pos += 1
-        let more = true
-        while more {
-            preds.push(parse_pred(mut p)?)
-            if tok_is_word(p, "AND") {
-                p.pos += 1
-            } else {
-                more = false
-            }
-        }
-    }
+    let preds = parse_where(mut p)?
     Stmt.Select { table, cols, preds }
 }

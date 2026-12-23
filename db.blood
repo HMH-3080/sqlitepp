@@ -9,7 +9,7 @@ namespace sqlpp
 
 pub enum ExecResult {
     Rows { columns: Vec<str>, rows: Vec<Vec<Value>> }
-    Changed { inserted: u64 }
+    Changed { affected: u64 }
 }
 
 pub struct Db {
@@ -234,6 +234,8 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
     match stmt {
         .Create { table, cols } => exec_create(e, mut tx, table, cols, mut schema)?,
         .Insert { table, cols, values } => exec_insert(e, mut tx, table, cols, values, schema)?,
+        .Update { table, sets, preds } => exec_update(e, mut tx, table, sets, preds, schema)?,
+        .Delete { table, preds } => exec_delete(e, mut tx, table, preds, schema)?,
         .Select { table, cols, preds } => exec_select(e, mut tx, table, cols, preds, schema)?,
     }
 }
@@ -254,7 +256,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     schema.push(TableInfo { name: table.clone(), root, cols: tcols })
     let cat = encode_catalog(schema)?
     tx.write(0, cat.view_of())?
-    .Changed { inserted: 0 }
+    .Changed { affected: 0 }
 }
 
 priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, values: Vec<Value>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
@@ -292,7 +294,7 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
     }
     let cell = encode_row(row)
     insert_into_table(e, mut tx, root, cell.view_of())?
-    .Changed { inserted: 1 }
+    .Changed { affected: 1 }
 }
 
 priv fn insert_into_table(e: view Engine, mut tx: WriteTx, root: u64, cell: [u8]) -> () needs { std.sys.Fs } fails { Error } {
@@ -367,6 +369,110 @@ priv fn row_matches(row: Vec<Value>, preds: Vec<Pred>, pred_idx: Vec<u64>) -> bo
     true
 }
 
+priv fn resolve_pred_cols(cols: Vec<Column>, preds: Vec<Pred>) -> Vec<u64> fails { Error } {
+    let pred_idx: Vec<u64> = []
+    for pr in preds {
+        let pi = column_index(cols, pr.col)?
+        pred_idx.push(pi)
+    }
+    pred_idx
+}
+
+priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, preds: Vec<Pred>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(schema, table)?
+    let root = schema[ti].root
+    let cols: Vec<Column> = schema[ti].cols.clone()
+    let set_idx: Vec<u64> = []
+    for a in sets {
+        let ci = column_index(cols, a.col)?
+        if !check_value(a.value, cols[ci].kind) { fail Error.Sql { msg: "type mismatch for column ${cols[ci].name}" } }
+        set_idx.push(ci)
+    }
+    let pred_idx = resolve_pred_cols(cols, preds)?
+    let affected: u64 = 0
+    let cur: u64 = root
+    let done = false
+    while !done {
+        let pv = tx.read(e, cur)?
+        let page = std.bytes.Bytes.from_vec(move pv)
+        let next = page_next(page)
+        let count = page_cell_count(page)
+        let rebuilt = page_init(next)
+        let changed_page = false
+        let ci: u64 = 0
+        while ci < count {
+            let cell = page_cell(page, ci)?
+            let row = decode_row(cell)?
+            if row.len() != cols.len() { fail Error.Corrupt }
+            if row_matches(row, preds, pred_idx) {
+                let si: u64 = 0
+                while si < set_idx.len() {
+                    row[set_idx[si]] = sets[si].value.clone()
+                    si += 1
+                }
+                affected += 1
+                changed_page = true
+                let new_cell = encode_row(row)
+                if !page_insert_cell(mut rebuilt, new_cell.view_of()) { fail Error.Sql { msg: "updated row no longer fits the page" } }
+            } else {
+                let new_cell = encode_row(row)
+                if !page_insert_cell(mut rebuilt, new_cell.view_of()) { fail Error.Sql { msg: "row no longer fits the page" } }
+            }
+            ci += 1
+        }
+        if changed_page {
+            tx.write(cur, rebuilt.view_of())?
+        }
+        if next == NONE_PAGE {
+            done = true
+        } else {
+            cur = next
+        }
+    }
+    .Changed { affected }
+}
+
+priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, preds: Vec<Pred>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(schema, table)?
+    let root = schema[ti].root
+    let cols: Vec<Column> = schema[ti].cols.clone()
+    let pred_idx = resolve_pred_cols(cols, preds)?
+    let affected: u64 = 0
+    let cur: u64 = root
+    let done = false
+    while !done {
+        let pv = tx.read(e, cur)?
+        let page = std.bytes.Bytes.from_vec(move pv)
+        let next = page_next(page)
+        let count = page_cell_count(page)
+        let rebuilt = page_init(next)
+        let changed_page = false
+        let ci: u64 = 0
+        while ci < count {
+            let cell = page_cell(page, ci)?
+            let row = decode_row(cell)?
+            if row.len() != cols.len() { fail Error.Corrupt }
+            if row_matches(row, preds, pred_idx) {
+                affected += 1
+                changed_page = true
+            } else {
+                let new_cell = encode_row(row)
+                if !page_insert_cell(mut rebuilt, new_cell.view_of()) { fail Error.Sql { msg: "row no longer fits the page" } }
+            }
+            ci += 1
+        }
+        if changed_page {
+            tx.write(cur, rebuilt.view_of())?
+        }
+        if next == NONE_PAGE {
+            done = true
+        } else {
+            cur = next
+        }
+    }
+    .Changed { affected }
+}
+
 priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList, preds: Vec<Pred>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let ti = table_index(schema, table)?
     let root = schema[ti].root
@@ -390,11 +496,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList
             }
         },
     }
-    let pred_idx: Vec<u64> = []
-    for pr in preds {
-        let pi = column_index(all_cols, pr.col)?
-        pred_idx.push(pi)
-    }
+    let pred_idx = resolve_pred_cols(all_cols, preds)?
     let rows: Vec<Vec<Value>> = []
     let cur: u64 = root
     let done = false

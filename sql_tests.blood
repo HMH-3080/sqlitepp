@@ -36,6 +36,13 @@ priv fn t_is_null(v: Value) -> bool {
     }
 }
 
+priv fn t_affected(res: ExecResult) -> u64 fails { Error } {
+    match res {
+        .Changed { affected } => affected,
+        .Rows { .. } => fail Error.Sql { msg: "t expected changed" },
+    }
+}
+
 priv fn t_committed(out: CommitOutcome) -> u64 fails { Error } {
     match out {
         .Committed { txid } => txid,
@@ -101,7 +108,7 @@ test "SQL create, insert, select, where and parser errors" {
         assert t_sql_fails(mut db, "SELECT * FROM users WHERE nope = 1")?
         assert t_sql_fails(mut db, "INSERT INTO users VALUES (1)")?
         assert t_sql_fails(mut db, "INSERT INTO users VALUES ('bad', 9)")?
-        assert t_sql_fails(mut db, "DELETE FROM users")?
+        assert t_sql_fails(mut db, "DROP TABLE users")?
     }
 }
 
@@ -191,6 +198,91 @@ test "script splitting, escaped semicolons, TSV formatting and error messages" {
             .None
         } catch { err => .Some(err) }
         assert t_error_msg(bad) == "no such table: nope"
+    }
+}
+
+test "SQL UPDATE and DELETE with WHERE, multi-column sets and type checks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-dml")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE items (id INTEGER, name TEXT, qty INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (1, 'a', 10)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (2, 'b', 20)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (3, 'c', 30)")?)?
+
+        assert t_affected(db.exec("UPDATE items SET qty = 99 WHERE id = 2")?)? == 1
+        let (_, r1) = t_rows(db.exec("SELECT id, qty FROM items")?)?
+        assert r1.len() == 3
+        assert t_is_int(r1[0][1], 10)
+        assert t_is_int(r1[1][1], 99)
+        assert t_is_int(r1[2][1], 30)
+
+        assert t_affected(db.exec("UPDATE items SET name = 'zz', qty = 7 WHERE id >= 3")?)? == 1
+        let (_, r2) = t_rows(db.exec("SELECT name, qty FROM items WHERE id = 3")?)?
+        assert r2.len() == 1
+        assert t_is_text(r2[0][0], "zz") && t_is_int(r2[0][1], 7)
+
+        // Updating with a non-matching predicate changes nothing.
+        assert t_affected(db.exec("UPDATE items SET qty = 1 WHERE id = 100")?)? == 0
+        assert t_affected(db.exec("DELETE FROM items WHERE id = 100")?)? == 0
+
+        assert t_affected(db.exec("DELETE FROM items WHERE id = 1")?)? == 1
+        let (_, r3) = t_rows(db.exec("SELECT id FROM items")?)?
+        assert r3.len() == 2
+        assert t_is_int(r3[0][0], 2) && t_is_int(r3[1][0], 3)
+
+        // New inserts still append after the rebuilt page.
+        t_changed(db.exec("INSERT INTO items VALUES (4, 'd', 40)")?)?
+        let (_, r4) = t_rows(db.exec("SELECT id FROM items")?)?
+        assert r4.len() == 3
+        assert t_is_int(r4[2][0], 4)
+
+        assert t_affected(db.exec("DELETE FROM items")?)? == 3
+        let (_, r5) = t_rows(db.exec("SELECT id FROM items")?)?
+        assert r5.len() == 0
+
+        assert t_sql_fails(mut db, "UPDATE items SET nope = 1")?
+        assert t_sql_fails(mut db, "UPDATE items SET id = 'text'")?
+        assert t_sql_fails(mut db, "DELETE FROM missing")?
+    }
+}
+
+test "SQL concurrent UPDATE/DELETE on disjoint tables commit, same table conflicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-dml-mw")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE p (id INTEGER)")?)?
+        t_changed(db.exec("CREATE TABLE q (id INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO p VALUES (1)")?)?
+        t_changed(db.exec("INSERT INTO q VALUES (1)")?)?
+
+        let tx1 = db.begin_tx(.Snapshot)
+        let tx2 = db.begin_tx(.Snapshot)
+        assert t_affected(tx1.exec(db, "UPDATE p SET id = 2 WHERE id = 1")?)? == 1
+        assert t_affected(tx2.exec(db, "UPDATE q SET id = 5 WHERE id = 1")?)? == 1
+        let _ = t_committed(db.commit_tx(move tx1)?)?
+        let _ = t_committed(db.commit_tx(move tx2)?)?
+        let (_, rp) = t_rows(db.exec("SELECT id FROM p")?)?
+        let (_, rq) = t_rows(db.exec("SELECT id FROM q")?)?
+        assert rp.len() == 1 && t_is_int(rp[0][0], 2)
+        assert rq.len() == 1 && t_is_int(rq[0][0], 5)
+
+        let tx3 = db.begin_tx(.Snapshot)
+        let tx4 = db.begin_tx(.Snapshot)
+        assert t_affected(tx3.exec(db, "DELETE FROM p WHERE id = 2")?)? == 1
+        assert t_affected(tx4.exec(db, "UPDATE p SET id = 9 WHERE id = 2")?)? == 1
+        let _ = t_committed(db.commit_tx(move tx3)?)?
+        assert t_conflict(db.commit_tx(move tx4)?)
+        let (_, rp2) = t_rows(db.exec("SELECT id FROM p")?)?
+        assert rp2.len() == 0
     }
 }
 

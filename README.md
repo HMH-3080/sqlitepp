@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine (M1) plus a minimal SQL layer (M2): slotted heap pages, a catalog, and `Db.exec` / explicit transactions for `CREATE TABLE`, `INSERT` and `SELECT ... WHERE`. No B-tree index, UPDATE/DELETE or joins yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
+**Status:** storage engine (M1) plus a minimal SQL layer (M2): slotted heap pages, a catalog, and `Db.exec` / explicit transactions for `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and `SELECT ... WHERE`. No B-tree index, joins or pagination yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
 
 ## What works today
 
@@ -19,7 +19,8 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 
 - `Db.open(path)` wraps the engine. `Db.exec(sql)` parses and runs one statement in an auto-commit transaction, retrying optimistic conflicts up to 16 times.
 - Explicit transactions: `Db.begin_tx(mode)` → `SqlTx.exec(db, sql)` → `Db.commit_tx` (`.Committed`/`.Conflict`) or `Db.rollback_tx`.
-- Supported SQL: `CREATE TABLE name (col INTEGER|TEXT, ...)`, `INSERT INTO name [(cols)] VALUES (literals)`, `SELECT * | col, ... FROM name [WHERE col <op> literal [AND ...]]`. Keywords are case-insensitive; strings use `''` escaping.
+- Supported SQL: `CREATE TABLE name (col INTEGER|TEXT, ...)`, `INSERT INTO name [(cols)] VALUES (literals)`, `UPDATE name SET col = literal, ... [WHERE ...]`, `DELETE FROM name [WHERE ...]`, `SELECT * | col, ... FROM name [WHERE col <op> literal [AND ...]]`. Keywords are case-insensitive; strings use `''` escaping.
+- UPDATE/DELETE rebuild affected heap pages in place (preserving row order); pages are not reclaimed or merged yet, and an updated row that no longer fits its page fails with a SQL error.
 - Storage: page 0 is the catalog, table pages are slotted heap pages chained by `next_page`; rows are tagged values (NULL, i64, UTF-8 text).
 - Concurrent writers on different tables touch disjoint pages and both commit; two writers inserting into the same table touch the same tail page, so the second gets `.Conflict` and retries.
 

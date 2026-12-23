@@ -14,12 +14,12 @@ Done in M1 (storage engine):
 Done in M2 (minimal SQL layer):
 
 - Slotted heap pages (16-byte header, 4-byte slots, cells packed downward from the page end), row cell codec (NULL, i64, UTF-8 text), catalog on page 0.
-- SQL subset: `CREATE TABLE`, `INSERT` (optional column list), `SELECT * | cols ... WHERE ... AND ...`, case-insensitive keywords, `''` escapes, literals NULL/int/text.
-- `Db.exec` auto-commit with conflict retry and explicit `Db.begin_tx` / `SqlTx.exec` / `Db.commit_tx` / `Db.rollback_tx` transactions.
+- SQL subset: `CREATE TABLE`, `INSERT` (optional column list), `UPDATE ... SET ... WHERE`, `DELETE FROM ... WHERE`, `SELECT * | cols ... WHERE ... AND ...`, case-insensitive keywords, `''` escapes, literals NULL/int/text.
+- `Db.exec` auto-commit with conflict retry and explicit `Db.begin_tx` / `SqlTx.exec` / `Db.commit_tx` / `Db.rollback_tx` transactions; `Db.exec_script` splits semicolon-separated scripts outside strings; a small CLI (`sqlpp.main`) prints TSV rows.
 
 Not yet (see Roadmap):
 
-- B-tree indexes, UPDATE/DELETE, joins/aggregates/ORDER BY, secondary indexes.
+- B-tree indexes, joins/aggregates/ORDER BY, secondary indexes; page free-space reclamation and merges after DELETE.
 - Cross-process writers (shared-memory index + file locks), or internal thread synchronization.
 - Row-level conflict resolution/merge on hot pages.
 - Incremental checkpointing, WAL recycling beyond full reset, vacuum/GC of old versions.
@@ -141,6 +141,8 @@ Pages are opaque to the engine; the SQL layer gives them meaning:
   - `CREATE TABLE`: rejects duplicates, allocates the root page, writes the empty root page and the updated catalog page.
   - `INSERT`: resolves the target columns (full row or named subset), type-checks each value against the column kind (NULL always allowed), encodes the row and appends it to the table's last page with room; if none has room, it allocates a new page, links it from the previous last page, and writes both.
   - `SELECT`: validates output and predicate columns, walks the chain, decodes each cell, applies all predicates with AND, and projects the requested columns. NULL cells never satisfy a predicate. Int comparisons are numeric; text comparisons use `std.text.cmp`.
+  - `UPDATE`: resolves set and predicate columns, type-checks assigned values, walks the chain and rebuilds each page that has matching rows from a fresh slotted page with the same `next_page`; matching rows get the new values, other rows are re-encoded in order. Unmatched pages are not rewritten. Page free space is not reclaimed, and an updated row that no longer fits its page fails with `Error.Sql`.
+  - `DELETE`: rebuilds each affected page keeping only non-matching rows, counted in `ExecResult.Changed { affected }`; empty pages stay in the chain for now.
 - **Transactions and retries.** `Db.exec` runs each statement in a fresh `WriteTx`; SELECT rolls the (empty) transaction back, writes commit and retry up to 16 times on `.Conflict`. Explicit transactions let callers keep a transaction open across statements and inspect the `.Conflict` outcome themselves.
 
 ## Testing
@@ -156,12 +158,12 @@ Pages are opaque to the engine; the SQL layer gives them meaning:
 
 `storage_tests.blood` covers row encode/decode (NULL, negative ints, text, truncated cells), slotted page insert/read/full behaviour, and catalog round-trips.
 
-`sql_tests.blood` covers CREATE/INSERT/SELECT/WHERE with NULL semantics, case-insensitive keywords, `''` escapes, named column lists, parser/type errors, explicit transactions committing disjoint tables concurrently, same-table conflicts and retries, own-write visibility and rollback.
+`sql_tests.blood` covers CREATE/INSERT/SELECT/WHERE with NULL semantics, case-insensitive keywords, `''` escapes, named column lists, parser/type errors, explicit transactions committing disjoint tables concurrently, same-table conflicts and retries, own-write visibility and rollback; UPDATE/DELETE with predicates, multi-column sets, affected counts, type/column errors; concurrent UPDATE/DELETE on disjoint tables committing and same-table conflict; script splitting with semicolons inside strings and TSV formatting.
 
 ## Roadmap
 
 1. **M1 (done):** optimistic multi-writer page store + WAL v2 + recovery + checkpoint + tests.
 2. **M2 (done):** minimal SQL layer with slotted heap pages, catalog and `Db` transactions. `pkg/bsqlite`'s SQL engine is ~26k lines coupled to its own pager/schema, so this is a compact standalone subset; reusing its front-end/B-tree remains an option for later SQLite-format compatibility.
 3. **M3 — Multi-process writers:** shared-memory WAL index file (per-page latest version + per-snapshot marks) using `std.SharedReadWriteMap`/atomics, plus short byte-range commit locks via `std.os.FlockMode.RangeExclusive` (available in `std.os.FlockMode`); group commit to amortize sync.
-4. **M4 — Less contention / richer SQL:** B-tree index and UPDATE/DELETE; row-level conflict detection/merge for updates to different rows on the same hot page; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum.
+4. **M4 — Less contention / richer SQL:** B-tree index and page free-space reclamation/merges; row-level conflict detection/merge for updates to different rows on the same hot page; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum.
 5. **M5 — Verification:** model-check the commit/checkpoint/recovery protocol with `pkg/verify`; crash-injection tests over `std.sys.MemFs`; differential checks against stock `sqlite3` through bsqlite's oracle once the SQL/file format is compatible.
