@@ -1,0 +1,346 @@
+/// Behavioural tests for the Sqlite++ optimistic multi-writer engine.
+namespace sqlpp
+
+priv fn t_append_tail(path: str, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, at, data)?
+}
+
+priv fn t_page(tag: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    b.set(0, tag)
+    b.set(PAGE_SIZE - 1, tag)
+    b.into_vec()
+}
+
+priv fn check_no_conflict(outcome: CommitOutcome) {
+    match outcome {
+        .Committed { .. } => {},
+        .Conflict => assert false,
+    }
+}
+
+test "commit, page growth, checkpoint and recovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-basic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let p1 = t_page(11)
+        let p5 = t_page(55)
+
+        let e = Engine.open(path)?
+        let tx = e.begin_write(.Snapshot)
+        tx.write(1, p1.view_of())?
+        tx.write(5, p5.view_of())?
+        match e.commit(move tx)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        let r = e.begin_read()
+        let got1 = r.read(e, 1)?
+        assert got1 == p1
+        let got5 = r.read(e, 5)?
+        assert got5 == p5
+        let gap = r.read(e, 3)?
+        assert gap[0] == 0
+        e.end_read(move r)
+        assert e.committed_pages() == 6
+
+        match e.checkpoint()? {
+            .Done { txid, pages } => {
+                assert txid == 1
+                assert pages == 6
+            },
+            .Busy => assert false,
+        }
+        assert e.base_txid() == 1
+        Engine.close(move e)
+
+        let wal_path = "$path-wal"
+        let wal_st = std.sys.Fs.stat(wal_path)?
+        assert wal_st.len == WAL_HEADER_SIZE
+
+        let e2 = Engine.open(path)?
+        defer Engine.close(move e2)
+        assert e2.latest_txid() == 1
+        assert e2.committed_pages() == 6
+        let r2 = e2.begin_read()
+        let back = r2.read(e2, 1)?
+        assert back == p1
+        let back5 = r2.read(e2, 5)?
+        assert back5 == p5
+        e2.end_read(move r2)
+    }
+}
+
+test "two writers on disjoint pages both commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-disjoint")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open(path)?
+        defer Engine.close(move e)
+
+        let seed = t_page(1)
+        let t0 = e.begin_write(.Snapshot)
+        t0.write(1, seed.view_of())?
+        match e.commit(move t0)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+
+        let a = t_page(10)
+        let b = t_page(20)
+        let t1 = e.begin_write(.Snapshot)
+        let t2 = e.begin_write(.Snapshot)
+        t1.write(1, a.view_of())?
+        t2.write(2, b.view_of())?
+        // Both writers started at snapshot 1 and touched different pages.
+        match e.commit(move t1)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        match e.commit(move t2)? {
+            .Committed { txid } => assert txid == 3,
+            .Conflict => assert false,
+        }
+        let r = e.begin_read()
+        let g1 = r.read(e, 1)?
+        let g2 = r.read(e, 2)?
+        assert g1 == a
+        assert g2 == b
+        e.end_read(move r)
+    }
+}
+
+test "two writers on the same page: first commits, second conflicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-conflict")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open(path)?
+        defer Engine.close(move e)
+
+        let p0 = t_page(1)
+        let a = t_page(10)
+        let b = t_page(20)
+        let t0 = e.begin_write(.Snapshot)
+        t0.write(1, p0.view_of())?
+        match e.commit(move t0)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+
+        let t1 = e.begin_write(.Snapshot)
+        let t2 = e.begin_write(.Snapshot)
+        t1.write(1, a.view_of())?
+        t2.write(1, b.view_of())?
+        match e.commit(move t1)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        match e.commit(move t2)? {
+            .Committed { .. } => assert false,
+            .Conflict => {},
+        }
+        // A conflicted commit assigns no txid and changes nothing.
+        assert e.latest_txid() == 2
+        let r = e.begin_read()
+        let kept = r.read(e, 1)?
+        assert kept == a
+        e.end_read(move r)
+
+        // Retry at a fresh snapshot succeeds.
+        let t3 = e.begin_write(.Snapshot)
+        t3.write(1, b.view_of())?
+        match e.commit(move t3)? {
+            .Committed { txid } => assert txid == 3,
+            .Conflict => assert false,
+        }
+        let r2 = e.begin_read()
+        let updated = r2.read(e, 1)?
+        assert updated == b
+        e.end_read(move r2)
+    }
+}
+
+test "snapshots stay readable across commits and checkpoint waits for them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-snap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+
+        let e = Engine.open(path)?
+        let p0 = t_page(1)
+        let p1 = t_page(2)
+        let p2 = t_page(3)
+        let t0 = e.begin_write(.Snapshot)
+        t0.write(1, p0.view_of())?
+        check_no_conflict(e.commit(move t0)?)
+
+        let old_reader = e.begin_read()
+        let w = e.begin_write(.Snapshot)
+        w.write(1, p1.view_of())?
+        match e.commit(move w)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        // The old reader keeps seeing the pre-commit page.
+        let old_view = old_reader.read(e, 1)?
+        assert old_view == p0
+
+        let fresh_reader = e.begin_read()
+        match e.checkpoint()? {
+            .Busy => {},
+            .Done { .. } => assert false,
+        }
+        e.end_read(move old_reader)
+        match e.checkpoint()? {
+            .Done { txid, pages } => {
+                assert txid == 2
+                assert pages == 2
+            },
+            .Busy => assert false,
+        }
+        // A reader at the checkpointed snapshot still reads after the WAL reset.
+        let fresh_view = fresh_reader.read(e, 1)?
+        assert fresh_view == p1
+        e.end_read(move fresh_reader)
+
+        // Commit once more on top of the reset WAL, then reopen from disk.
+        let w2 = e.begin_write(.Snapshot)
+        w2.write(1, p2.view_of())?
+        match e.commit(move w2)? {
+            .Committed { txid } => assert txid == 3,
+            .Conflict => assert false,
+        }
+        assert e.base_txid() == 2
+        Engine.close(move e)
+
+        let e2 = Engine.open(path)?
+        defer Engine.close(move e2)
+        assert e2.latest_txid() == 3
+        assert e2.base_txid() == 2
+        let r = e2.begin_read()
+        let final_page = r.read(e2, 1)?
+        assert final_page == p2
+        e2.end_read(move r)
+    }
+}
+
+test "serializable mode aborts on read-write conflicts, snapshot mode does not" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-serial")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open(path)?
+        defer Engine.close(move e)
+
+        let p0 = t_page(1)
+        let p1 = t_page(2)
+        let p2 = t_page(3)
+        let p3 = t_page(4)
+        let seed = e.begin_write(.Snapshot)
+        seed.write(1, p0.view_of())?
+        seed.write(2, p0.view_of())?
+        seed.write(3, p0.view_of())?
+        check_no_conflict(e.commit(move seed)?)
+
+        // Snapshot isolation ignores read-write overlap.
+        let snap_writer = e.begin_write(.Snapshot)
+        let other = e.begin_write(.Snapshot)
+        let seen = snap_writer.read(e, 1)?
+        assert seen == p0
+        let other = other
+        other.write(1, p1.view_of())?
+        check_no_conflict(e.commit(move other)?)
+        let snap_writer = snap_writer
+        snap_writer.write(2, p2.view_of())?
+        match e.commit(move snap_writer)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+
+        // Serializable mode validates the read set too.
+        let ser_writer = e.begin_write(.Serializable)
+        let rival = e.begin_write(.Snapshot)
+        let seen2 = ser_writer.read(e, 2)?
+        assert seen2 == p2
+        rival.write(2, p3.view_of())?
+        check_no_conflict(e.commit(move rival)?)
+        let ser_writer = ser_writer
+        ser_writer.write(3, p3.view_of())?
+        match e.commit(move ser_writer)? {
+            .Committed { .. } => assert false,
+            .Conflict => {},
+        }
+    }
+}
+
+test "recovery cuts uncommitted frames and garbage after the last commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-recover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let wal_path = "$path-wal"
+        let p_a = t_page(41)
+
+        let e = Engine.open(path)?
+        let t0 = e.begin_write(.Snapshot)
+        t0.write(1, p_a.view_of())?
+        check_no_conflict(e.commit(move t0)?)
+        Engine.close(move e)
+
+        let wal_before = std.sys.Fs.stat(wal_path)?.len
+        let extra_page = t_page(99)
+        let extra = std.bytes.Bytes.new()
+        // A valid page frame for txid 2 with no commit record, then garbage.
+        append_page_record(mut extra, 2, 2, extra_page.view_of())
+        extra.push_bytes(b"garbage-tail")
+        t_append_tail(wal_path, wal_before, extra.view_of())?
+
+        let e2 = Engine.open(path)?
+        defer Engine.close(move e2)
+        assert e2.latest_txid() == 1
+        assert e2.committed_pages() == 2
+        assert std.sys.Fs.stat(wal_path)?.len == wal_before
+        let r = e2.begin_read()
+        let kept = r.read(e2, 1)?
+        assert kept == p_a
+        e2.end_read(move r)
+    }
+}
+
+test "recovery cuts a torn record header or payload at the WAL tail" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-torn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let wal_path = "$path-wal"
+        let p_a = t_page(51)
+
+        let e = Engine.open(path)?
+        let t0 = e.begin_write(.Snapshot)
+        t0.write(1, p_a.view_of())?
+        check_no_conflict(e.commit(move t0)?)
+        Engine.close(move e)
+
+        let wal_before = std.sys.Fs.stat(wal_path)?.len
+        let p_b = t_page(52)
+        let full = std.bytes.Bytes.new()
+        append_page_record(mut full, 2, 2, p_b.view_of())
+        // Write only the first 40 bytes of a page record (header + 8 payload bytes).
+        t_append_tail(wal_path, wal_before, full.view_range(0, 40))?
+
+        let e2 = Engine.open(path)?
+        defer Engine.close(move e2)
+        assert e2.latest_txid() == 1
+        assert e2.committed_pages() == 2
+        assert std.sys.Fs.stat(wal_path)?.len == wal_before
+        let r = e2.begin_read()
+        let kept = r.read(e2, 1)?
+        assert kept == p_a
+        e2.end_read(move r)
+    }
+}

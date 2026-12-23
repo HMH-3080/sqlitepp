@@ -1,0 +1,527 @@
+/// Sqlite++ storage engine: a page store with snapshot reads and optimistic
+/// multi-writer transactions over a single append-only WAL.
+///
+/// Files:
+/// - `<path>`: raw main database pages (page `p` lives at `p * PAGE_SIZE`). It
+///   holds the state of the last checkpoint (`base_txid` / `base_pages`).
+/// - `<path>-wal`: the WAL v2 log described in `wal.blood`.
+///
+/// Writers never touch the main file or the WAL while the transaction is open:
+/// they buffer dirty pages in memory. `Engine.commit` validates the write set
+/// (and the read set for `.Serializable`) against versions committed after the
+/// writer's snapshot, then appends the whole transaction plus a commit record
+/// and syncs once. Disjoint-page writers both commit; a conflicting writer gets
+/// `.Conflict` and retries. Readers resolve each page at their snapshot txid
+/// from the WAL version list or the main file.
+namespace sqlpp
+
+@derive(Copy, Eq)
+pub enum Isolation {
+    Snapshot
+    Serializable
+}
+
+@derive(Copy)
+pub enum CommitOutcome {
+    Committed { txid: u64 }
+    Conflict
+}
+
+@derive(Copy)
+pub enum CheckpointOutcome {
+    Done { txid: u64, pages: u64 }
+    Busy
+}
+
+/// A pinned read snapshot of the database.
+@derive(Copy)
+pub struct ReadTx {
+    priv snapshot: u64
+    priv handle: u64
+}
+
+/// A write transaction: a snapshot, a private set of dirty pages, and the pages
+/// it read (kept for `.Serializable` validation). Consumed by
+/// `Engine.commit` or `Engine.rollback`.
+pub struct WriteTx {
+    priv snapshot: u64
+    priv handle: u64
+    priv mode: Isolation
+    priv max_page: u64
+    priv dirty: Map<u64, Vec<u8>>
+    priv reads: Set<u64>
+}
+
+/// An open database. Holds raw descriptors so the engine stays an ordinary
+/// affine handle; `Engine.close` releases them.
+pub struct Engine {
+    priv db_raw: i32
+    priv wal_raw: i32
+    priv salt: u64
+    priv base_txid: u64
+    priv base_pages: u64
+    priv last_txid: u64
+    priv page_count: u64
+    priv versions: Map<u64, Vec<Version>>
+    priv sizes: Vec<SizeMark>
+    priv active: Map<u64, u64>
+    priv next_handle: u64
+    priv wal_end: u64
+}
+
+// ---------------------------------------------------------------------------
+// Raw descriptor helpers (borrow an integer descriptor via from_raw/into_raw).
+// ---------------------------------------------------------------------------
+
+priv fn open_file_raw(path: str, how: std.sys.OpenHow) -> i32 needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(path, how)?
+        std.os.into_raw(move fd)
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+priv fn file_size_raw(raw: i32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+priv fn read_into_raw(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.Fs.read_at(fd, at, len, mut into)? } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+priv fn read_exact_raw(raw: i32, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    let got = read_into_raw(raw, at, len, mut b)?
+    if got != len { fail Error.Corrupt }
+    b.into_vec()
+}
+
+priv fn write_at_raw(raw: i32, at: u64, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let _ = try {
+        std.sys.Fs.write_at(fd, at, data)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+priv fn truncate_raw(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.Fs.truncate(fd, len)? } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+priv fn sync_raw(raw: i32) needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.Fs.sync(fd, .Stable)? } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+/// Best-effort cut of a failed WAL append; the next open also cuts any torn tail.
+/// Answers whether the tail was cut and synced.
+priv fn rollback_tail_raw(raw: i32, len: u64) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        std.sys.Fs.truncate(fd, len)?
+        let _ = std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn close_raw(move e: Engine) needs { std.sys.Fs } {
+    std.sys.close_quiet(std.os.from_raw(e.db_raw))
+    std.sys.close_quiet(std.os.from_raw(e.wal_raw))
+}
+
+// ---------------------------------------------------------------------------
+// In-memory version index.
+// ---------------------------------------------------------------------------
+
+priv fn add_version(mut versions: Map<u64, Vec<Version>>, page: u64, v: Version) {
+    match versions.remove(page) {
+        .Some(vs) => {
+            vs.push(v)
+            versions.insert(page, move vs)
+        },
+        .None => {
+            let vs: Vec<Version> = []
+            vs.push(v)
+            versions.insert(page, move vs)
+        },
+    }
+}
+
+/// Latest committed version of `page` visible at `snapshot`, if any WAL version
+/// was committed by `snapshot`. Versions of a page are stored ascending by txid.
+priv fn visible_version(e: view Engine, snapshot: u64, page: u64) -> Option<Version> {
+    match e.versions.get_view(page) {
+        .Some(vs) => {
+            let i: u64 = vs.len()
+            while i > 0 {
+                i -= 1
+                if vs[i].txid <= snapshot { return .Some(vs[i]) }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn latest_tx(e: view Engine, page: u64) -> u64 {
+    match e.versions.get_view(page) {
+        .Some(vs) => {
+            if vs.len() == 0 { 0 } else { vs[vs.len() - 1].txid }
+        },
+        .None => 0,
+    }
+}
+
+/// Page count visible at `snapshot`: the latest commit's size mark at or below
+/// the snapshot, else the checkpointed base page count.
+priv fn pages_at(e: view Engine, snapshot: u64) -> u64 {
+    let i: u64 = e.sizes.len()
+    while i > 0 {
+        i -= 1
+        if e.sizes[i].txid <= snapshot { return e.sizes[i].pages }
+    }
+    e.base_pages
+}
+
+priv fn read_wal_page(e: view Engine, offset: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    read_exact_raw(e.wal_raw, offset, PAGE_SIZE)?
+}
+
+priv fn read_main_page(e: view Engine, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    read_exact_raw(e.db_raw, page * PAGE_SIZE, PAGE_SIZE)?
+}
+
+// ---------------------------------------------------------------------------
+// Open, recover, close.
+// ---------------------------------------------------------------------------
+
+priv fn init_engine(mut e: Engine) needs { std.sys.Fs } fails { Error } {
+    let db_size = file_size_raw(e.db_raw)?
+    if db_size % PAGE_SIZE != 0 { fail Error.Corrupt }
+    let db_pages = db_size / PAGE_SIZE
+    let wal_size = file_size_raw(e.wal_raw)?
+    if wal_size == 0 {
+        // Fresh database: write the empty WAL header anchored at the main file.
+        e.salt = 1
+        e.base_txid = 0
+        e.base_pages = db_pages
+        e.last_txid = 0
+        e.page_count = db_pages
+        e.wal_end = WAL_HEADER_SIZE
+        let header = encode_wal_header(1, 0, db_pages)
+        write_at_raw(e.wal_raw, 0, header.view_of())?
+        sync_raw(e.wal_raw)?
+        return
+    }
+    if wal_size < WAL_HEADER_SIZE { fail Error.Corrupt }
+    let hb = read_exact_raw(e.wal_raw, 0, WAL_HEADER_SIZE)?
+    let header: WalHeader = match decode_wal_header(hb.view_of()) {
+        .Some(h) => h,
+        .None => fail Error.Corrupt,
+    }
+    if db_pages < header.base_pages { fail Error.Corrupt }
+    e.salt = header.salt
+    e.base_txid = header.base_txid
+    e.base_pages = header.base_pages
+    e.last_txid = header.base_txid
+    e.page_count = header.base_pages
+
+    let pending: Vec<PendingPage> = []
+    let pending_txid: u64 = 0
+    let pos: u64 = WAL_HEADER_SIZE
+    let committed_end: u64 = WAL_HEADER_SIZE
+    while pos + RECORD_HEADER_SIZE <= wal_size {
+        let hdr = std.bytes.Bytes.with_capacity(RECORD_HEADER_SIZE)
+        let got_h = read_into_raw(e.wal_raw, pos, RECORD_HEADER_SIZE, mut hdr)?
+        if got_h != RECORD_HEADER_SIZE { break }
+        let head: RecordHead = match decode_record_head(hdr.view_of()) {
+            .Some(h) => h,
+            .None => break,
+        }
+        if head.kind == KIND_PAGE {
+            if head.len != PAGE_SIZE.to_u32() { break }
+            let payload_at: u64 = pos + RECORD_HEADER_SIZE
+            if payload_at + PAGE_SIZE > wal_size { break }
+            let payload = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+            let got_p = read_into_raw(e.wal_raw, payload_at, PAGE_SIZE, mut payload)?
+            if got_p != PAGE_SIZE { break }
+            if !record_crc_ok(hdr.view_of(), head, payload.view_of()) { break }
+            if head.txid <= e.last_txid { fail Error.Corrupt }
+            if pending.len() > 0 && pending_txid != head.txid { break }
+            pending_txid = head.txid
+            pending.push(PendingPage { page: head.page_no, offset: payload_at })
+            pos = payload_at + PAGE_SIZE
+        } else if head.kind == KIND_COMMIT {
+            if head.len != 0 { break }
+            let none: Vec<u8> = []
+            if !record_crc_ok(hdr.view_of(), head, none.view_of()) { break }
+            if head.txid <= e.last_txid { fail Error.Corrupt }
+            if pending.len() > 0 && pending_txid != head.txid { break }
+            if head.page_no < e.page_count { fail Error.Corrupt }
+            for i in 0..pending.len() {
+                add_version(mut e.versions, pending[i].page, Version { txid: head.txid, offset: pending[i].offset })
+            }
+            e.sizes.push(SizeMark { txid: head.txid, pages: head.page_no })
+            e.last_txid = head.txid
+            e.page_count = head.page_no
+            pending.clear()
+            pending_txid = 0
+            pos += RECORD_HEADER_SIZE
+            committed_end = pos
+        } else {
+            break
+        }
+    }
+    if committed_end != wal_size {
+        // Torn tail or frames whose commit record never landed: cut them.
+        truncate_raw(e.wal_raw, committed_end)?
+        sync_raw(e.wal_raw)?
+    }
+    e.wal_end = committed_end
+}
+
+/// Opens (or creates) the database at `path` and recovers its WAL.
+pub fn Engine.open(path: str) -> Engine needs { std.sys.Fs } fails { Error } {
+    let db_raw = open_file_raw(path, .ReadWriteCreate)?
+    let wal_raw = try {
+        open_file_raw("$path-wal", .ReadWriteCreate)?
+    } catch { err => {
+        std.sys.close_quiet(std.os.from_raw(db_raw))
+        fail err
+    } }
+    let e = Engine {
+        db_raw,
+        wal_raw,
+        salt: 1,
+        base_txid: 0,
+        base_pages: 0,
+        last_txid: 0,
+        page_count: 0,
+        versions: Map.new(),
+        sizes: [],
+        active: Map.new(),
+        next_handle: 1,
+        wal_end: WAL_HEADER_SIZE,
+    }
+    let setup: Result<(), Error> = try {
+        init_engine(mut e)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match setup {
+        .Ok(_) => e,
+        .Err(err) => {
+            close_raw(move e)
+            fail err
+        },
+    }
+}
+
+/// Closes both descriptors. Any open transactions must be finished first.
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+    close_raw(move e)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots, reads, writes.
+// ---------------------------------------------------------------------------
+
+/// The latest committed transaction id; a new snapshot starts here.
+pub fn Engine.latest_txid(e: view Engine) -> u64 { e.last_txid }
+
+/// The checkpointed transaction id currently materialized in the main file.
+pub fn Engine.base_txid(e: view Engine) -> u64 { e.base_txid }
+
+/// The latest committed page count.
+pub fn Engine.committed_pages(e: view Engine) -> u64 { e.page_count }
+
+/// The page count visible at `snapshot`.
+pub fn Engine.snapshot_pages(e: view Engine, snapshot: u64) -> u64 { pages_at(e, snapshot) }
+
+/// Pins a read snapshot. Release it with `Engine.end_read` so checkpoints can
+/// advance past it.
+pub fn Engine.begin_read(mut e: Engine) -> ReadTx {
+    let h = e.next_handle
+    e.next_handle += 1
+    e.active.insert(h, e.last_txid)
+    ReadTx { snapshot: e.last_txid, handle: h }
+}
+
+/// Releases a read snapshot.
+pub fn Engine.end_read(mut e: Engine, move r: ReadTx) {
+    let _ = e.active.remove(r.handle)
+}
+
+/// Reads the full page visible to `snapshot`.
+pub fn Engine.read_page(e: view Engine, snapshot: u64, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if snapshot < e.base_txid { fail Error.StaleSnapshot }
+    if page >= pages_at(e, snapshot) { fail Error.NotFound }
+    if visible_version(e, snapshot, page) is .Some(v) {
+        return read_wal_page(e, v.offset)?
+    }
+    if page < e.base_pages { return read_main_page(e, page)? }
+    // A page grown into existence but never written is all zeros.
+    let z = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    z.into_vec()
+}
+
+/// Reads `page` at the read transaction's snapshot.
+pub fn ReadTx.read(r: ReadTx, e: view Engine, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    Engine.read_page(e, r.snapshot, page)?
+}
+
+/// Starts an optimistic write transaction at the current committed snapshot.
+pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx {
+    let h = e.next_handle
+    e.next_handle += 1
+    e.active.insert(h, e.last_txid)
+    WriteTx {
+        snapshot: e.last_txid,
+        handle: h,
+        mode,
+        max_page: 0,
+        dirty: Map.new(),
+        reads: Set.new(),
+    }
+}
+
+/// Buffers a full page write in the transaction (not visible to anyone until
+/// commit). The page may be beyond the current page count, which grows it.
+pub fn WriteTx.write(mut tx: WriteTx, page: u64, data: [u8]) fails { Error } {
+    if data.len() != PAGE_SIZE { fail Error.BadPageSize }
+    if page == std.u64.MAX { fail Error.BadPageSize }
+    let copy: Vec<u8> = []
+    copy.push_bytes(data)
+    tx.dirty.insert(page, move copy)
+    let end = page + 1
+    if end > tx.max_page { tx.max_page = end }
+}
+
+/// Reads `page` through the transaction: its own buffered write if present,
+/// else the snapshot version. Records the page in the read set.
+pub fn WriteTx.read(mut tx: WriteTx, e: view Engine, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let _ = tx.reads.insert(page)
+    match tx.dirty.get_cloned(page) {
+        .Some(data) => return data,
+        .None => {},
+    }
+    Engine.read_page(e, tx.snapshot, page)?
+}
+
+/// Validates and publishes a transaction. `.Conflict` means another writer
+/// committed a page after this transaction's snapshot; the transaction is
+/// discarded and its caller may retry. `.Serializable` transactions also abort
+/// when a page they read (but did not write) changed after the snapshot.
+pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
+    let baseline: u64 = tx.snapshot
+    let handle: u64 = tx.handle
+    let dirty_pages: Vec<u64> = tx.dirty.keys()
+    let conflict = false
+    for i in 0..dirty_pages.len() {
+        if latest_tx(e, dirty_pages[i]) > baseline { conflict = true }
+    }
+    if !conflict && tx.mode is .Serializable {
+        let read_pages: Vec<u64> = tx.reads.items()
+        for i in 0..read_pages.len() {
+            let p = read_pages[i]
+            if !tx.dirty.contains(p) && latest_tx(e, p) > baseline { conflict = true }
+        }
+    }
+    let _ = e.active.remove(handle)
+    if conflict { return .Conflict }
+
+    let txid: u64 = e.last_txid + 1
+    let new_pages: u64 = if tx.max_page > e.page_count { tx.max_page } else { e.page_count }
+    let start: u64 = e.wal_end
+    let per_page: u64 = RECORD_HEADER_SIZE + PAGE_SIZE
+    let batch = std.bytes.Bytes.with_capacity(dirty_pages.len() * per_page + RECORD_HEADER_SIZE)
+    let offsets: Vec<u64> = []
+    for i in 0..dirty_pages.len() {
+        let p = dirty_pages[i]
+        let record_at: u64 = start + batch.len()
+        offsets.push(record_at + RECORD_HEADER_SIZE)
+        match tx.dirty.get_view(p) {
+            .Some(data) => append_page_record(mut batch, txid, p, data.view_of()),
+            .None => {},
+        }
+    }
+    append_commit_record(mut batch, txid, new_pages)
+
+    let publish: Option<Error> = try {
+        write_at_raw(e.wal_raw, start, batch.view_of())?
+        sync_raw(e.wal_raw)?
+        .None
+    } catch { err => .Some(err) }
+    match publish {
+        .Some(err) => {
+            let _ = rollback_tail_raw(e.wal_raw, start)
+            fail err
+        },
+        .None => {},
+    }
+
+    for i in 0..dirty_pages.len() {
+        add_version(mut e.versions, dirty_pages[i], Version { txid, offset: offsets[i] })
+    }
+    e.sizes.push(SizeMark { txid, pages: new_pages })
+    e.last_txid = txid
+    e.page_count = new_pages
+    e.wal_end = start + batch.len()
+    .Committed { txid }
+}
+
+/// Discards a write transaction: nothing is published and its snapshot pin is
+/// released.
+pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) {
+    let _ = e.active.remove(tx.handle)
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint.
+// ---------------------------------------------------------------------------
+
+/// Materializes the latest committed state into the main file and resets the
+/// WAL when no active snapshot predates the latest commit. Returns `.Busy`
+/// while a reader or writer still pins an older snapshot.
+pub fn Engine.checkpoint(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs } fails { Error } {
+    let snaps: Vec<u64> = e.active.values()
+    for i in 0..snaps.len() {
+        if snaps[i] < e.last_txid { return .Busy }
+    }
+    let target: u64 = e.last_txid
+    let target_pages: u64 = e.page_count
+    for page in 0..target_pages {
+        match e.versions.get_view(page) {
+            .Some(vs) => {
+                if vs.len() > 0 {
+                    let latest = vs[vs.len() - 1]
+                    let data = read_wal_page(e, latest.offset)?
+                    write_at_raw(e.db_raw, page * PAGE_SIZE, data.view_of())?
+                }
+            },
+            .None => {},
+        }
+    }
+    truncate_raw(e.db_raw, target_pages * PAGE_SIZE)?
+    sync_raw(e.db_raw)?
+    // Reset the WAL to an empty log anchored at the new main-file state.
+    let new_salt = e.salt + 1
+    let header = encode_wal_header(new_salt, target, target_pages)
+    write_at_raw(e.wal_raw, 0, header.view_of())?
+    truncate_raw(e.wal_raw, WAL_HEADER_SIZE)?
+    sync_raw(e.wal_raw)?
+    e.salt = new_salt
+    e.base_txid = target
+    e.base_pages = target_pages
+    e.page_count = target_pages
+    e.wal_end = WAL_HEADER_SIZE
+    e.versions.clear()
+    e.sizes.clear()
+    .Done { txid: target, pages: target_pages }
+}

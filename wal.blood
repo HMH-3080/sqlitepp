@@ -1,0 +1,149 @@
+/// On-disk WAL v2 layout for Sqlite++.
+///
+/// A WAL file is a 64-byte header followed by fixed 32-byte record headers, each
+/// followed by its payload. Page records (`KIND_PAGE`) carry one full 4096-byte
+/// page; commit records (`KIND_COMMIT`) carry no payload and seal every page
+/// record appended for the same transaction id. Transactions append only at
+/// commit time under a short commit lock, so recovery replays a transaction only
+/// when its commit record is intact and cuts anything after the last commit.
+namespace sqlpp
+
+pub const PAGE_SIZE: u64 = 4096
+
+const WAL_HEADER_SIZE: u64 = 64
+const RECORD_HEADER_SIZE: u64 = 32
+
+/// Little-endian u64 for the ASCII bytes `BLDWAL02`.
+priv const WAL_MAGIC: u64 = 0x3230_4c41_5744_4c42
+priv const WAL_VERSION: u32 = 2
+/// Little-endian u32 for the ASCII bytes `REC1`.
+priv const RECORD_MAGIC: u32 = 0x3143_4552
+const KIND_PAGE: u8 = 1
+const KIND_COMMIT: u8 = 2
+
+@derive(Copy, Eq)
+pub enum Error {
+    Io
+    Corrupt
+    NotFound
+    StaleSnapshot
+    BadPageSize
+}
+
+@derive(Copy, Eq)
+pub struct WalHeader {
+    pub salt: u64
+    pub base_txid: u64
+    pub base_pages: u64
+}
+
+@derive(Copy)
+priv struct RecordHead {
+    kind: u8
+    txid: u64
+    page_no: u64
+    len: u32
+    crc: u32
+}
+
+@derive(Copy)
+priv struct Version {
+    txid: u64
+    offset: u64
+}
+
+@derive(Copy)
+priv struct SizeMark {
+    txid: u64
+    pages: u64
+}
+
+@derive(Copy)
+priv struct PendingPage {
+    page: u64
+    offset: u64
+}
+
+priv fn get_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+priv fn get_u64_le(b: [u8], at: u64) -> u64 {
+    get_u32_le(b, at).to_u64() | (get_u32_le(b, at + 4).to_u64() << 32)
+}
+
+/// The 64-byte WAL header: magic, version, page size, generation salt, the
+/// checkpointed transaction id and page count that anchor the main file, and a
+/// CRC-32 over bytes 0..40.
+priv fn encode_wal_header(salt: u64, base_txid: u64, base_pages: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(WAL_HEADER_SIZE)
+    b.put_u64_le(0, WAL_MAGIC)
+    b.put_u32_le(8, WAL_VERSION)
+    b.put_u32_le(12, PAGE_SIZE.to_u32())
+    b.put_u64_le(16, salt)
+    b.put_u64_le(24, base_txid)
+    b.put_u64_le(32, base_pages)
+    let crc: u32 = std.hash.crc32(b.view_range(0, 40))
+    b.put_u32_le(40, crc)
+    b
+}
+
+priv fn decode_wal_header(b: [u8]) -> Option<WalHeader> {
+    if b.len() != WAL_HEADER_SIZE { return .None }
+    if get_u64_le(b, 0) != WAL_MAGIC { return .None }
+    if get_u32_le(b, 8) != WAL_VERSION { return .None }
+    if get_u32_le(b, 12) != PAGE_SIZE.to_u32() { return .None }
+    let crc: u32 = std.hash.crc32(b[0..40])
+    if crc != get_u32_le(b, 40) { return .None }
+    .Some(WalHeader {
+        salt: get_u64_le(b, 16),
+        base_txid: get_u64_le(b, 24),
+        base_pages: get_u64_le(b, 32),
+    })
+}
+
+/// Appends one framed record to `out` and patches its CRC-32, which covers
+/// header bytes 0..28 plus the payload.
+priv fn append_record(mut out: std.bytes.Bytes, kind: u8, txid: u64, page_no: u64, payload: [u8]) {
+    let start: u64 = out.len()
+    out.resize(start + RECORD_HEADER_SIZE, 0)
+    out.put_u32_le(start, RECORD_MAGIC)
+    out.set(start + 4, kind)
+    out.put_u64_le(start + 8, txid)
+    out.put_u64_le(start + 16, page_no)
+    out.put_u32_le(start + 24, payload.len().to_u32())
+    out.push_bytes(payload)
+    let header_crc: u32 = std.hash.crc32(out.view_range(start, start + 28))
+    let crc: u32 = std.hash.crc32_from(header_crc, payload)
+    out.put_u32_le(start + 28, crc)
+}
+
+priv fn append_page_record(mut out: std.bytes.Bytes, txid: u64, page_no: u64, payload: [u8]) {
+    append_record(mut out, KIND_PAGE, txid, page_no, payload)
+}
+
+priv fn append_commit_record(mut out: std.bytes.Bytes, txid: u64, new_pages: u64) {
+    let none: Vec<u8> = []
+    append_record(mut out, KIND_COMMIT, txid, new_pages, none.view_of())
+}
+
+priv fn decode_record_head(b: [u8]) -> Option<RecordHead> {
+    if b.len() != RECORD_HEADER_SIZE { return .None }
+    if get_u32_le(b, 0) != RECORD_MAGIC { return .None }
+    .Some(RecordHead {
+        kind: b[4],
+        txid: get_u64_le(b, 8),
+        page_no: get_u64_le(b, 16),
+        len: get_u32_le(b, 24),
+        crc: get_u32_le(b, 28),
+    })
+}
+
+priv fn record_crc_ok(head_bytes: [u8], head: RecordHead, payload: [u8]) -> bool {
+    let header_crc: u32 = std.hash.crc32(head_bytes[0..28])
+    let crc: u32 = std.hash.crc32_from(header_crc, payload)
+    crc == head.crc
+}
