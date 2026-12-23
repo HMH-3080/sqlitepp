@@ -538,6 +538,51 @@ leads `disjoint`/`ranges` by ~5–6%.
 - Not measured: RSS/memory, WAL/main-file size, disk I/O bytes, concurrent
   reads, SQL feature coverage, crash safety during benchmark.
 
+### M5d: local NVMe cautious benchmark (below-medium to medium workloads)
+
+Run directly on the host's encrypted NVMe root (`nvme0n1p2` → LUKS →
+`/dev/mapper/root` btrfs on `/home`, `compress=zstd:3,ssd`), 237 GiB total /
+~205 GiB used / **29 GiB free (88% used)** before the run; temp DBs under
+`/home/hmh/sqlpp-nvme-bench` (`SQLPP_BENCH_DIR` + `TMPDIR`) and removed after
+each workload (directory empty and free space unchanged afterwards). Blood
+0.0.20, SQLite3 3.53.4 (`synchronous=FULL`, `wal_autocheckpoint=0`,
+`busy_timeout=0`, retry BUSY), 12 logical cores, single sample per config (no
+warmup/affinity/multiple repeats).
+
+| workload (local NVMe) | phase | Sqlite++ tx/s | SQLite3 tx/s | ratio | Sqlite++ conflicts / SQLite busy retries |
+|---|---|---:|---:|---:|---:|
+| 4 workers × 150 tx (600/phase) | disjoint | 257 | 222 | 1.16× | 0 / 1,296,459 |
+| 4 workers × 150 tx | ranges | 233 | 239 | 0.97× | 0 / 1,046,798 |
+| 4 workers × 150 tx | hot | 259 | 236 | 1.10× | 0 / 989,105 |
+| 8 workers × 150 tx (1,200/phase) | disjoint | 453 | 229 | 1.98× | 0 / 4,325,250 |
+| 8 workers × 150 tx | ranges | 405 | 233 | 1.74× | 0 / 3,876,935 |
+| 8 workers × 150 tx | hot | 472 | 253 | 1.87× | 0 / 3,822,601 |
+
+Realistic RMW app (`compare_real_app.py`, 4 workers × 100 tx, 2,000 µs think
+held inside the transaction): Sqlite++ **230 tx/s** vs SQLite3 `BEGIN
+IMMEDIATE` **142 tx/s** (**1.62×**), avg latency 16.96 ms vs 17.41 ms
+(1.03×), max latency **39.6 ms** vs **2.138 s**, 0 conflicts.
+
+Heavy batched writes (`compare_heavy.py`, 4 workers × 100 tx × 16 rows):
+
+| phase | Sqlite++ tx/s | SQLite3 tx/s | ratio | Sqlite++ row-writes/s | SQLite3 row-writes/s | conflicts (Sqlite++ / SQLite) |
+|---|---:|---:|---:|---:|---:|---:|
+| batch_tables | 242 | 251 | 0.96× | 3,877 | 4,021 | 0 / 745,282 |
+| batch_shared | 293 | 229 | 1.28× | 4,694 | 3,666 | 0 / 801,837 |
+| batch_insert | 247 | 220 | 1.12× | 3,963 | 3,522 | 0 / 890,580 |
+
+The real-disk kill/respawn soak (`examples/soak_test.py`, 4 workers × 3 s, 16
+accounts, kill every 0.5 s, checkpoint every 0.1 s, on the same btrfs NVMe)
+completed **87 commits**, 18 retried conflicts, 5 kills, 28 checkpoints, and
+exact balance invariant (`sum=16000`, `min=993`).
+
+Caveats: encrypted btrfs with zstd:3 compression and a roughly 88%-full host
+filesystem, not a clean/unmounted benchmark volume; single sample per point,
+small DBs/page cache effects; SQLite busy retries are retry loops (not failed
+commits); explicit group commit currently batches WAL fsync only while each
+writer still fsyncs its own lane file. These numbers are directional for this
+local setup, not a general NVMe guarantee.
+
 ### M5d: explicit WAL group commit + kill/respawn soak
 
 Shared commits now use explicit cross-process leader/follower WAL group commit
