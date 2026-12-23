@@ -165,6 +165,35 @@ test "SQL writers on the same table conflict, then auto-commit retries" {
     }
 }
 
+priv fn t_error_msg(r: Option<Error>) -> str {
+    match r {
+        .Some(e) => Error.message(e),
+        .None => "",
+    }
+}
+
+test "script splitting, escaped semicolons, TSV formatting and error messages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-script")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        let results = db.exec_script("CREATE TABLE notes (id INTEGER, body TEXT); INSERT INTO notes VALUES (1, 'a;b'); INSERT INTO notes VALUES (2, 'plain'); SELECT * FROM notes WHERE id > 0;")?
+        assert results.len() == 4
+        let text = format_result(results[3])
+        assert text == "id\tbody\n1\ta;b\n2\tplain\n"
+        assert format_result(results[0]) == ""
+
+        let bad: Option<Error> = try {
+            let _ = db.exec("SELECT * FROM nope")?
+            .None
+        } catch { err => .Some(err) }
+        assert t_error_msg(bad) == "no such table: nope"
+    }
+}
+
 test "SQL rollback hides buffered writes that were visible inside the tx" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-rb")?

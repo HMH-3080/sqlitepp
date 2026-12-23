@@ -30,6 +30,18 @@ pub enum Error {
     Sql { msg: str }
 }
 
+/// Human-readable description of an engine/SQL failure.
+pub fn Error.message(err: Error) -> str {
+    match err {
+        .Io => "I/O error",
+        .Corrupt => "corrupt database",
+        .NotFound => "not found",
+        .StaleSnapshot => "stale snapshot",
+        .BadPageSize => "bad page size",
+        .Sql { msg } => msg.clone(),
+    }
+}
+
 @derive(Copy, Eq)
 pub struct WalHeader {
     pub salt: u64

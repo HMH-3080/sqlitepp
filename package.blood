@@ -2,6 +2,6 @@
 Package {
     name: "sqlpp"
     version: "0.1.0"
-    caps: [.Fs]
+    caps: [.Fs, .Env, .Stdio]
     test_caps: [.Env, .Fs]
 }

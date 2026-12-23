@@ -28,6 +28,19 @@ pub enum Value {
     Text(str)
 }
 
+/// Text form used by the CLI: NULL, decimal integer, or the raw string.
+pub fn Value.render(v: Value) -> str {
+    match v {
+        .Null => "NULL",
+        .Int(n) => {
+            let s: str = ""
+            s.push_i64(n)
+            s
+        },
+        .Text(t) => t.clone(),
+    }
+}
+
 pub struct Column {
     pub name: str
     pub kind: ColKind

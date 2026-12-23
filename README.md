@@ -31,10 +31,22 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `wal.blood` | Constants, errors and the on-disk WAL header/record codec |
 | `storage.blood` | Row encoding, slotted heap pages, catalog page |
 | `sql.blood` | Lexer, parser and AST for the SQL subset |
-| `db.blood` | `Db`, `SqlTx`, execution and auto-commit retry |
+| `db.blood` | `Db`, `SqlTx`, execution, auto-commit retry, scripts, TSV formatting |
+| `main.blood` | CLI entry (`sqlpp.main`): runs SQL arguments or stdin, prints TSV rows |
 | `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery |
 | `storage_tests.blood` | Row/page/catalog round-trips |
 | `sql_tests.blood` | SQL end-to-end, explicit transactions, conflicts, rollback |
+
+## CLI
+
+```sh
+blood build sqlpp.main -o sqlpp
+./sqlpp app.db "CREATE TABLE users (id INTEGER, name TEXT); INSERT INTO users VALUES (1, 'Alice'); SELECT * FROM users;"
+printf 'SELECT name FROM users WHERE id = 1;' | ./sqlpp app.db
+```
+
+SELECT results print as tab-separated columns with a header row; data-changing
+statements print nothing; errors print to stderr and exit 1.
 
 ## Run the checks
 

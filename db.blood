@@ -96,6 +96,82 @@ pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { 
     }
 }
 
+/// Formats a statement result for the CLI: tab-separated columns and rows, or
+/// an empty string for statements that change data.
+pub fn format_result(res: ExecResult) -> str {
+    match res {
+        .Rows { columns, rows } => {
+            let out: str = ""
+            let i: u64 = 0
+            while i < columns.len() {
+                if i > 0 { out.push("\t") }
+                out.push(columns[i].clone())
+                i += 1
+            }
+            out.push("\n")
+            let r: u64 = 0
+            while r < rows.len() {
+                let j: u64 = 0
+                while j < rows[r].len() {
+                    if j > 0 { out.push("\t") }
+                    out.push(Value.render(rows[r][j]))
+                    j += 1
+                }
+                out.push("\n")
+                r += 1
+            }
+            out
+        },
+        .Changed { .. } => "",
+    }
+}
+
+priv fn exec_chunk(mut db: Db, buf: std.bytes.Bytes, mut out: Vec<ExecResult>) -> () needs { std.sys.Fs } fails { Error } {
+    let raw: str = try {
+        buf.to_str()?
+    } catch { std.Malformed { .. } => fail Error.Sql { msg: "invalid UTF-8 in script" } }
+    let stmt = std.text.trim(raw)
+    if stmt.len() > 0 {
+        let r = db.exec(stmt)?
+        out.push(r)
+    }
+}
+
+/// Runs a SQL script of semicolon-separated statements. Semicolons inside
+/// single-quoted strings (including doubled quotes) do not split statements.
+pub fn Db.exec_script(mut db: Db, sql: str) -> Vec<ExecResult> needs { std.sys.Fs } fails { Error } {
+    let results: Vec<ExecResult> = []
+    let cur = std.bytes.Bytes.new()
+    let in_str = false
+    let i: u64 = 0
+    let n: u64 = sql.len()
+    while i < n {
+        let c = sql.byte(i)
+        if c == '\'' {
+            if in_str && i + 1 < n && sql.byte(i + 1) == '\'' {
+                cur.push_byte('\'')
+                cur.push_byte('\'')
+                i += 2
+                continue
+            }
+            cur.push_byte(c)
+            in_str = !in_str
+            i += 1
+            continue
+        }
+        if c == ';' && !in_str {
+            exec_chunk(mut db, cur, mut results)?
+            cur.clear()
+            i += 1
+            continue
+        }
+        cur.push_byte(c)
+        i += 1
+    }
+    exec_chunk(mut db, cur, mut results)?
+    results
+}
+
 // ---------------------------------------------------------------------------
 // Statement execution.
 // ---------------------------------------------------------------------------

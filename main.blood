@@ -1,0 +1,62 @@
+/// Command-line runner: `sqlpp <db-path> [sql]` (reads the SQL script from
+/// stdin when no SQL argument follows the database path). SELECT results print
+/// as tab-separated columns and rows; data-changing statements print nothing.
+namespace sqlpp
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.eprintln("usage: sqlpp <db-path> [sql]")
+        return 1
+    }
+    let db_path = args[0]
+    let sql_text: str = if args.len() >= 2 {
+        let s: str = ""
+        let i: u64 = 1
+        while i < args.len() {
+            if i > 1 { s.push(" ") }
+            s.push(args[i])
+            i += 1
+        }
+        s
+    } else {
+        let buf = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        while std.sys.Stdio.read_in(mut chunk)? > 0 {
+            buf.push_bytes(chunk.view_of())
+            chunk.clear()
+        }
+        std.text.from_utf8_lossy(buf.view_of())
+    }
+    let opened: Result<Db, Error> = try {
+        .Ok(Db.open(db_path)?)
+    } catch { err => .Err(err) }
+    let db = match opened {
+        .Ok(d) => d,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(Error.message(err))
+            return 1
+        },
+    }
+    let run: Result<Vec<ExecResult>, Error> = try {
+        .Ok(db.exec_script(sql_text)?)
+    } catch { err => .Err(err) }
+    let results = match run {
+        .Ok(rs) => rs,
+        .Err(err) => {
+            Db.close(move db)
+            std.sys.Stdio.eprintln(Error.message(err))
+            return 1
+        },
+    }
+    let i: u64 = 0
+    while i < results.len() {
+        let text = format_result(results[i])
+        if text.len() > 0 {
+            std.sys.Stdio.write_out(text)?
+        }
+        i += 1
+    }
+    Db.close(move db)
+    0
+}
