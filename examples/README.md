@@ -186,17 +186,16 @@ CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
   --seed 42 --dir /path/on/NVMe
 ```
 
-Recorded NVMe median of 3 **after performance pass 2**: Sqlite++ **2,195 req/s**,
-p50 1.26 s, p95 1.46 s, max 3.46 s, retries 262 vs SQLite3 Go 439 req/s,
-p50 4.10 s, p95 8.14 s, max 8.95 s (5.00× throughput / 5.59× lower p95); all
+Recorded NVMe median of 3 **after performance pass 3 (P4)**: Sqlite++ **2,364 req/s**,
+p50 1.14 s, p95 **1.32 s**, max 3.38 s, retries ~305 vs SQLite3 Go 410 req/s,
+p50 4.18 s, p95 8.62 s, max 9.40 s (5.77× throughput / 6.56× lower p95); all
 invariants OK, 0 failures, temp files cleaned up. Before pass 1 the same harness
-gave 911 req/s / p95 4.86 s; pass 1 median was 2,284 req/s. With 300 clients
-median of 3: Sqlite++ **2,345 req/s**, p95 **146 ms**, max 2.13 s (hot-key retry
-tail) vs SQLite3 Go 326–348 req/s, p95 ~1.8 s, max ~3.4 s. On tmpfs small CRUD
-SQLite3 Go still wins (13,925 vs 6,739 req/s at 4×20; gap narrowed from ~12.6×
-before the pass to ~2.1×) because fsync is free and SQLite's native C path is
-still cheaper per statement. Details/caveats:
-[go_stress_bench/README.md](go_stress_bench/README.md).
+gave 911 req/s / p95 4.86 s. Composite prefix join micro read 151 µs → 17.7 µs;
+EXPLAIN QUERY PLAN and ordered composite prefix/range/ORDER BY are now covered
+by Blood tests and the 72-statement differential suite. On tmpfs small CRUD
+SQLite3 Go still wins (11,532 vs 5,868 req/s at 4×20 on a noisy run, ~2× gap)
+because fsync is free and SQLite's native C path is still cheaper per statement.
+Details/caveats: [go_stress_bench/README.md](go_stress_bench/README.md).
 
 ## 8) Differential SQL check
 
@@ -207,7 +206,7 @@ python3 examples/differential_test.py --seed 42 --sqlpp /tmp/sqlpp
 Random deterministic rows/WHERE expressions (including scalar arithmetic/function/CASE
 predicates and GROUP BY/HAVING/ORDER expressions) plus CTE, set operations, views,
 correlated scalar subqueries, DEFAULT and UPSERT statements compared against SQLite3
-(seeds 1/7/42/99 matched 61 statements; intentional AVG integer-division difference documented).
+(seeds 1/7/42/99 matched 72 statements, including ordered composite prefix/range/ORDER BY/LIMIT/OFFSET; intentional AVG integer-division difference documented).
 
 ## 9) Multi-process durability soak (kill/respawn workers)
 

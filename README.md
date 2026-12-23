@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-118%20Blood%20%2B%2027%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-119%20Blood%20%2B%2029%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="Status" src="https://img.shields.io/badge/status-prototype%20%E2%86%92%20v1.0-orange">
 </p>
@@ -82,7 +82,7 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 
 Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host (FastAPI Sqlite++ p95 1.53 s after removing the global RLock via a per-worker pool). Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. **After performance pass 2** (catalog/session + Python/Node statement caches, join pushdown/PK lookup, snapshot-slot hint, linear leaf merge for disjoint updates/inserts): Sqlite++ **2,195 req/s** (p95 1.46 s, max 3.46 s, 0 failures, invariants OK) vs SQLite3 Go 439 req/s (p95 8.14 s, max 8.95 s) = **5.00×** throughput / **5.59× lower p95**. Before pass 1 the same harness measured 911 req/s / p95 4.86 s (2.12×); pass 1 median was 2,284 req/s. Run-to-run NVMe spread is ~±7% on this noisy encrypted 89%-full btrfs host. With 300 clients Sqlite++ p95 is 146 ms (2,345 req/s) vs SQLite3 1.84 s. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. **After performance pass 3 (P4)** (nested ordered composite indexes, ORDER BY index, EXPLAIN QUERY PLAN, plus pass-1/2 caches/join pushdown/leaf merge): Sqlite++ **2,364 req/s** (2,239/2,364/2,442), p95 **1.32 s**, max 3.38 s, retries ~305, 0 failures, invariants OK vs SQLite3 Go 410 req/s (410/316/441, noisy run), p95 8.62 s, max 9.40 s = **5.77×** throughput / **6.56× lower p95**. Run-to-run NVMe spread is ~±7–15% on this noisy encrypted 89%-full btrfs host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; CLI `--bench` composite equality 43k–56k ops/s. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Realistic mixed OLTP + analytics workload — local NVMe
 
@@ -90,13 +90,13 @@ Balance conserved, checkpoint during load and backup/restore PASS for all four r
 
 | engine | req/s (median of 3) | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **979** (926/979/1058) | 659 | 541 | 12 | 2.18 ms | 11.81 ms | 348.75 ms | OK |
-| SQLite3 WAL | 441 (430/441/449) | 659 | 541 | 0 | 0.30 ms | 4.56 ms | 2,239.46 ms | OK |
-| ratio | **2.22×** | | | | | | | |
+| Sqlite++ | **924** (854/924/1061) | 659 | 541 | 15 | 1.80 ms | 11.88 ms | 483.16 ms | OK |
+| SQLite3 WAL | 383 (328/383/410) | 659 | 541 | 0 | 0.31 ms | 6.22 ms | 2,540.50 ms | OK |
+| ratio | **2.41×** | | | | | | | |
 
 Cross-engine final tables identical on every repeat.
 
-On tmpfs, SQLite3 still wins tiny-query reads (before the passes: 5,852 vs 1,523 req/s at `8 × 100`); after pass 2 the Go `4 × 20` gap narrowed to ~2.1× (6,739 vs 13,925 req/s), since fsync is nearly free there. Full methodology/caveats in [BENCHMARKS.md](BENCHMARKS.md).
+On tmpfs, SQLite3 still wins tiny-query reads (before the passes: 5,852 vs 1,523 req/s at `8 × 100`); after pass 3 the Go `4 × 20` gap is ~2× (5,868 vs 11,532 req/s on a noisy run), since fsync is nearly free there. Full methodology/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Web app samples — FastAPI + Express under k6, 8 workers × 32 VUs × 5s
 
@@ -165,13 +165,13 @@ blood build sqlpp.main -o sqlpp
 # Run all checks
 blood check
 blood lint *.blood
-blood test          # 100 Blood tests
+blood test          # 119 Blood tests
 
 # Stateful C ABI library + header
 blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
 ```
 
-**Drivers** (tests: 11 Python + 6 Node + 6 Go):
+**Drivers** (tests: 14 Python + 7 Node + 8 Go):
 
 ```sh
 # Python DB-API 2.0
@@ -200,7 +200,7 @@ node --test node/test/sqlpp.test.mjs
 - **Explicit cross-process leader/follower WAL group commit**: writers register WAL ends under the publish lock; one elected process fsyncs for all pending writers and wakes followers via a shm futex; sync failures poison callers; checkpoints flush pending WAL durability before rotating the WAL inode. Dead-owner recovery treats zombie PIDs as dead (`/proc/<pid>/stat` state `Z`). Sync modes are configurable via Engine/Db/C ABI/Python (`FULL` default, `NORMAL` skips per-commit WAL fsync, `OFF` skips commit fsyncs; checkpoints still sync main/WAL/sum); `--bench-profile` reports per-stage commit breakdown (lane write/sync, lock, refresh, publish, WAL sync).
 
 ### SQL layer
-- B+tree tables keyed by hidden rowid / `INTEGER PRIMARY KEY`; per-table/per-index `TMET` root metadata pages; overflow chains; leaf merges; freelist reuse; `VACUUM`.
+- B+tree tables keyed by hidden rowid / `INTEGER PRIMARY KEY`; per-table/per-index `TMET` root metadata pages; overflow chains; leaf merges; freelist reuse; `VACUUM`. **Ordered single/composite secondary indexes** use nested B-trees (one level per indexed column) with leading-column equality/range scans, full-tuple equality/UNIQUE, and ordered `ORDER BY` scans for all-INT indexes (same direction) with LIMIT early stop; `EXPLAIN QUERY PLAN` is supported via CLI/SQL, prepared statements and drivers (columns `id,parent,notused,detail`).
 - SQL DDL: `CREATE TABLE` with `NOT NULL`/`UNIQUE`/`DEFAULT`/`AUTOINCREMENT`/column & table `CHECK`/`REFERENCES` and table `FOREIGN KEY`, `CREATE [UNIQUE] INDEX` (with `IF NOT EXISTS`), `CREATE VIEW`/`DROP VIEW` (`IF NOT EXISTS`/`IF EXISTS`), `DROP TABLE/INDEX` (`IF EXISTS`), `ALTER ADD COLUMN`, `ALTER RENAME TO`, `ALTER RENAME [COLUMN] ... TO ...`, `VACUUM`, session `BEGIN/COMMIT/ROLLBACK`.
 - Scalar expressions across WHERE/JOIN ON/HAVING/GROUP BY/ORDER BY/SELECT projections/UPDATE SET (M7a-4): arithmetic `+ - * / %`, unary `-`, string concat `||`, parentheses, searched and simple-form `CASE [expr] WHEN ... THEN ... ELSE ... END`, `CAST(expr AS INTEGER|TEXT|REAL|BLOB)`, `COALESCE`/`IFNULL`/`NULLIF`, and functions `lower/upper/length/substr/trim/ltrim/rtrim/abs/round`; aggregate expressions like `SUM(x) + 1` in SELECT/HAVING/ORDER BY; `IN`/`BETWEEN`/`LIKE` with scalar left operands; `?` parameters bind inside expressions; arithmetic/string/comparison SQL NULL semantics (division/modulo by zero → NULL).
 - Queries: `SELECT [DISTINCT]`, `INNER/LEFT/RIGHT/FULL/CROSS JOIN`, comma joins and `USING(...)`, `WHERE` with three-valued NULL logic, uncorrelated & correlated `IN`/`EXISTS` and scalar subqueries (arbitrary scalar left sides), derived tables, non-recursive CTEs (`WITH`, multiple, column lists), views, `UNION`/`INTERSECT`/`EXCEPT` (`ALL`/`DISTINCT`), `GROUP BY`/`HAVING` over expressions, `COUNT/SUM/AVG/MIN/MAX` plus aggregate expressions, `ORDER BY` expressions/aggregates/aliases/ordinals and `LIMIT/OFFSET`, aliases/qualified columns.
@@ -220,9 +220,9 @@ node --test node/test/sqlpp.test.mjs
 <summary><b>Detailed limits & roadmap gaps</b></summary>
 
 - **Types:** `NULL`, `INTEGER`, `TEXT`, `REAL` (f64; integer literals/params are coerced to REAL in REAL columns), `BLOB` (hex `X'...'` literals + bind APIs), including REAL/BLOB compare/order/aggregate (SUM/AVG numeric; integer AVG remains integer division) and hash-based secondary/unique index maintenance (planner falls back to table scan for REAL/BLOB predicates).
-- **Not supported yet:** recursive CTEs; `CREATE VIEW` column lists; `INSERT OR REPLACE`/`INSERT OR IGNORE`/`RETURNING`/`INSERT ... SELECT`; foreign-key actions (`ON DELETE CASCADE`/`SET NULL`, deferred FKs — only immediate restrict), table-level composite `UNIQUE(...)`/`PRIMARY KEY(...)` declarations (use `CREATE UNIQUE INDEX` / single-column PK); aggregate calls over expressions (`SUM(x * y)` — arguments remain column refs/`*`); correlated compound/set-operation subqueries; `alias.*`; `ALTER TABLE DROP COLUMN`; placeholders in identifiers/DDL; SAVEPOINT; SQLite byte-format compatibility; multi-node/distributed.
-- **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go driver statements parse/prepare per execution unless caller reuses prepared statements; no JSON/date types; UPDATE expressions/aggregate expression rules follow the SQL subset above.
-- **Durability/performance:** benchmarks include tmpfs and cautious local encrypted-btrfs NVMe (single-sample); `NORMAL`/`OFF` sync modes trade power-loss durability for speed (only `FULL` is power-loss-safe; checkpoints still sync), and `WAL-direct` shared commits grow the WAL by full pages until checkpoint (64 MiB default quota). `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active). `.integrity_check` verifies catalog/table-row/index-tree consistency but is not a full page-fault/checkpoint staleness audit; 256 fixed snapshot slots remain; plan/schema caches still roadmap.
+- **Not supported yet:** recursive CTEs; `CREATE VIEW` column lists; binary CAT7 databases (CAT8 magic bumped for nested ordered indexes; no migration yet); `INSERT OR REPLACE`/`INSERT OR IGNORE`/`RETURNING`/`INSERT ... SELECT`; foreign-key actions (`ON DELETE CASCADE`/`SET NULL`, deferred FKs — only immediate restrict), table-level composite `UNIQUE(...)`/`PRIMARY KEY(...)` declarations (use `CREATE UNIQUE INDEX` / single-column PK); aggregate calls over expressions (`SUM(x * y)` — arguments remain column refs/`*`); correlated compound/set-operation subqueries; `alias.*`; `ALTER TABLE DROP COLUMN`; placeholders in identifiers/DDL; SAVEPOINT; SQLite byte-format compatibility; multi-node/distributed.
+- **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go drivers cache prepared statements (64 per connection/db; explicit prepared statements also available); no JSON/date types; UPDATE expressions/aggregate expression rules follow the SQL subset above.
+- **Durability/performance:** benchmarks include tmpfs and cautious local encrypted-btrfs NVMe (single-sample); `NORMAL`/`OFF` sync modes trade power-loss durability for speed (only `FULL` is power-loss-safe; checkpoints still sync), and `WAL-direct` shared commits grow the WAL by full pages until checkpoint (64 MiB default quota). `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active). `.integrity_check` verifies catalog/table-row/index-tree consistency including nested composite indexes but is not a full page-fault/checkpoint staleness audit; 256 fixed snapshot slots remain; persistent/shared page cache and full plan cache still roadmap.
 - **Scope:** single-server embedded database. See [DESIGN.md](DESIGN.md) for architecture, file formats, protocol and detailed limitations; [BENCHMARKS.md](BENCHMARKS.md) for full results and caveats.
 
 </details>
@@ -301,7 +301,7 @@ sqlpp_close(conn);
 | Path | What it contains |
 |---|---|
 | `engine.blood`, `wal.blood` | page store, versions/snapshots, optimistic commit, checkpoint/GC, locks, lane staging, WAL v2 codec |
-| `storage.blood`, `btree.blood` | row/catalog/overflow codecs, `CAT7`/`TMET`, ordered B+tree |
+| `storage.blood`, `btree.blood` | row/catalog/overflow codecs, `CAT8`/`TMET`, ordered B+tree |
 | `sql.blood`, `db.blood` | SQL lexer/parser/prepared AST, execution, transactions, drivers-facing `Db` |
 | `main.blood`, `bench.blood` | CLI/REPL and benchmark harnesses |
 | `c_api.blood`, `c_api_state.blood` | one-shot `sqlpp_query` + stateful C ABI |

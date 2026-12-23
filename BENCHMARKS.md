@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **118 tests passing**. All benchmark databases are temporary and
+findings**, **119 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -848,6 +848,56 @@ Remaining known gaps: persistent/shared page cache across auto-commit snapshots,
 ordered composite index prefixes (current composite indexes hash full tuples),
 `EXPLAIN QUERY PLAN`, WAL write-amplification/checkpoint tuning and hot-key retry
 fairness (max tail), plus CI perf thresholds.
+
+### Performance pass 3 (P4): ordered composite indexes, ORDER BY index, EXPLAIN
+
+- **Ordered composite indexes:** composite indexes (and single columns) are now
+  nested B-trees with one level per indexed column: level d maps the ordered key
+  of column d to an inner-root page id (later columns) or a sorted rowid list
+  (last column). This replaces the old full-tuple xxh64 bucket format and
+  supports leading-prefix equality/range (`WHERE a = ?`, `a BETWEEN ? AND ?`),
+  deeper equality/range predicates, full-tuple uniqueness/upsert lookup, and
+  lexicographic index order without a single growing bucket/overflow value.
+  Composite buckets still omit rows with any NULL component, so the planner
+  requires each indexed column to be NOT NULL / PK or constrained by a
+  non-NULL predicate. `VACUUM` rebuilds nested trees contiguously, `DROP
+  INDEX/TABLE` frees nested trees recursively, and `.integrity_check` verifies
+  every nested level. Catalog magic bumped **CAT7 → CAT8** (old files rejected;
+  no migration yet).
+- **ORDER BY index:** single-table queries (no joins/aggregates/DISTINCT/outer
+  frame) can use an all-INT ordered index to deliver ORDER BY order directly and
+  stop at LIMIT+OFFSET+1 after WHERE filtering. Matching supports an equality
+  prefix on leading columns (`WHERE account_id = ? ORDER BY id DESC`) or full
+  index-prefix order (`ORDER BY a DESC, b DESC`); mixed ASC/DESC, nullable
+  indexed columns, TEXT/REAL/BLOB ordering, joins, and DISTINCT fall back to
+  `USE TEMP B-TREE FOR ORDER BY` with correct results.
+- **EXPLAIN QUERY PLAN:** `EXPLAIN QUERY PLAN <SQL>` works through CLI/SQL,
+  prepared statements and C ABI/Python/Go/Node drivers, returning columns
+  `id,parent,notused,detail`. It reports base SCAN/SEARCH using IPK/single or
+  composite ordered index with `=?`/range, PK join lookup (`SEARCH ... USING
+  INTEGER PRIMARY KEY`), index-ordered `USE INDEX idx FOR ORDER BY`, and temp
+  b-tree lines for order/group/distinct. It does not execute the query.
+- **Tests/bench:** `119 Blood tests` (new ordered composite + ORDER BY index +
+  prepared EXPLAIN test; expanded composite NULL-safety/unique/VACUUM coverage),
+  `differential_test.py` now **72 statements** matched SQLite3 on seeds
+  1/7/42/99 (prefix/range/ORDER BY/LIMIT/OFFSET/UPDATE/DELETE on composite
+  indexes), Python 14 / Node 7 / Go 8 driver tests, C stateful example OK.
+- **Results (run-to-run noise ~±7–15% on encrypted 89%-full btrfs NVMe):**
+  - Go direct stress micro read: join read `151 µs → 17.7 µs` (~8.5×).
+  - Go direct stress NVMe median of 3 (16 writers × 3,000 clients, 2 s):
+    Sqlite++ **2,364 req/s** (2,239/2,364/2,442), p50 1.14 s, p95 **1.32 s**,
+    max 3.38 s, retries ~305 vs SQLite3 Go 410 req/s (410/316/441), p95 8.62 s,
+    max 9.40 s (5.77× / 6.56× lower p95); invariants OK, 0 failures.
+  - tmpfs 4 writers × 20 clients median of 2: Sqlite++ 5,868 req/s (p50
+    3.09 ms, p95 6.24 ms, retries ~72) vs SQLite3 Go 11,532 req/s (p50
+    0.38 ms, p95 3.41 ms); SQLite still wins cheap-fsync small CRUD (~2× gap).
+  - Python real workload (8×150, NVMe, median of 3): Sqlite++ **924 req/s**
+    (854/924/1061) vs SQLite3 WAL 383 req/s (328/383/410) = **2.41×**; p50
+    1.80 ms, p95 11.88 ms, max 483 ms, retries 15; invariants + cross-engine
+    final tables identical.
+  - CLI `--bench` composite_index_equality stage 43k–56k ops/s; EXPLAIN example:
+    `EXPLAIN QUERY PLAN SELECT id FROM oc WHERE a = ? ORDER BY b DESC` →
+    `SEARCH oc USING INDEX oc_ab (a=?)`, `USE INDEX oc_ab FOR ORDER BY`.
 
 ### Differential and portability checks
 
