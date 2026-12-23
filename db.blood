@@ -374,9 +374,9 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
                 .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
                 .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
                 .Insert { table, cols, rows } => exec_insert(e, mut tx, table, cols, rows, mut catalog)?,
-                .Update { table, sets, preds } => exec_update(e, mut tx, table, sets, preds, mut catalog)?,
-                .Delete { table, preds } => exec_delete(e, mut tx, table, preds, mut catalog)?,
-                .Select { table, cols, preds } => exec_select(e, mut tx, table, cols, preds, catalog)?,
+                .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog)?,
+                .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog)?,
+                .Select { table, cols, cond, order_by, limit, offset } => exec_select(e, mut tx, table, cols, cond, order_by, limit, offset, catalog)?,
                 .Vacuum => exec_vacuum(e, mut tx)?,
                 .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
                 .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
@@ -1015,27 +1015,150 @@ priv fn cmp_text(a: str, b: str, op: CmpOp) -> bool {
     }
 }
 
-priv fn pred_match(cell_val: Value, op: CmpOp, lit: Value) -> bool {
-    match cell_val {
-        .Null => false,
-        .Int(n) => match lit {
-            .Int(m) => cmp_int(n, op, m),
-            _ => false,
-        },
-        .Text(s) => match lit {
-            .Text(t) => cmp_text(s, t, op),
-            _ => false,
+@derive(Copy, Eq)
+priv enum Tri {
+    T
+    F
+    U
+}
+
+priv fn tri_not(t: Tri) -> Tri {
+    match t {
+        .T => .F,
+        .F => .T,
+        .U => .U,
+    }
+}
+
+priv fn tri_and(a: Tri, b: Tri) -> Tri {
+    match a {
+        .F => .F,
+        .T => b,
+        .U => match b {
+            .F => .F,
+            _ => .U,
         },
     }
 }
 
-priv fn row_matches(row: Vec<Value>, preds: Vec<Pred>, pred_idx: Vec<u64>) -> bool {
+priv fn tri_or(a: Tri, b: Tri) -> Tri {
+    match a {
+        .T => .T,
+        .F => b,
+        .U => match b {
+            .T => .T,
+            _ => .U,
+        },
+    }
+}
+
+priv fn pred_tri(cell_val: Value, op: CmpOp, lit: Value) -> Tri {
+    match cell_val {
+        .Null => .U,
+        .Int(n) => match lit {
+            .Int(m) => if cmp_int(n, op, m) { .T } else { .F },
+            .Null => .U,
+            .Text(_) => .F,
+        },
+        .Text(s) => match lit {
+            .Text(t) => if cmp_text(s, t, op) { .T } else { .F },
+            .Null => .U,
+            .Int(_) => .F,
+        },
+    }
+}
+
+priv fn like_match_ci(text: str, pat: str) -> bool {
+    let ti: u64 = 0
+    let pt: u64 = 0
+    let has_star = false
+    let star_pt: u64 = 0
+    let star_ti: u64 = 0
+    while ti < text.len() {
+        if pt < pat.len() && pat.byte(pt) == '%' {
+            pt += 1
+            has_star = true
+            star_pt = pt
+            star_ti = ti
+        } else if pt < pat.len() && (pat.byte(pt) == '_' || std.text.ascii_upper(text.byte(ti)) == std.text.ascii_upper(pat.byte(pt))) {
+            ti += 1
+            pt += 1
+        } else if has_star {
+            star_ti += 1
+            if star_ti > text.len() { return false }
+            ti = star_ti
+            pt = star_pt
+        } else {
+            return false
+        }
+    }
+    while pt < pat.len() && pat.byte(pt) == '%' {
+        pt += 1
+    }
+    pt == pat.len()
+}
+
+priv fn eval_in(cell: Value, values: Vec<Value>, not: bool) -> Tri {
+    if value_is_null(cell) { return .U }
+    let matched = false
+    let has_null = false
     let i: u64 = 0
-    while i < preds.len() {
-        if !pred_match(row[pred_idx[i]], preds[i].op, preds[i].value) { return false }
+    while i < values.len() {
+        match pred_tri(cell, .Eq, values[i]) {
+            .T => {
+                matched = true
+                break
+            },
+            .U => { has_null = true },
+            .F => {},
+        }
         i += 1
     }
-    true
+    let res: Tri = if matched { .T } else if has_null { .U } else { .F }
+    if not { tri_not(res) } else { res }
+}
+
+priv fn eval_like(cell: Value, pattern: str, not: bool) -> Tri {
+    let res: Tri = match cell {
+        .Null => .U,
+        .Text(s) => if like_match_ci(s, pattern) { .T } else { .F },
+        .Int(_) => .F,
+    }
+    if not { tri_not(res) } else { res }
+}
+
+priv fn eval_where(row: Vec<Value>, cond: Where, col_map: Vec<u64>, id: u64) -> Tri {
+    match cond.nodes[id] {
+        .And { left, right } => tri_and(eval_where(row, cond, col_map, left), eval_where(row, cond, col_map, right)),
+        .Or { left, right } => tri_or(eval_where(row, cond, col_map, left), eval_where(row, cond, col_map, right)),
+        .Not { child } => tri_not(eval_where(row, cond, col_map, child)),
+        .Pred { col: _, op, value } => pred_tri(row[col_map[id]], op, value),
+        .IsNull { col: _, not } => {
+            let is = value_is_null(row[col_map[id]])
+            if not {
+                if is { .F } else { .T }
+            } else {
+                if is { .T } else { .F }
+            }
+        },
+        .In { col: _, values, not } => eval_in(row[col_map[id]], values, not),
+        .Between { col: _, low, high, not } => {
+            let cell = row[col_map[id]]
+            let t = tri_and(pred_tri(cell, .Ge, low), pred_tri(cell, .Le, high))
+            if not { tri_not(t) } else { t }
+        },
+        .Like { col: _, pattern, not } => eval_like(row[col_map[id]], pattern, not),
+    }
+}
+
+priv fn row_matches_where(row: Vec<Value>, cond: Where, col_map: Vec<u64>) -> bool {
+    match cond.root {
+        .None => true,
+        .Some(id) => match eval_where(row, cond, col_map, id) {
+            .T => true,
+            _ => false,
+        },
+    }
 }
 
 priv fn resolve_pred_cols(cols: Vec<Column>, preds: Vec<Pred>) -> Vec<u64> fails { Error } {
@@ -1047,7 +1170,86 @@ priv fn resolve_pred_cols(cols: Vec<Column>, preds: Vec<Pred>) -> Vec<u64> fails
     pred_idx
 }
 
-priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, preds: Vec<Pred>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn resolve_where_cols(cols: Vec<Column>, cond: Where) -> Vec<u64> fails { Error } {
+    let col_map: Vec<u64> = []
+    let i: u64 = 0
+    while i < cond.nodes.len() {
+        match cond.nodes[i] {
+            .Pred { col, op: _, value: _ } => col_map.push(column_index(cols, col)?),
+            .IsNull { col, not: _ } => col_map.push(column_index(cols, col)?),
+            .In { col, values: _, not: _ } => col_map.push(column_index(cols, col)?),
+            .Between { col, low: _, high: _, not: _ } => col_map.push(column_index(cols, col)?),
+            .Like { col, pattern: _, not: _ } => col_map.push(column_index(cols, col)?),
+            _ => col_map.push(0),
+        }
+        i += 1
+    }
+    col_map
+}
+
+priv fn collect_conjuncts(nodes: Vec<ExprNode>, id: u64, mut out: Vec<Pred>) {
+    match nodes[id] {
+        .And { left, right } => {
+            collect_conjuncts(nodes, left, mut out)
+            collect_conjuncts(nodes, right, mut out)
+        },
+        .Pred { col, op, value } => {
+            out.push(Pred { col: col.clone(), op, value: value.clone() })
+        },
+        _ => {},
+    }
+}
+
+priv fn conjunct_preds(cond: Where) -> Vec<Pred> {
+    let out: Vec<Pred> = []
+    match cond.root {
+        .Some(id) => collect_conjuncts(cond.nodes, id, mut out),
+        .None => {},
+    }
+    out
+}
+
+priv fn reverse_ordering(ord: std.Ordering) -> std.Ordering {
+    match ord {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn cmp_value_sql(a: Value, b: Value) -> std.Ordering {
+    match a {
+        .Null => match b {
+            .Null => .Equal,
+            _ => .Less,
+        },
+        .Int(x) => match b {
+            .Null => .Greater,
+            .Int(y) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+            .Text(_) => .Less,
+        },
+        .Text(x) => match b {
+            .Null => .Greater,
+            .Int(_) => .Greater,
+            .Text(y) => std.text.cmp(x, y),
+        },
+    }
+}
+
+priv fn cmp_rows(a: Vec<Value>, b: Vec<Value>, order_idx: Vec<u64>, desc: Vec<bool>) -> std.Ordering {
+    let i: u64 = 0
+    while i < order_idx.len() {
+        let ord = cmp_value_sql(a[order_idx[i]], b[order_idx[i]])
+        let final_ord = if desc[i] { reverse_ordering(ord) } else { ord }
+        match final_ord {
+            .Equal => { i += 1 },
+            _ => return final_ord,
+        }
+    }
+    .Equal
+}
+
+priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let pk_col = catalog.tables[ti].pk_col
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
@@ -1060,7 +1262,9 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         set_idx.push(ci)
         set_vals.push(a.value.clone())
     }
+    let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(cols, preds)?
+    let col_map = resolve_where_cols(cols, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
     let old_rows: Vec<PreparedInsert> = []
     for ent in move candidates {
@@ -1068,7 +1272,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        if row_matches(row, preds, pred_idx) {
+        if row_matches_where(row, cond, col_map) {
             old_rows.push(PreparedInsert { key, row })
         }
     }
@@ -1347,11 +1551,13 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
     btree_collect(e, mut tx, table_root)?
 }
 
-priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, preds: Vec<Pred>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
+    let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(cols, preds)?
+    let col_map = resolve_where_cols(cols, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
     let affected: u64 = 0
     let roots_changed = false
@@ -1360,7 +1566,7 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, preds: Vec<Pred
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        if row_matches(row, preds, pred_idx) {
+        if row_matches_where(row, cond, col_map) {
             if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, row)? {
                 roots_changed = true
             }
@@ -1452,7 +1658,7 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
     .Changed { affected: 0 }
 }
 
-priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList, preds: Vec<Pred>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList, cond: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let all_cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let out_names: Vec<str> = []
@@ -1474,22 +1680,56 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList
             }
         },
     }
+    let order_idx: Vec<u64> = []
+    let order_desc: Vec<bool> = []
+    let ot: u64 = 0
+    while ot < order_by.len() {
+        order_idx.push(column_index(all_cols, order_by[ot].col)?)
+        order_desc.push(order_by[ot].desc)
+        ot += 1
+    }
+    let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(all_cols, preds)?
+    let col_map = resolve_where_cols(all_cols, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
-    let rows: Vec<Vec<Value>> = []
+    let matched: Vec<Vec<Value>> = []
     for ent in move candidates {
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != all_cols.len() { fail Error.Corrupt }
-        if row_matches(row, preds, pred_idx) {
-            let out_row: Vec<Value> = []
-            let j: u64 = 0
-            while j < out_idx.len() {
-                out_row.push(row[out_idx[j]].clone())
-                j += 1
-            }
-            rows.push(out_row)
+        if row_matches_where(row, cond, col_map) {
+            matched.push(row)
         }
+    }
+    if order_idx.len() > 0 {
+        matched.sort_by(|a: Vec<Value>, b: Vec<Value>| -> std.Ordering {
+            cmp_rows(a, b, order_idx, order_desc)
+        });
+    }
+    let start: u64 = match offset {
+        .Some(n) => n,
+        .None => 0,
+    }
+    let len = matched.len()
+    let start_i = if start > len { len } else { start }
+    let end_i: u64 = match limit {
+        .Some(n) => {
+            let rem = len - start_i
+            if n >= rem { len } else { start_i + n }
+        },
+        .None => len,
+    }
+    let rows: Vec<Vec<Value>> = []
+    let ri = start_i
+    while ri < end_i {
+        let out_row: Vec<Value> = []
+        let j: u64 = 0
+        while j < out_idx.len() {
+            out_row.push(matched[ri][out_idx[j]].clone())
+            j += 1
+        }
+        rows.push(out_row)
+        ri += 1
     }
     .Rows { columns: out_names, rows }
 }

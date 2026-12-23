@@ -1433,3 +1433,172 @@ test "SQL ALTER TABLE ADD COLUMN and RENAME TO preserve data and indexes" {
         assert rstill.len() == 4 && t_is_int(rstill[3][0], 4)
     }
 }
+
+test "SQL WHERE OR NOT IS NULL IN BETWEEN LIKE and precedence" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-where")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE q (id INTEGER PRIMARY KEY, name TEXT, score INTEGER, tag TEXT)")?)?
+        t_changed(db.exec("INSERT INTO q VALUES (1, 'Alice', 10, 'a')")?)?
+        t_changed(db.exec("INSERT INTO q VALUES (2, 'bob', 20, NULL)")?)?
+        t_changed(db.exec("INSERT INTO q VALUES (3, 'ALICIA', 30, 'b')")?)?
+        t_changed(db.exec("INSERT INTO q VALUES (4, NULL, 5, 'a')")?)?
+        t_changed(db.exec("INSERT INTO q VALUES (5, 'Charlie', NULL, 'b')")?)?
+        t_changed(db.exec("INSERT INTO q VALUES (6, 'dave', -5, NULL)")?)?
+
+        // OR and AND/OR precedence with parentheses.
+        let (_, ror) = t_rows(db.exec("SELECT id FROM q WHERE id = 1 OR score >= 25")?)?
+        assert ror.len() == 2 && t_is_int(ror[0][0], 1) && t_is_int(ror[1][0], 3)
+        let (_, rprec) = t_rows(db.exec("SELECT id FROM q WHERE id = 1 OR id = 2 AND score = 20")?)?
+        assert rprec.len() == 2 && t_is_int(rprec[0][0], 1) && t_is_int(rprec[1][0], 2)
+        let (_, rparen) = t_rows(db.exec("SELECT id FROM q WHERE (id = 1 OR id = 2) AND score >= 20")?)?
+        assert rparen.len() == 1 && t_is_int(rparen[0][0], 2)
+
+        // NOT keeps SQL NULL semantics (NULL comparisons remain UNKNOWN).
+        let (_, rnot) = t_rows(db.exec("SELECT id FROM q WHERE NOT score = 20")?)?
+        assert rnot.len() == 4
+        assert t_is_int(rnot[0][0], 1) && t_is_int(rnot[1][0], 3)
+        assert t_is_int(rnot[2][0], 4) && t_is_int(rnot[3][0], 6)
+        let (_, rnot2) = t_rows(db.exec("SELECT id FROM q WHERE NOT (id = 1 OR id = 2)")?)?
+        assert rnot2.len() == 4 && t_is_int(rnot2[0][0], 3) && t_is_int(rnot2[3][0], 6)
+        let (_, rnotnull) = t_rows(db.exec("SELECT id FROM q WHERE NOT score = NULL")?)?
+        assert rnotnull.len() == 0
+
+        // IS NULL / IS NOT NULL / NOT over IS NULL.
+        let (_, rn) = t_rows(db.exec("SELECT id FROM q WHERE name IS NULL")?)?
+        assert rn.len() == 1 && t_is_int(rn[0][0], 4)
+        let (_, rsn) = t_rows(db.exec("SELECT id FROM q WHERE score IS NULL")?)?
+        assert rsn.len() == 1 && t_is_int(rsn[0][0], 5)
+        let (_, rnn) = t_rows(db.exec("SELECT id FROM q WHERE name IS NOT NULL")?)?
+        assert rnn.len() == 5
+        let (_, rns) = t_rows(db.exec("SELECT id FROM q WHERE NOT score IS NULL")?)?
+        assert rns.len() == 5 && t_is_int(rns[0][0], 1) && t_is_int(rns[4][0], 6)
+
+        // IN / NOT IN with NULL semantics.
+        let (_, rin) = t_rows(db.exec("SELECT id FROM q WHERE tag IN ('a', 'b')")?)?
+        assert rin.len() == 4
+        assert t_is_int(rin[0][0], 1) && t_is_int(rin[1][0], 3)
+        assert t_is_int(rin[2][0], 4) && t_is_int(rin[3][0], 5)
+        let (_, rin2) = t_rows(db.exec("SELECT id FROM q WHERE id IN (2, 4, 99)")?)?
+        assert rin2.len() == 2 && t_is_int(rin2[0][0], 2) && t_is_int(rin2[1][0], 4)
+        let (_, rnin) = t_rows(db.exec("SELECT id FROM q WHERE tag NOT IN ('a')")?)?
+        assert rnin.len() == 2 && t_is_int(rnin[0][0], 3) && t_is_int(rnin[1][0], 5)
+        let (_, rnin_null) = t_rows(db.exec("SELECT id FROM q WHERE tag NOT IN ('a', NULL)")?)?
+        assert rnin_null.len() == 0
+        let (_, rin_null) = t_rows(db.exec("SELECT id FROM q WHERE tag IN ('a', NULL)")?)?
+        assert rin_null.len() == 2 && t_is_int(rin_null[0][0], 1) && t_is_int(rin_null[1][0], 4)
+
+        // BETWEEN / NOT BETWEEN with positive/negative bounds and NULLs.
+        let (_, rbt) = t_rows(db.exec("SELECT id FROM q WHERE score BETWEEN 5 AND 20")?)?
+        assert rbt.len() == 3
+        assert t_is_int(rbt[0][0], 1) && t_is_int(rbt[1][0], 2) && t_is_int(rbt[2][0], 4)
+        let (_, rnbt) = t_rows(db.exec("SELECT id FROM q WHERE score NOT BETWEEN 5 AND 20")?)?
+        assert rnbt.len() == 2 && t_is_int(rnbt[0][0], 3) && t_is_int(rnbt[1][0], 6)
+        let (_, rbt2) = t_rows(db.exec("SELECT id FROM q WHERE score BETWEEN -10 AND 5")?)?
+        assert rbt2.len() == 2 && t_is_int(rbt2[0][0], 4) && t_is_int(rbt2[1][0], 6)
+
+        // LIKE (case-insensitive ASCII, % and _, NULL excluded, NOT LIKE).
+        let (_, rlike) = t_rows(db.exec("SELECT id FROM q WHERE name LIKE 'al%'")?)?
+        assert rlike.len() == 2 && t_is_int(rlike[0][0], 1) && t_is_int(rlike[1][0], 3)
+        let (_, rlike2) = t_rows(db.exec("SELECT id FROM q WHERE name LIKE '_ob'")?)?
+        assert rlike2.len() == 1 && t_is_int(rlike2[0][0], 2)
+        let (_, rlike3) = t_rows(db.exec("SELECT id FROM q WHERE name LIKE 'a_%'")?)?
+        assert rlike3.len() == 2 && t_is_int(rlike3[0][0], 1) && t_is_int(rlike3[1][0], 3)
+        let (_, rnlike) = t_rows(db.exec("SELECT id FROM q WHERE name NOT LIKE 'a%'")?)?
+        assert rnlike.len() == 3
+        assert t_is_int(rnlike[0][0], 2) && t_is_int(rnlike[1][0], 5) && t_is_int(rnlike[2][0], 6)
+        assert t_sql_fails(mut db, "SELECT id FROM q WHERE name LIKE 5")?
+
+        // Combined expression + IPK fast path still filters correctly.
+        let (_, rmix) = t_rows(db.exec("SELECT id FROM q WHERE id >= 2 AND (name LIKE 'a%' OR score > 25)")?)?
+        assert rmix.len() == 1 && t_is_int(rmix[0][0], 3)
+
+        // UPDATE / DELETE with rich predicates.
+        assert t_affected(db.exec("UPDATE q SET tag = 'z' WHERE name IS NULL OR id = 6")?)? == 2
+        let (_, rz) = t_rows(db.exec("SELECT id FROM q WHERE tag = 'z'")?)?
+        assert rz.len() == 2 && t_is_int(rz[0][0], 4) && t_is_int(rz[1][0], 6)
+        assert t_affected(db.exec("DELETE FROM q WHERE score IS NULL OR name LIKE 'ch%'")?)? == 1
+        let (_, rdel) = t_rows(db.exec("SELECT id FROM q WHERE id = 100 OR name LIKE 'ch%'")?)?
+        assert rdel.len() == 0
+        assert t_affected(db.exec("DELETE FROM q WHERE id = 1 OR id = 2")?)? == 2
+        let (_, rleft) = t_rows(db.exec("SELECT id FROM q")?)?
+        assert rleft.len() == 3 && t_is_int(rleft[0][0], 3) && t_is_int(rleft[2][0], 6)
+    }
+}
+
+test "SQL ORDER BY ASC/DESC, LIMIT and OFFSET" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE ord (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)")?)?
+        t_changed(db.exec("INSERT INTO ord VALUES (1, 5, 'b')")?)?
+        t_changed(db.exec("INSERT INTO ord VALUES (2, NULL, 'a')")?)?
+        t_changed(db.exec("INSERT INTO ord VALUES (3, 2, NULL)")?)?
+        t_changed(db.exec("INSERT INTO ord VALUES (4, 2, 'c')")?)?
+        t_changed(db.exec("INSERT INTO ord VALUES (5, -1, 'a')")?)?
+        t_changed(db.exec("INSERT INTO ord VALUES (6, 5, 'a')")?)?
+
+        // ASC puts NULL first; DESC puts NULL last; equal keys keep stable order.
+        let (_, ra) = t_rows(db.exec("SELECT id FROM ord ORDER BY a ASC")?)?
+        assert ra.len() == 6
+        assert t_is_int(ra[0][0], 2) && t_is_int(ra[1][0], 5) && t_is_int(ra[2][0], 3)
+        assert t_is_int(ra[3][0], 4) && t_is_int(ra[4][0], 1) && t_is_int(ra[5][0], 6)
+        let (_, rd) = t_rows(db.exec("SELECT id FROM ord ORDER BY a DESC")?)?
+        assert rd.len() == 6
+        assert t_is_int(rd[0][0], 1) && t_is_int(rd[1][0], 6) && t_is_int(rd[2][0], 3)
+        assert t_is_int(rd[3][0], 4) && t_is_int(rd[4][0], 5) && t_is_int(rd[5][0], 2)
+        // Multi-column ordering and ordering by a non-selected column.
+        let (_, rm) = t_rows(db.exec("SELECT id FROM ord ORDER BY a DESC, id DESC")?)?
+        assert rm.len() == 6
+        assert t_is_int(rm[0][0], 6) && t_is_int(rm[1][0], 1) && t_is_int(rm[2][0], 4)
+        assert t_is_int(rm[3][0], 3) && t_is_int(rm[4][0], 5) && t_is_int(rm[5][0], 2)
+        let (_, rn) = t_rows(db.exec("SELECT id FROM ord ORDER BY b ASC, id DESC")?)?
+        assert rn.len() == 6
+        assert t_is_int(rn[0][0], 3) && t_is_int(rn[1][0], 6) && t_is_int(rn[2][0], 5)
+        assert t_is_int(rn[3][0], 2) && t_is_int(rn[4][0], 1) && t_is_int(rn[5][0], 4)
+        let (_, rb) = t_rows(db.exec("SELECT id FROM ord ORDER BY b DESC")?)?
+        assert rb.len() == 6
+        assert t_is_int(rb[0][0], 4) && t_is_int(rb[1][0], 1) && t_is_int(rb[2][0], 2)
+        assert t_is_int(rb[3][0], 5) && t_is_int(rb[4][0], 6) && t_is_int(rb[5][0], 3)
+
+        // LIMIT / OFFSET combinations.
+        let (_, rl1) = t_rows(db.exec("SELECT id FROM ord ORDER BY a ASC LIMIT 3")?)?
+        assert rl1.len() == 3 && t_is_int(rl1[0][0], 2) && t_is_int(rl1[1][0], 5) && t_is_int(rl1[2][0], 3)
+        let (_, rl2) = t_rows(db.exec("SELECT id FROM ord ORDER BY a ASC LIMIT 3 OFFSET 2")?)?
+        assert rl2.len() == 3 && t_is_int(rl2[0][0], 3) && t_is_int(rl2[1][0], 4) && t_is_int(rl2[2][0], 1)
+        let (_, rl3) = t_rows(db.exec("SELECT id FROM ord ORDER BY a ASC LIMIT 0")?)?
+        assert rl3.len() == 0
+        let (_, rl4) = t_rows(db.exec("SELECT id FROM ord ORDER BY a ASC LIMIT 10 OFFSET 4")?)?
+        assert rl4.len() == 2 && t_is_int(rl4[0][0], 1) && t_is_int(rl4[1][0], 6)
+        let (_, rl5) = t_rows(db.exec("SELECT id FROM ord ORDER BY a ASC LIMIT 5 OFFSET 50")?)?
+        assert rl5.len() == 0
+        let (_, rl6) = t_rows(db.exec("SELECT id FROM ord LIMIT 2")?)?
+        assert rl6.len() == 2 && t_is_int(rl6[0][0], 1) && t_is_int(rl6[1][0], 2)
+        let (_, rl7) = t_rows(db.exec("SELECT id FROM ord LIMIT 2 OFFSET 4")?)?
+        assert rl7.len() == 2 && t_is_int(rl7[0][0], 5) && t_is_int(rl7[1][0], 6)
+
+        // WHERE + ORDER BY + LIMIT; <> operator; custom projection.
+        let (_, rw) = t_rows(db.exec("SELECT b, id FROM ord WHERE a >= 2 ORDER BY a DESC, id ASC LIMIT 4")?)?
+        assert rw.len() == 4
+        assert t_is_int(rw[0][1], 1) && t_is_text(rw[0][0], "b")
+        assert t_is_int(rw[1][1], 6) && t_is_text(rw[1][0], "a")
+        assert t_is_int(rw[2][1], 3) && t_is_null(rw[2][0])
+        assert t_is_int(rw[3][1], 4) && t_is_text(rw[3][0], "c")
+        let (_, rne) = t_rows(db.exec("SELECT id FROM ord WHERE id <> 1 ORDER BY id DESC LIMIT 2")?)?
+        assert rne.len() == 2 && t_is_int(rne[0][0], 6) && t_is_int(rne[1][0], 5)
+
+        // Parser/validation errors.
+        assert t_sql_fails(mut db, "SELECT id FROM ord ORDER BY missing")?
+        assert t_sql_fails(mut db, "SELECT id FROM ord LIMIT -1")?
+        assert t_sql_fails(mut db, "SELECT id FROM ord OFFSET 2")?
+        assert t_sql_fails(mut db, "SELECT id FROM ord WHERE (")?
+    }
+}

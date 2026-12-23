@@ -1,5 +1,7 @@
-/// Minimal SQL front-end for Sqlite++: a case-insensitive lexer, a recursive
-/// descent parser and the AST for CREATE TABLE, INSERT and SELECT ... WHERE.
+/// SQL front-end for Sqlite++: a case-insensitive lexer, a recursive descent
+/// parser and AST for DDL (CREATE TABLE/INDEX, DROP, ALTER), DML (INSERT/
+/// UPDATE/DELETE), SELECT with rich WHERE expressions and ORDER BY/LIMIT/OFFSET,
+/// VACUUM and transaction-control statements.
 namespace sqlpp
 
 @derive(Copy, Eq)
@@ -36,6 +38,29 @@ pub struct Assignment {
     pub value: Value
 }
 
+pub struct OrderTerm {
+    pub col: str
+    pub desc: bool
+}
+
+/// Flat expression tree node: children are indices into `Where.nodes`.
+pub enum ExprNode {
+    Pred { col: str, op: CmpOp, value: Value }
+    IsNull { col: str, not: bool }
+    In { col: str, values: Vec<Value>, not: bool }
+    Between { col: str, low: Value, high: Value, not: bool }
+    Like { col: str, pattern: str, not: bool }
+    And { left: u64, right: u64 }
+    Or { left: u64, right: u64 }
+    Not { child: u64 }
+}
+
+/// Parsed WHERE clause. `root` is `.None` when there is no WHERE clause.
+pub struct Where {
+    pub nodes: Vec<ExprNode>
+    pub root: Option<u64>
+}
+
 pub enum Stmt {
     Create { table: str, cols: Vec<ColSpec> }
     CreateIndex { name: str, table: str, col: str, unique: bool }
@@ -44,9 +69,9 @@ pub enum Stmt {
     AlterRename { table: str, new_name: str }
     AlterAddColumn { table: str, col: str, kind: ColKind }
     Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Value>> }
-    Update { table: str, sets: Vec<Assignment>, preds: Vec<Pred> }
-    Delete { table: str, preds: Vec<Pred> }
-    Select { table: str, cols: SelectList, preds: Vec<Pred> }
+    Update { table: str, sets: Vec<Assignment>, cond: Where }
+    Delete { table: str, cond: Where }
+    Select { table: str, cols: SelectList, cond: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64> }
     Vacuum
     Begin
     Commit
@@ -150,7 +175,7 @@ priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
             toks.push(Token { kind: .Str, text, num: 0 })
             continue
         }
-        if c == '!' && i + 1 < n && sql.byte(i + 1) == '=' {
+        if (c == '!' && i + 1 < n && sql.byte(i + 1) == '=') || (c == '<' && i + 1 < n && sql.byte(i + 1) == '>') {
             toks.push(Token { kind: .Sym, text: "!=", num: 0 })
             i += 2
             continue
@@ -433,8 +458,97 @@ priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {
     Stmt.Insert { table, cols, rows }
 }
 
-priv fn parse_pred(mut p: Parser) -> Pred fails { Error } {
+priv fn push_expr(mut nodes: Vec<ExprNode>, move node: ExprNode) -> u64 {
+    let id = nodes.len()
+    nodes.push(node)
+    id
+}
+
+priv fn parse_or(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails { Error } {
+    let cur = parse_and(mut p, mut nodes)?
+    while tok_is_word(p, "OR") {
+        p.pos += 1
+        let rhs = parse_and(mut p, mut nodes)?
+        cur = push_expr(mut nodes, ExprNode.Or { left: cur, right: rhs })
+    }
+    cur
+}
+
+priv fn parse_and(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails { Error } {
+    let cur = parse_not(mut p, mut nodes)?
+    while tok_is_word(p, "AND") {
+        p.pos += 1
+        let rhs = parse_not(mut p, mut nodes)?
+        cur = push_expr(mut nodes, ExprNode.And { left: cur, right: rhs })
+    }
+    cur
+}
+
+priv fn parse_not(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails { Error } {
+    if tok_is_word(p, "NOT") {
+        p.pos += 1
+        let child = parse_not(mut p, mut nodes)?
+        return push_expr(mut nodes, ExprNode.Not { child })
+    }
+    parse_primary_expr(mut p, mut nodes)?
+}
+
+priv fn parse_primary_expr(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails { Error } {
+    if tok_is_sym(p, "(") {
+        p.pos += 1
+        let id = parse_or(mut p, mut nodes)?
+        expect_sym(mut p, ")")?
+        return id
+    }
     let col = take_name(mut p)?
+    if tok_is_word(p, "IS") {
+        p.pos += 1
+        let not = false
+        if tok_is_word(p, "NOT") {
+            p.pos += 1
+            not = true
+        }
+        expect_word(mut p, "NULL")?
+        return push_expr(mut nodes, ExprNode.IsNull { col, not })
+    }
+    let negated = false
+    if tok_is_word(p, "NOT") {
+        p.pos += 1
+        negated = true
+    }
+    if tok_is_word(p, "IN") {
+        p.pos += 1
+        expect_sym(mut p, "(")?
+        let values: Vec<Value> = []
+        let more = true
+        while more {
+            values.push(parse_literal(mut p)?)
+            if tok_is_sym(p, ",") {
+                p.pos += 1
+            } else {
+                more = false
+            }
+        }
+        expect_sym(mut p, ")")?
+        return push_expr(mut nodes, ExprNode.In { col, values, not: negated })
+    }
+    if tok_is_word(p, "BETWEEN") {
+        p.pos += 1
+        let low = parse_literal(mut p)?
+        expect_word(mut p, "AND")?
+        let high = parse_literal(mut p)?
+        return push_expr(mut nodes, ExprNode.Between { col, low, high, not: negated })
+    }
+    if tok_is_word(p, "LIKE") {
+        p.pos += 1
+        let pat_val = parse_literal(mut p)?
+        let pattern: str = match pat_val {
+            .Text(t) => t,
+            _ => fail Error.Sql { msg: "LIKE pattern must be a text literal" },
+        }
+        return push_expr(mut nodes, ExprNode.Like { col, pattern, not: negated })
+    }
+    if negated { fail Error.Sql { msg: "expected IN, BETWEEN or LIKE after NOT" } }
     let op: CmpOp = if tok_is_sym(p, "=") {
         .Eq
     } else if tok_is_sym(p, "!=") {
@@ -452,24 +566,27 @@ priv fn parse_pred(mut p: Parser) -> Pred fails { Error } {
     }
     p.pos += 1
     let value = parse_literal(mut p)?
-    Pred { col, op, value }
+    push_expr(mut nodes, ExprNode.Pred { col, op, value })
 }
 
-priv fn parse_where(mut p: Parser) -> Vec<Pred> fails { Error } {
-    let preds: Vec<Pred> = []
+priv fn parse_where(mut p: Parser) -> Where fails { Error } {
     if tok_is_word(p, "WHERE") {
         p.pos += 1
-        let more = true
-        while more {
-            preds.push(parse_pred(mut p)?)
-            if tok_is_word(p, "AND") {
-                p.pos += 1
-            } else {
-                more = false
-            }
-        }
+        let nodes: Vec<ExprNode> = []
+        let root = parse_or(mut p, mut nodes)?
+        return Where { nodes, root: .Some(root) }
     }
-    preds
+    Where { nodes: [], root: .None }
+}
+
+priv fn parse_count(mut p: Parser) -> u64 fails { Error } {
+    if p.toks[p.pos].kind is .Number {
+        let n = p.toks[p.pos].num
+        if n < 0 { fail Error.Sql { msg: "LIMIT/OFFSET must be non-negative" } }
+        p.pos += 1
+        return n.to_u64()
+    }
+    fail Error.Sql { msg: "expected a non-negative integer" }
 }
 
 priv fn parse_update(mut p: Parser) -> Stmt fails { Error } {
@@ -489,16 +606,16 @@ priv fn parse_update(mut p: Parser) -> Stmt fails { Error } {
             more = false
         }
     }
-    let preds = parse_where(mut p)?
-    Stmt.Update { table, sets, preds }
+    let cond = parse_where(mut p)?
+    Stmt.Update { table, sets, cond }
 }
 
 priv fn parse_delete(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "DELETE")?
     expect_word(mut p, "FROM")?
     let table = take_name(mut p)?
-    let preds = parse_where(mut p)?
-    Stmt.Delete { table, preds }
+    let cond = parse_where(mut p)?
+    Stmt.Delete { table, cond }
 }
 
 priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
@@ -521,6 +638,38 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
     }
     expect_word(mut p, "FROM")?
     let table = take_name(mut p)?
-    let preds = parse_where(mut p)?
-    Stmt.Select { table, cols, preds }
+    let cond = parse_where(mut p)?
+    let order_by: Vec<OrderTerm> = []
+    if tok_is_word(p, "ORDER") {
+        p.pos += 1
+        expect_word(mut p, "BY")?
+        let more = true
+        while more {
+            let col = take_name(mut p)?
+            let desc = false
+            if tok_is_word(p, "ASC") {
+                p.pos += 1
+            } else if tok_is_word(p, "DESC") {
+                p.pos += 1
+                desc = true
+            }
+            order_by.push(OrderTerm { col, desc })
+            if tok_is_sym(p, ",") {
+                p.pos += 1
+            } else {
+                more = false
+            }
+        }
+    }
+    let limit: Option<u64> = .None
+    let offset: Option<u64> = .None
+    if tok_is_word(p, "LIMIT") {
+        p.pos += 1
+        limit = .Some(parse_count(mut p)?)
+        if tok_is_word(p, "OFFSET") {
+            p.pos += 1
+            offset = .Some(parse_count(mut p)?)
+        }
+    }
+    Stmt.Select { table, cols, cond, order_by, limit, offset }
 }
