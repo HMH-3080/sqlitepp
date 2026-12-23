@@ -505,6 +505,84 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, preds: Vec<Pred
     .Changed { affected }
 }
 
+/// Inclusive key range derived from predicates on an `INTEGER PRIMARY KEY`
+/// column. `narrowed` is true when at least one predicate tightened a bound;
+/// `empty` means no row can match (non-integer or NULL comparison, or lo > hi).
+@derive(Copy)
+priv struct KeyRange {
+    has_lo: bool
+    lo: u64
+    has_hi: bool
+    hi: u64
+    empty: bool
+    narrowed: bool
+}
+
+priv fn tighten_lo(mut rk: KeyRange, k: u64) {
+    if !rk.has_lo || k > rk.lo {
+        rk.has_lo = true
+        rk.lo = k
+    }
+}
+
+priv fn tighten_hi(mut rk: KeyRange, k: u64) {
+    if !rk.has_hi || k < rk.hi {
+        rk.has_hi = true
+        rk.hi = k
+    }
+}
+
+priv fn key_range(pk_col: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> KeyRange {
+    let rk = KeyRange { has_lo: false, lo: 0, has_hi: false, hi: 0, empty: false, narrowed: false }
+    if pk_col == NO_PK { return rk }
+    let pi: u64 = 0
+    while pi < preds.len() {
+        if pred_idx[pi] == pk_col {
+            match preds[pi].value {
+                .Int(n) => {
+                    let k = btree_key_of_rowid(n)
+                    match preds[pi].op {
+                        .Eq => {
+                            rk.narrowed = true
+                            tighten_lo(mut rk, k)
+                            tighten_hi(mut rk, k)
+                        },
+                        .Ge => {
+                            rk.narrowed = true
+                            tighten_lo(mut rk, k)
+                        },
+                        .Gt => {
+                            rk.narrowed = true
+                            if k == std.u64.MAX {
+                                rk.empty = true
+                            } else {
+                                tighten_lo(mut rk, k + 1)
+                            }
+                        },
+                        .Le => {
+                            rk.narrowed = true
+                            tighten_hi(mut rk, k)
+                        },
+                        .Lt => {
+                            rk.narrowed = true
+                            if k == 0 {
+                                rk.empty = true
+                            } else {
+                                tighten_hi(mut rk, k - 1)
+                            }
+                        },
+                        .Ne => {},
+                    }
+                },
+                _ => { rk.empty = true },
+            }
+        }
+        pi += 1
+    }
+    if rk.has_lo && rk.has_hi && rk.lo > rk.hi { rk.empty = true }
+    rk
+}
+
 priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList, preds: Vec<Pred>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let ti = table_index(schema, table)?
     let root = schema[ti].root
@@ -529,9 +607,23 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList
         },
     }
     let pred_idx = resolve_pred_cols(all_cols, preds)?
+    let rk = key_range(schema[ti].pk_col, preds, pred_idx)
+    let candidates: Vec<LeafEntry> = []
+    if !rk.empty {
+        if rk.narrowed && rk.has_lo && rk.has_hi && rk.lo == rk.hi {
+            // Exact INTEGER PRIMARY KEY equality: single point lookup.
+            match btree_get(e, mut tx, root, rk.lo)? {
+                .Some(val) => candidates.push(LeafEntry { key: rk.lo, value: val }),
+                .None => {},
+            }
+        } else if rk.narrowed {
+            candidates = btree_scan_range(e, mut tx, root, KeyBounds { has_lo: rk.has_lo, lo: rk.lo, has_hi: rk.has_hi, hi: rk.hi })?
+        } else {
+            candidates = btree_collect(e, mut tx, root)?
+        }
+    }
     let rows: Vec<Vec<Value>> = []
-    let entries = btree_collect(e, mut tx, root)?
-    for ent in move entries {
+    for ent in move candidates {
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != all_cols.len() { fail Error.Corrupt }

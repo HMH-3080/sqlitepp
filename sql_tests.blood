@@ -361,6 +361,75 @@ test "SQL B-tree tables order by INTEGER PRIMARY KEY, reject duplicates and spli
         assert t_is_int(rsplit[163][0], 1159)
         let (_, rspot) = t_rows(db.exec("SELECT v FROM kv WHERE id = 1080")?)?
         assert rspot.len() == 1 && t_is_text(rspot[0][0], long)
+        // Range scan across split leaves.
+        let (_, rrange) = t_rows(db.exec("SELECT id FROM kv WHERE id >= 1050 AND id <= 1060")?)?
+        assert rrange.len() == 11
+        assert t_is_int(rrange[0][0], 1050) && t_is_int(rrange[10][0], 1060)
+    }
+}
+
+test "SQL INTEGER PRIMARY KEY point and range fast paths with signed bounds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-range")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE nums (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO nums VALUES (10, 'ten')")?)?
+        t_changed(db.exec("INSERT INTO nums VALUES (5, 'five')")?)?
+        t_changed(db.exec("INSERT INTO nums VALUES (1, 'one')")?)?
+        t_changed(db.exec("INSERT INTO nums VALUES (20, 'twenty')")?)?
+        t_changed(db.exec("INSERT INTO nums VALUES (15, 'fifteen')")?)?
+        t_changed(db.exec("INSERT INTO nums VALUES (8, 'eight')")?)?
+        t_changed(db.exec("INSERT INTO nums VALUES (3, 'three')")?)?
+
+        let (_, r1) = t_rows(db.exec("SELECT id FROM nums WHERE id >= 5 AND id < 20")?)?
+        assert r1.len() == 4
+        assert t_is_int(r1[0][0], 5) && t_is_int(r1[1][0], 8)
+        assert t_is_int(r1[2][0], 10) && t_is_int(r1[3][0], 15)
+
+        let (_, r2) = t_rows(db.exec("SELECT v FROM nums WHERE id = 15")?)?
+        assert r2.len() == 1 && t_is_text(r2[0][0], "fifteen")
+
+        let (_, r3) = t_rows(db.exec("SELECT id FROM nums WHERE id > 15")?)?
+        assert r3.len() == 1 && t_is_int(r3[0][0], 20)
+
+        let (_, r4) = t_rows(db.exec("SELECT id FROM nums WHERE id <= 3")?)?
+        assert r4.len() == 2
+        assert t_is_int(r4[0][0], 1) && t_is_int(r4[1][0], 3)
+
+        let (_, r5) = t_rows(db.exec("SELECT id FROM nums WHERE id > 20")?)?
+        assert r5.len() == 0
+        let (_, r6) = t_rows(db.exec("SELECT id FROM nums WHERE id = NULL")?)?
+        assert r6.len() == 0
+        let (_, r7) = t_rows(db.exec("SELECT id FROM nums WHERE id = 'x'")?)?
+        assert r7.len() == 0
+
+        // Negative rowids order before positive ones through the sign transform.
+        t_changed(db.exec("CREATE TABLE neg (id INTEGER PRIMARY KEY)")?)?
+        t_changed(db.exec("INSERT INTO neg VALUES (-5)")?)?
+        t_changed(db.exec("INSERT INTO neg VALUES (0)")?)?
+        t_changed(db.exec("INSERT INTO neg VALUES (-10)")?)?
+        t_changed(db.exec("INSERT INTO neg VALUES (3)")?)?
+        let (_, rn) = t_rows(db.exec("SELECT id FROM neg")?)?
+        assert rn.len() == 4
+        assert t_is_int(rn[0][0], -10) && t_is_int(rn[1][0], -5)
+        assert t_is_int(rn[2][0], 0) && t_is_int(rn[3][0], 3)
+        let (_, rn2) = t_rows(db.exec("SELECT id FROM neg WHERE id < -5")?)?
+        assert rn2.len() == 1 && t_is_int(rn2[0][0], -10)
+        let (_, rn3) = t_rows(db.exec("SELECT id FROM neg WHERE id >= -5 AND id <= 0")?)?
+        assert rn3.len() == 2
+        assert t_is_int(rn3[0][0], -5) && t_is_int(rn3[1][0], 0)
+
+        // i64::MAX upper boundary: `>` cannot produce a key, so the range is empty.
+        t_changed(db.exec("CREATE TABLE edges (id INTEGER PRIMARY KEY)")?)?
+        t_changed(db.exec("INSERT INTO edges VALUES (9223372036854775807)")?)?
+        let (_, re1) = t_rows(db.exec("SELECT id FROM edges WHERE id > 9223372036854775807")?)?
+        assert re1.len() == 0
+        let (_, re2) = t_rows(db.exec("SELECT id FROM edges WHERE id = 9223372036854775807")?)?
+        assert re2.len() == 1 && t_is_int(re2[0][0], 9223372036854775807)
     }
 }
 

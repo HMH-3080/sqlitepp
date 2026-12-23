@@ -21,6 +21,41 @@ priv fn bt_is_sql_error(r: Option<Error>) -> bool {
     }
 }
 
+test "btree range scan respects bounds and prunes subtrees" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-range")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open(path)?
+        defer Engine.close(move e)
+        let tx = e.begin_write(.Snapshot)?
+        let empty_leaves = btree_empty_leaf()
+        tx.write(1, empty_leaves.view_of())?
+        let root: u64 = 1
+        let big = bt_val(9, 150)
+        let i: u64 = 0
+        while i < 120 {
+            root = btree_insert(e, mut tx, root, (i + 1) * 2, big.view_of())?
+            i += 1
+        }
+        // Keys are the even numbers 2..240 across several leaves.
+        let mid = btree_scan_range(e, mut tx, root, KeyBounds { has_lo: true, lo: 50, has_hi: true, hi: 60 })?
+        assert mid.len() == 6
+        assert mid[0].key == 50 && mid[5].key == 60
+        let lo_only = btree_scan_range(e, mut tx, root, KeyBounds { has_lo: true, lo: 232, has_hi: false, hi: 0 })?
+        assert lo_only.len() == 5
+        assert lo_only[0].key == 232 && lo_only[4].key == 240
+        let hi_only = btree_scan_range(e, mut tx, root, KeyBounds { has_lo: false, lo: 0, has_hi: true, hi: 6 })?
+        assert hi_only.len() == 3
+        assert hi_only[0].key == 2 && hi_only[2].key == 6
+        let empty = btree_scan_range(e, mut tx, root, KeyBounds { has_lo: true, lo: 100, has_hi: true, hi: 50 })?
+        assert empty.len() == 0
+        let too_big = btree_scan_range(e, mut tx, root, KeyBounds { has_lo: true, lo: 1000, has_hi: false, hi: 0 })?
+        assert too_big.len() == 0
+        e.rollback(move tx)
+    }
+}
+
 test "btree orders entries, splits leaves and internal nodes, and survives reopen" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree")?

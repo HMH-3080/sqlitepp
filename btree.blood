@@ -345,6 +345,53 @@ pub fn btree_get(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> Option
     found
 }
 
+/// Inclusive key bounds for `btree_scan_range`; each side is optional.
+@derive(Copy)
+pub struct KeyBounds {
+    pub has_lo: bool
+    pub lo: u64
+    pub has_hi: bool
+    pub hi: u64
+}
+
+/// Collects leaf entries whose key lies in `bounds` (inclusive) in ascending
+/// key order, pruning subtrees outside it.
+pub fn btree_scan_range(e: view Engine, mut tx: WriteTx, root: u64, bounds: KeyBounds) -> Vec<LeafEntry> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<LeafEntry> = []
+    if bounds.has_lo && bounds.has_hi && bounds.lo > bounds.hi { return out }
+    scan_rec(e, mut tx, root, bounds, mut out)?
+    out
+}
+
+priv fn scan_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bounds: KeyBounds, mut out: Vec<LeafEntry>) -> () needs { std.sys.Fs } fails { Error } {
+    let pv = tx.read(e, page_id)?
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kind = btree_page_kind(page)
+    if kind == NODE_LEAF {
+        let entries = btree_decode_leaf(page)?
+        for ent in move entries {
+            if bounds.has_lo && ent.key < bounds.lo { continue }
+            if bounds.has_hi && ent.key > bounds.hi { break }
+            out.push(ent)
+        }
+        return
+    }
+    if kind != NODE_INTERNAL { fail Error.Corrupt }
+    let node = decode_internal(page)?
+    let i: u64 = 0
+    while i < node.entries.len() {
+        let sep = node.entries[i].sep
+        let skip_lo = bounds.has_lo && sep <= bounds.lo
+        let skip_hi = i > 0 && bounds.has_hi && node.entries[i - 1].sep > bounds.hi
+        if !skip_lo && !skip_hi {
+            scan_rec(e, mut tx, node.entries[i].child, bounds, mut out)?
+        }
+        if bounds.has_hi && sep > bounds.hi { return }
+        i += 1
+    }
+    scan_rec(e, mut tx, node.rightmost, bounds, mut out)?
+}
+
 /// Collects every leaf entry in ascending key order.
 pub fn btree_collect(e: view Engine, mut tx: WriteTx, root: u64) -> Vec<LeafEntry> needs { std.sys.Fs } fails { Error } {
     let out: Vec<LeafEntry> = []
