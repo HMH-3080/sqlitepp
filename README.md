@@ -71,11 +71,13 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 
 `examples/real_workload_bench.py`: 8 worker processes × 150 requests (1,200 total; 55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order transactions with balance+stock updates and insert), Python driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE` + `busy_timeout=5000`:
 
-| engine | req/s | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
+| engine | req/s (median of 3) | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **809** | 659 | 541 | 100 | 7.64 ms | 21.66 ms | 125.98 ms | OK |
-| SQLite3 WAL | 431 | 659 | 541 | 0 | 0.32 ms | 4.70 ms | 2,340 ms | OK |
-| ratio | **1.88×** | | | | | | | |
+| Sqlite++ | **771** (771/744/861) | 659 | 541 | 85 | 7.02 ms | 18.99 ms | 275.46 ms | OK |
+| SQLite3 WAL | 418 (418/369/439) | 659 | 541 | 0 | 0.31 ms | 5.14 ms | 2,140.59 ms | OK |
+| ratio | **1.84×** | | | | | | | |
+
+Cross-engine final tables identical on every repeat.
 
 On tmpfs (`8 × 100`) SQLite3 wins tiny-query reads (5,852 vs 1,523 req/s). Full methodology/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 

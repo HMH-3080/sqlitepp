@@ -549,11 +549,16 @@ conflict/retry handling and parent invariant verification). Local encrypted btrf
 NVMe (88% full), Python driver layer (Sqlite++ ctypes vs stdlib sqlite3),
 SQLite3 WAL `synchronous=FULL` + `BEGIN IMMEDIATE` + `busy_timeout=5000`:
 
-| engine | req/s | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
+| engine | req/s (3 runs) | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **809** | 659 | 541 | 100 | 7.64 ms | 21.66 ms | 125.98 ms | OK (`orders=1041`, `new_total=1,062,924`, balance/stock exact) |
-| SQLite3 WAL | 431 | 659 | 541 | 0 | 0.32 ms | 4.70 ms | 2,340.00 ms | OK |
-| ratio | **1.88×** | | | | | | | |
+| Sqlite++ | **771** (771/744/861) | 659 | 541 | 85 | 7.02 ms | 18.99 ms | 275.46 ms | OK (`orders=1041`, `new_total=1,062,924`, balance/stock exact) |
+| SQLite3 WAL | 418 (418/369/439) | 659 | 541 | 0 | 0.31 ms | 5.14 ms | 2,140.59 ms | OK |
+| ratio | **1.84×** | | | | | | | |
+
+Median of 3 runs with alternating engine order; timer starts before spawning
+workers; fixed retry backoff preserves identical RNG request mix; after each run
+final `accounts`/`products`/`orders` tables are compared row-for-row between
+engines (identical on all runs).
 
 On tmpfs the same workload with `8 × 100` is SQLite3-favored: 5,852 vs 1,523
 req/s (0.26×) because tiny reads are dominated by the Python ctypes vs native

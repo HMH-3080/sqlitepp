@@ -284,6 +284,37 @@ def verify_engine(engine, db_path, baseline_bal, baseline_stock, expected_new_wr
         conn.close()
 
 
+def fetch_rows(engine, db_path, sql):
+    if engine == "sqlpp":
+        conn = sqlpp.connect(db_path, shared=True)
+        try:
+            return [tuple(int(v) if isinstance(v, int) else v for v in row) for row in conn.execute(sql).fetchall()]
+        finally:
+            conn.close()
+    conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        return [tuple(row) for row in conn.execute(sql).fetchall()]
+    finally:
+        conn.close()
+
+
+def compare_engines(tmpdir):
+    a = os.path.join(tmpdir, "real.sqlpp.db")
+    b = os.path.join(tmpdir, "real.sqlite.db")
+    tables = [
+        "SELECT id, name, balance FROM accounts ORDER BY id",
+        "SELECT id, sku, name, price, stock FROM products ORDER BY id",
+        "SELECT id, account_id, product_id, qty, total, created_at FROM orders ORDER BY id",
+    ]
+    for sql in tables:
+        ra = fetch_rows("sqlpp", a, sql)
+        rb = fetch_rows("sqlite", b, sql)
+        if ra != rb:
+            return False, f"final table mismatch for [{sql}]: sqlpp_rows={len(ra)} sqlite_rows={len(rb)}"
+    return True, "final tables identical"
+
+
 def run_engine(args, tmpdir, engine):
     db_path = os.path.join(tmpdir, f"real.{engine}.db")
     for suffix in ("", "-wal", "-shm", "-lock", "-snaps", "-sum", "-idx", "-alloc", "-lanes", "-meta"):
@@ -300,18 +331,20 @@ def run_engine(args, tmpdir, engine):
     procs = []
     env = os.environ.copy()
     env["PYTHONPATH"] = os.path.join(ROOT, "python") + os.pathsep + env.get("PYTHONPATH", "")
+    commands = []
     for wid in range(args.workers):
         result_path = os.path.join(tmpdir, f"result.{engine}.{wid}.json")
         result_files.append(result_path)
-        cmd = [
+        commands.append([
             sys.executable, os.path.abspath(__file__), "--worker",
             "--engine", engine, "--db", db_path,
             "--worker-id", str(wid), "--workers", str(args.workers),
             "--requests", str(args.requests), "--seed", str(args.seed),
             "--result", result_path,
-        ]
-        procs.append(subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True))
+        ])
     t0 = time.perf_counter_ns()
+    for cmd in commands:
+        procs.append(subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True))
     failures = 0
     stderr_parts = []
     for p in procs:
@@ -361,37 +394,85 @@ def run_engine(args, tmpdir, engine):
     }
 
 
+def median(vals):
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    return s[len(s) // 2]
+
+
 def run_all(args):
     base_dir = args.dir if args.dir else tempfile.gettempdir()
     os.makedirs(base_dir, exist_ok=True)
-    tmpdir = tempfile.mkdtemp(prefix="sqlpp-real-", dir=base_dir)
-    results = {}
+    repeat = max(1, args.repeat)
+    collected = {"sqlpp": [], "sqlite": []}
+    tmpdirs = []
     try:
+        for rep in range(repeat):
+            tmpdir = tempfile.mkdtemp(prefix="sqlpp-real-", dir=base_dir)
+            tmpdirs.append(tmpdir)
+            if args.order == "sqlite-first":
+                order = ["sqlite", "sqlpp"]
+            elif args.order == "alternate" and rep % 2 == 1:
+                order = ["sqlite", "sqlpp"]
+            else:
+                order = ["sqlpp", "sqlite"]
+            for engine in order:
+                r = run_engine(args, tmpdir, engine)
+                collected[engine].append(r)
+                if repeat > 1:
+                    print(
+                        f"  run {rep + 1}/{repeat} {engine:6}: req/s={r['rate']} "
+                        f"p50={r['p50_ms']:.2f}ms p95={r['p95_ms']:.2f}ms max={r['max_ms']:.2f}ms "
+                        f"retries={r['retries']} invariant={'OK' if r['ok'] else 'FAIL'}"
+                    )
+            same, why = compare_engines(tmpdir)
+            if not same:
+                print(f"  CROSS-ENGINE MISMATCH: {why}")
+                return 1
+        summary = {}
         for engine in ("sqlpp", "sqlite"):
-            results[engine] = run_engine(args, tmpdir, engine)
-        print(f"real_workload: workers={args.workers} requests/worker={args.requests} total_requests~{args.workers * args.requests} seed={args.seed}")
+            runs = collected[engine]
+            summary[engine] = {
+                "rate": int(median([r["rate"] for r in runs])),
+                "p50_ms": median([r["p50_ms"] for r in runs]),
+                "p95_ms": median([r["p95_ms"] for r in runs]),
+                "max_ms": median([r["max_ms"] for r in runs]),
+                "reads": runs[0]["reads"],
+                "writes": runs[0]["writes"],
+                "skipped": runs[0]["skipped"],
+                "retries": int(median([r["retries"] for r in runs])),
+                "failures": max(r["failures"] for r in runs),
+                "ok": all(r["ok"] for r in runs),
+                "detail": runs[0]["detail"],
+            }
+        print(f"real_workload: workers={args.workers} requests/worker={args.requests} repeat={repeat} total_requests={args.workers * args.requests} seed={args.seed}")
         for e in ("sqlpp", "sqlite"):
-            r = results[e]
+            r = summary[e]
             print(
                 f"  {e:6}: req/s={r['rate']} reads={r['reads']} writes={r['writes']} skipped={r['skipped']} "
                 f"retries/conflicts={r['retries']} failures={r['failures']} "
                 f"p50={r['p50_ms']:.2f}ms p95={r['p95_ms']:.2f}ms max={r['max_ms']:.2f}ms "
                 f"invariant={'OK' if r['ok'] else 'FAIL'} {r['detail']}"
             )
-        ratio = (results["sqlpp"]["rate"] / results["sqlite"]["rate"]) if results["sqlite"]["rate"] else 0.0
-        print(f"  comparison: sqlpp/sqlite throughput = {ratio:.2f}x")
-        if not results["sqlpp"]["ok"] or not results["sqlite"]["ok"]:
+        ratio = (summary["sqlpp"]["rate"] / summary["sqlite"]["rate"]) if summary["sqlite"]["rate"] else 0.0
+        same, why = compare_engines(tmpdirs[-1])
+        print(f"  cross-engine final data: {'OK' if same else 'FAIL'} ({why})")
+        print(f"  comparison: sqlpp/sqlite throughput = {ratio:.2f}x (median of {repeat})")
+        if not summary["sqlpp"]["ok"] or not summary["sqlite"]["ok"]:
             return 1
         return 0
     finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
+        for d in tmpdirs:
+            shutil.rmtree(d, ignore_errors=True)
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--requests", type=int, default=100)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--order", choices=["sqlpp-first", "sqlite-first", "alternate"], default="sqlpp-first")
     ap.add_argument("--dir", default="")
     ap.add_argument("--worker", action="store_true")
     ap.add_argument("--engine", choices=["sqlpp", "sqlite"], default="sqlpp")

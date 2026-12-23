@@ -45,18 +45,24 @@ Parent verifies balance/stock invariants, order totals, and prints throughput/la
 
 ```sh
 PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-python3 examples/real_workload_bench.py --workers 8 --requests 150 --seed 42 --dir /tmp
+python3 examples/real_workload_bench.py --workers 8 --requests 150 --seed 42 --dir /tmp \
+  --repeat 3 --order alternate
 ```
 
 For a real-disk run pass `--dir /path/on/your/SSD` (the script creates/removes its temp
 dir there). Latest local **NVMe** run (8 workers × 150 requests = 1,200 requests,
-541 writes + 659 reads, encrypted btrfs, 88% full):
+541 writes + 659 reads, encrypted btrfs, 88% full; median of 3 alternating-order
+runs with spawn time included, identical RNG workload and cross-engine final
+table comparison):
 
-| engine | req/s | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
+| engine | req/s (3 runs) | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **Sqlite++** | **809** | 659 | 541 | 100 | 7.64 ms | 21.66 ms | 125.98 ms | OK |
-| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 431 | 659 | 541 | 0 | 0.32 ms | 4.70 ms | 2,340.00 ms | OK |
-| ratio | **1.88×** | | | | | | | |
+| **Sqlite++** | **771** (771/744/861) | 659 | 541 | 85 | 7.02 ms | 18.99 ms | 275.46 ms | OK |
+| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 418 (418/369/439) | 659 | 541 | 0 | 0.31 ms | 5.14 ms | 2,140.59 ms | OK |
+| ratio | **1.84×** | | | | | | | |
+
+Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
+after every repeat and must be identical; all repeats passed (+ parent balance/stock/order-total invariants).
 
 Caveat: this is Python driver-level (ctypes vs native sqlite3): on tmpfs with tiny
 queries SQLite3 is much faster (e.g. 8×100: 5,852 vs 1,523 req/s) because read cost
