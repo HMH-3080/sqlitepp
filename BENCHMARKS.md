@@ -709,6 +709,38 @@ pre-seeds once before app workers start and sets `NODE_PATH` for
 `express_sqlite`; Express cluster worker cap raised to 32 (16 workers run on 12
 cores).
 
+### Go direct stress: 16 writers × 3,000 client goroutines (local NVMe)
+
+`examples/go_stress_bench` runs the mixed read/order-transaction workload
+directly in Go (no HTTP/k6/server layer): 16 Sqlite++ connections vs 16 pooled
+`mattn/go-sqlite3` connections, 3,000 virtual-client goroutines, 2 s requested
+window, median of 3 repeats with alternating engine order; full-sync NVMe,
+encrypted btrfs zstd:3 ~88% full. Both engines: WAL/FULL, explicit transactions,
+identical 3,000 accounts / 200 products / 500 seed orders, balance+stock
+conservation and row-count invariants checked. Sqlite++ uses default WAL-direct
+shared commit; Go SQLite uses `_txlock=immediate&_busy_timeout=5000`.
+
+| engine | req/s | requests | reads/writes | retries | p50 | p95 | p99 | max | invariant |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Sqlite++ | **911** (881/911/932) | 5,274 | 2,916 / 2,375 | 953 | 2.31 s | **4.86 s** | 5.60 s | **5.74 s** | OK |
+| SQLite3 Go | 429 (429/429/389) | 3,869 | 2,134 / 1,739 | 3 | 4.13 s | 8.33 s | 8.71 s | 8.96 s | OK |
+| ratio | **2.12×** | | | | | **1.72× lower** | | **1.56× lower** | |
+
+Both zero failures; peak ~68 MiB temp files per Sqlite++ run; cleaned up (0
+leftover; free space unchanged at ~28 GiB).
+
+Why max latency is still high: 3,000 clients share 16 connections; max is
+queueing delay + service time. Multi-writer removes writer-lock convoys, not
+queueing at fixed connection count. Control run with **300** clients (single 2 s
+run): Sqlite++ 1,160 req/s, p95 470 ms, max 1.04 s vs SQLite3 Go 307 req/s,
+p95 2.11 s, max 3.94 s. The earlier Python FastAPI sample also had a
+module-level `threading.RLock()` serializing DB calls within each worker, and
+HTTP/k6 CPU overhead on the 12-core host; the Go direct path removes that layer
+but does not remove connection-pool queueing. On tmpfs (cheap fsync) Go SQLite3
+wins small CRUD (4 writers × 20 clients: 13,733 vs 1,089 req/s) because the
+Sqlite++ SQL/cgo path costs more per statement; on NVMe FULL sync SQLite's
+single-writer commit fsync dominates. Single-host noisy-disk caveats apply.
+
 ### Differential and portability checks
 
 `examples/differential_test.py` generates random data/WHERE expressions (including

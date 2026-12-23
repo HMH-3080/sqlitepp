@@ -82,6 +82,8 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 
 Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host. Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3: Sqlite++ **911 req/s** (p95 4.86 s, max 5.74 s, 0 failures, invariants OK) vs SQLite3 Go 429 req/s (p95 8.33 s, max 8.96 s) = **2.12×** throughput / **1.56× lower max**. Max tail is connection-pool queueing at 3,000 clients; with 300 clients Sqlite++ max drops to 1.04 s (p95 470 ms). See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md).
+
 ### Realistic mixed OLTP + analytics workload — local NVMe
 
 `examples/real_workload_bench.py`: 8 worker processes × 150 requests (1,200 total; 55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order transactions with balance+stock updates and insert), Python driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE` + `busy_timeout=5000`:

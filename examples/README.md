@@ -170,6 +170,31 @@ Recorded NVMe runs:
 Both exceed k6's p95<1.5s threshold because 3,000 VUs saturate the 12-core host
 (stress/contention example, not latency SLO).
 
+## 7b) Go direct stress benchmark (16 writers × 3,000 client goroutines)
+
+`examples/go_stress_bench` measures the mixed read/order workload directly from
+Go (goroutines + cgo, no HTTP/k6 server layer), comparing the Sqlite++ Go
+driver against `github.com/mattn/go-sqlite3` with WAL/FULL/`busy_timeout=5000`/
+`BEGIN IMMEDIATE`, 16 pooled connections, 3,000 virtual-client goroutines,
+invariant verification and medians of repeats:
+
+```sh
+blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
+cd examples/go_stress_bench
+CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
+  --writers 16 --clients 3000 --duration 2s --repeat 3 --order alternate \
+  --seed 42 --dir /path/on/NVMe
+```
+
+Recorded NVMe median of 3: Sqlite++ **911 req/s**, p95 4.86 s, max 5.74 s vs
+SQLite3 Go 429 req/s, p95 8.33 s, max 8.96 s (2.12× / 1.56× lower max); all
+invariants OK, 0 failures, temp files cleaned up. With 300 clients instead of
+3,000, Sqlite++ max latency drops to **1.04 s** (p95 470 ms) and SQLite3 Go to
+3.94 s (p95 2.11 s) — showing the high tail is connection-pool queueing at 3,000
+clients, not writer-lock serialization. On tmpfs small CRUD SQLite3 Go wins
+(13,733 vs 1,089 req/s at 4×20) because fsync is free. Details/caveats:
+[go_stress_bench/README.md](go_stress_bench/README.md).
+
 ## 8) Differential SQL check
 
 ```sh
