@@ -189,3 +189,286 @@ pub fn benchmark_report(path: str, rows: u64) -> str needs { std.sys.Fs, std.sys
         .Err(err) => fail err,
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Multi-writer benchmark: real cross-process optimistic writers via
+// `sqlpp --bench-writers [WORKERS] [TXNS]`. The parent creates a fresh shared
+// database per phase and spawns busy-worker processes with `run_batch`; each
+// worker runs explicit snapshot transactions and counts optimistic conflicts.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MwStats {
+    committed: u64
+    conflicts: u64
+    attempts: u64
+    elapsed_ns: u64
+}
+
+priv fn mw_expect_one(res: ExecResult) fails { Error } {
+    match res {
+        .Changed { affected } => {
+            if affected != 1 {
+                fail Error.Sql { msg: "multiwriter benchmark update did not affect one row" }
+            }
+        },
+        .Rows { .. } => fail Error.Sql { msg: "multiwriter benchmark expected write result" },
+    }
+}
+
+priv fn mw_cleanup_db(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum"]
+    for f in files {
+        let existed: bool = try {
+            std.sys.Fs.exists(f)?
+        } catch { std.sys.IoError { .. } => fail Error.Io }
+        if existed {
+            try { std.sys.Fs.remove(f)? } catch { std.sys.IoError { .. } => fail Error.Io }
+        }
+    }
+}
+
+priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.Fs } fails { Error } {
+    let db = Db.open(path)?
+    let res: Result<(), Error> = try {
+        if mode == "disjoint" {
+            let w: u64 = 1
+            while w <= workers {
+                let ddl: str = "CREATE TABLE bench_mw_w${w} (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)"
+                let _ = db.exec(ddl)?
+                let ins: str = "INSERT INTO bench_mw_w${w} VALUES (1, 0)"
+                let _ = db.exec(ins)?
+                w += 1
+            }
+        } else if mode == "ranges" {
+            let _ = db.exec("CREATE TABLE bench_mw_shared (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)")?
+            let tx = db.begin_tx(.Snapshot)?
+            let total: u64 = workers * txns
+            let i: u64 = 1
+            while i <= total {
+                let ins: str = "INSERT INTO bench_mw_shared VALUES (${i}, 0)"
+                match tx.exec(db, ins)? {
+                    .Changed { .. } => {},
+                    .Rows { .. } => fail Error.Sql { msg: "multiwriter setup expected write" },
+                }
+                i += 1
+            }
+            match db.commit_tx(move tx)? {
+                .Committed { .. } => {},
+                .Conflict => fail Error.Sql { msg: "multiwriter setup conflict" },
+            }
+        } else {
+            let _ = db.exec("CREATE TABLE bench_mw_hot (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)")?
+            let tx = db.begin_tx(.Snapshot)?
+            let i: u64 = 1
+            while i <= workers {
+                let ins: str = "INSERT INTO bench_mw_hot VALUES (${i}, 0)"
+                match tx.exec(db, ins)? {
+                    .Changed { .. } => {},
+                    .Rows { .. } => fail Error.Sql { msg: "multiwriter setup expected write" },
+                }
+                i += 1
+            }
+            match db.commit_tx(move tx)? {
+                .Committed { .. } => {},
+                .Conflict => fail Error.Sql { msg: "multiwriter setup conflict" },
+            }
+        }
+        .Ok(())
+    } catch { err => .Err(err) }
+    Db.close(move db)
+    match res {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}
+
+priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let t0 = bench_now()
+    let conflicts: u64 = 0
+    let attempts: u64 = 0
+    let done: u64 = 0
+    while done < txns {
+        let tx_index: u64 = done + 1
+        let sql: str = if mode == "disjoint" {
+            let wid: u64 = worker_id + 1
+            "UPDATE bench_mw_w${wid} SET val = ${tx_index} WHERE id = 1"
+        } else if mode == "ranges" {
+            let id: u64 = worker_id * txns + tx_index
+            "UPDATE bench_mw_shared SET val = ${tx_index} WHERE id = ${id}"
+        } else {
+            let id: u64 = worker_id + 1
+            "UPDATE bench_mw_hot SET val = ${tx_index} WHERE id = ${id}"
+        }
+        let committed = false
+        while !committed {
+            attempts += 1
+            let tx = db.begin_tx(.Snapshot)?
+            let res: Result<ExecResult, Error> = try {
+                .Ok(tx.exec(db, sql)?)
+            } catch { err => .Err(err) }
+            let out = match res {
+                .Ok(r) => r,
+                .Err(err) => {
+                    db.rollback_tx(move tx)
+                    fail err
+                },
+            }
+            mw_expect_one(out)?
+            match db.commit_tx(move tx)? {
+                .Committed { .. } => committed = true,
+                .Conflict => conflicts += 1,
+            }
+        }
+        done += 1
+    }
+    let t1 = bench_now()
+    let line: str = "${txns} ${conflicts} ${attempts} ${t1 - t0}\n"
+    line
+}
+
+/// Runs one multi-writer worker process entry point and returns its stats line.
+pub fn bench_worker_main(path: str, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = Db.open_shared(path)?
+    let res: Result<str, Error> = try {
+        .Ok(mw_worker_run(mut db, mode, worker_id, txns)?)
+    } catch { err => .Err(err) }
+    Db.close(move db)
+    match res {
+        .Ok(line) => line,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn mw_parse_u64(text: str, mut at: u64, mut out: u64) -> bool {
+    let n: u64 = text.len()
+    while at < n {
+        let c = text.byte(at)
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            at += 1
+        } else {
+            break
+        }
+    }
+    if at >= n { return false }
+    let v: u64 = 0
+    let digits: u64 = 0
+    while at < n {
+        let c = text.byte(at)
+        if c >= '0' && c <= '9' {
+            v = v * 10 + (c - '0').to_u64()
+            digits += 1
+            at += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 { return false }
+    out = v
+    true
+}
+
+priv fn mw_parse_stats(text: str) -> Option<MwStats> {
+    let at: u64 = 0
+    let committed: u64 = 0
+    let conflicts: u64 = 0
+    let attempts: u64 = 0
+    let elapsed_ns: u64 = 0
+    if !mw_parse_u64(text, mut at, mut committed) { return .None }
+    if !mw_parse_u64(text, mut at, mut conflicts) { return .None }
+    if !mw_parse_u64(text, mut at, mut attempts) { return .None }
+    if !mw_parse_u64(text, mut at, mut elapsed_ns) { return .None }
+    .Some(MwStats { committed, conflicts, attempts, elapsed_ns })
+}
+
+priv fn mw_line(mut out: str, mode: str, workers: u64, txns: u64, committed: u64, conflicts: u64, attempts: u64, elapsed_ns: u64) {
+    out.push("multiwriter_")
+    out.push(mode)
+    out.push(": ")
+    std.text.push_u64(mut out, committed)
+    out.push(" tx committed by ")
+    std.text.push_u64(mut out, workers)
+    out.push(" workers (")
+    std.text.push_u64(mut out, txns)
+    out.push(" tx/worker), conflicts=")
+    std.text.push_u64(mut out, conflicts)
+    out.push(" attempts=")
+    std.text.push_u64(mut out, attempts)
+    out.push(" in ")
+    std.text.push_u64(mut out, elapsed_ns / 1000)
+    out.push(" us (")
+    let ops = if elapsed_ns == 0 { 0 } else { committed * 1_000_000_000 / elapsed_ns }
+    std.text.push_u64(mut out, ops)
+    out.push(" tx/s)\n")
+}
+
+/// Multi-writer benchmark over three contention patterns:
+/// - `disjoint`: each worker updates its own table (separate B-tree pages).
+/// - `ranges`: workers update disjoint contiguous row ranges in one shared table.
+/// - `hot`: workers update their own row in the same single leaf page (disjoint
+///   rows, same page — exposes page-level first-committer-wins conflicts).
+/// Returns one line per phase plus per-worker raw stats are summed. The caller
+/// supplies a fresh base path; each phase uses a `.disjoint`/`.ranges`/`.hot`
+/// suffix database and removes its files afterwards.
+pub fn multiwriter_report(base_path: str, workers_input: u64, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let workers: u64 = if workers_input < 1 { 1 } else if workers_input > 16 { 16 } else { workers_input }
+    let txns: u64 = if txns_input < 1 { 1 } else { txns_input }
+    let out: str = ""
+    let modes: Vec<str> = ["disjoint", "ranges", "hot"]
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    for mode in modes {
+        let path: str = "${base_path}.${mode}"
+        mw_cleanup_db(path)?
+        mw_setup(path, mode, workers, txns)?
+        let cmds: Vec<std.sys.Command> = Vec.new()
+        let w: u64 = 0
+        while w < workers {
+            let cmd: std.sys.Command = std.sys.command(exe)
+            std.sys.arg(mut cmd, "--bench-worker")
+            std.sys.arg(mut cmd, path)
+            std.sys.arg(mut cmd, mode)
+            std.sys.arg(mut cmd, "${w}")
+            std.sys.arg(mut cmd, "${txns}")
+            cmds.push(move cmd)
+            w += 1
+        }
+        let t0 = bench_now()
+        let outputs: Vec<std.sys.Output> = try {
+            std.sys.run_batch(cmds, workers)?
+        } catch { std.sys.IoError { .. } => fail Error.Io }
+        let t1 = bench_now()
+        let committed: u64 = 0
+        let conflicts: u64 = 0
+        let attempts: u64 = 0
+        let vi: u64 = 0
+        while vi < outputs.len() {
+            let outv = outputs[vi]
+            match outv.status {
+                std.sys.Exit.Code { code } => {
+                    if code != 0 {
+                        if outv.stderr.len() > 0 {
+                            fail Error.Sql { msg: outv.stderr.clone() }
+                        }
+                        fail Error.Sql { msg: "multiwriter worker failed" }
+                    }
+                },
+                _ => fail Error.Io,
+            }
+            match mw_parse_stats(outv.stdout) {
+                .Some(st) => {
+                    committed += st.committed
+                    conflicts += st.conflicts
+                    attempts += st.attempts
+                },
+                .None => fail Error.Sql { msg: "invalid multiwriter worker stats" },
+            }
+            vi += 1
+        }
+        mw_line(mut out, mode, workers, txns, committed, conflicts, attempts, t1 - t0)
+        mw_cleanup_db(path)?
+    }
+    out
+}

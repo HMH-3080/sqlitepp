@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, per-transaction page cache, built-in `sqlpp --bench` benchmark and step-by-step examples, secondary indexes (`CREATE [UNIQUE] INDEX`, TEXT ranges, composite tuple indexes), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... FROM ... [INNER|LEFT|CROSS] JOIN ... ON ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT/OFFSET` with table qualifiers/aliases, derived tables, `IN`/`EXISTS` subqueries, aggregates/`DISTINCT`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. Reliability is exercised with a `pkg/verify` model check of the optimistic commit/snapshot/checkpoint protocol, crash-injection tests over `std.sys.MemFs`, `std.sim.SimFs` IO-fault injection (EIO/ENOSPC/short writes/sub-sector tears/EINTR/read+meta faults), a per-page main-file checksum sidecar, directory fsync on open, a poisoned-handle state after ambiguous IO failures, and stale-snapshot-slot reclamation for crashed processes. No RIGHT/FULL joins, views or correlated subqueries yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
+**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, per-transaction page cache, built-in `sqlpp --bench` single-process benchmark, cross-process `sqlpp --bench-writers [WORKERS] [TXNS]` benchmark and step-by-step examples, secondary indexes (`CREATE [UNIQUE] INDEX`, TEXT ranges, composite tuple indexes), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... FROM ... [INNER|LEFT|CROSS] JOIN ... ON ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT/OFFSET` with table qualifiers/aliases, derived tables, `IN`/`EXISTS` subqueries, aggregates/`DISTINCT`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. Reliability is exercised with a `pkg/verify` model check of the optimistic commit/snapshot/checkpoint protocol, crash-injection tests over `std.sys.MemFs`, `std.sim.SimFs` IO-fault injection (EIO/ENOSPC/short writes/sub-sector tears/EINTR/read+meta faults), a per-page main-file checksum sidecar, directory fsync on open, a poisoned-handle state after ambiguous IO failures, and stale-snapshot-slot reclamation for crashed processes. No RIGHT/FULL joins, views or correlated subqueries yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
 
 ## What works today
 
@@ -66,7 +66,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `sql.blood` | Lexer, parser and AST for the SQL subset (WHERE expression tree, ORDER BY/LIMIT) |
 | `db.blood` | `Db`, `SqlTx`, execution, WHERE tri-state evaluator, sorting/limit, auto-commit retry, scripts, TSV formatting |
 | `main.blood` | CLI entry (`sqlpp.main`): SQL argument/script mode, interactive REPL with dot commands, `--bench`, TSV rows |
-| `bench.blood` | Built-in benchmark workload and report (`benchmark_report`, `run_benchmark`) |
+| `bench.blood` | Built-in single-process benchmark (`benchmark_report`, `run_benchmark`) and cross-process multi-writer benchmark (`multiwriter_report`, `bench_worker_main`) |
 | `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery, explicit page-count shrink |
 | `storage_tests.blood` | Row/page/catalog/free-page codecs |
 | `btree_tests.blood` | B+tree ordering, lookups, duplicates, splits, overflow chains, delete/merge, freelist reuse, bulk build, persistence |
@@ -75,7 +75,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `cli_tests.blood` | Dot commands: tables/schema/dump SQL, binary backup and SQL/binary restore, checkpoints, transaction guards |
 | `crash_tests.blood` | MemFs crash injection: WAL append truncation phases, partial checkpoint, stale WAL tail, torn header, main checksum sidecar corruption/torn-sidecar handling |
 | `model_tests.blood` | `pkg/verify` model of optimistic commits/snapshots/checkpoint with mutant proofs |
-| `cache_tests.blood` | WriteTx page cache hits/dirty/eviction tests and small benchmark report test |
+| `cache_tests.blood` | WriteTx page cache hits/dirty/eviction tests, small benchmark report test, multiwriter worker loop test |
 | `examples/` | `demo.sql`, `repl_demo.txt`, step-by-step first experiment README |
 | `fault_tests.blood` | SimFs fault injection: directory fsync crash seeds, EIO commit/checkpoint sweeps, ENOSPC/short writes, subsector-tear failed-sync seeds, EINTR retry mask, read/meta fault sweeps, poisoned-handle recovery |
 
@@ -107,6 +107,26 @@ Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): p
 
 `--help` prints usage and the dot-command summary.
 
+### Cross-process multi-writer benchmark
+
+```sh
+./sqlpp --bench-writers            # defaults: 4 worker processes, 50 transactions per worker
+./sqlpp --bench-writers 8 100      # 8 workers × 100 explicit transactions each
+```
+
+Each phase uses a fresh temp shared database (removed afterwards), creates schema/seed rows in the parent, then spawns N concurrent `sqlpp --bench-worker` processes via `run_batch`/`Process`. Every worker runs explicit `Db.begin_tx(.Snapshot)` + `UPDATE ... WHERE id = ...` + `Db.commit_tx` loops, counts optimistic conflicts/retries, and reports raw stats; the parent prints:
+
+```
+multiwriter_<phase>: <committed> tx committed by <workers> workers (<txns> tx/worker), conflicts=<c> attempts=<a> in <us> us (<rate> tx/s)
+```
+
+Phases:
+- `disjoint`: each worker updates a row in its own table (separate B-tree pages) — should have ~0 conflicts.
+- `ranges`: workers update disjoint contiguous row ranges in one shared table; conflicts depend on whether ranges share B-tree leaf pages (small row counts pack several workers onto one leaf).
+- `hot`: workers update their own row, but all rows sit on one leaf page — disjoint rows still conflict under page-level first-committer-wins.
+
+Parent elapsed time includes worker process spawn/reap + SQL parse/execution; this is a prototype multi-writer stress measurement, not a SQLite-parity benchmark.
+
 ### Try it: first experiment and benchmark
 
 See [`examples/README.md`](examples/README.md) for a step-by-step walkthrough. Quick version:
@@ -116,6 +136,7 @@ blood build sqlpp.main -o sqlpp
 ./sqlpp demo.db < examples/demo.sql                 # script: DDL/indexes/join/aggregate/subquery/VACUUM
 ./sqlpp --repl notes.db < examples/repl_demo.txt    # REPL: SQL + .tables/.schema/.dump/.backup/.restore/.checkpoint
 ./sqlpp --bench                                     # timed CRUD/index/join/aggregate/VACUUM workload
+./sqlpp --bench-writers 4 50                        # concurrent multi-process optimistic writers
 ```
 
 The `--bench` stages are bulk insert (explicit tx), IPK point selects, TEXT index equality/range, composite index equality, auto-commit updates, JOIN+GROUP BY aggregate, subquery+derived aggregate, range delete and VACUUM.

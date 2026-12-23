@@ -1,6 +1,13 @@
 /// Tests for the per-transaction FIFO page cache and the benchmark entry point.
 namespace sqlpp
 
+priv fn cache_is_int(v: Value, want: i64) -> bool {
+    match v {
+        .Int(n) => n == want,
+        _ => false,
+    }
+}
+
 priv fn cache_page(tag: u8) -> Vec<u8> {
     let b = std.bytes.Bytes.zeroed(PAGE_SIZE)
     b.set(0, tag)
@@ -71,5 +78,50 @@ test "benchmark report runs a small workload over MemFs" {
         assert report.contains("subquery_derived_aggregate")
         assert report.contains("delete_range")
         assert report.contains("vacuum")
+    }
+}
+
+
+test "multiwriter worker runs explicit shared transactions and reports raw stats" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-mw-worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "mw.db")?
+        let db = Db.open_shared(path)?
+        let setup: Result<(), Error> = try {
+            let _ = db.exec("CREATE TABLE bench_mw_shared (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)")?
+            let tx = db.begin_tx(.Snapshot)?
+            let i: u64 = 1
+            while i <= 3 {
+                let sql: str = "INSERT INTO bench_mw_shared VALUES (${i}, 0)"
+                match tx.exec(db, sql)? {
+                    .Changed { .. } => {},
+                    .Rows { .. } => fail Error.Sql { msg: "unexpected rows in worker test setup" },
+                }
+                i += 1
+            }
+            match db.commit_tx(move tx)? {
+                .Committed { .. } => {},
+                .Conflict => fail Error.Sql { msg: "unexpected setup conflict" },
+            }
+            .Ok(())
+        } catch { err => .Err(err) }
+        Db.close(move db)
+        match setup { .Ok(_) => {}, .Err(err) => fail err }
+
+        let line = bench_worker_main(path, "ranges", 0, 3)?
+        assert line.contains("3 0 3 ")
+        let check = Db.open_shared(path)?
+        let rows = check.exec("SELECT val FROM bench_mw_shared ORDER BY id")?
+        Db.close(move check)
+        match rows {
+            .Rows { columns: _, rows: vals } => {
+                assert vals.len() == 3
+                assert cache_is_int(vals[0][0], 1)
+                assert cache_is_int(vals[1][0], 2)
+                assert cache_is_int(vals[2][0], 3)
+            },
+            .Changed { .. } => assert false,
+        }
     }
 }
