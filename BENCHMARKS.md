@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **106 tests passing**. All benchmark databases are temporary and
+findings**, **112 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -541,9 +541,10 @@ leads `disjoint`/`ranges` by ~5–6%.
 ### Differential and portability checks
 
 `examples/differential_test.py` generates random data/WHERE expressions (including
-scalar arithmetic/function/CASE predicates as of M7a-4) and runs 51 identical
-SELECT/UPDATE/DELETE statements against Sqlite++ CLI and SQLite3 (seeds
-1/7/42/99 matched). Documented intentional difference: `AVG` is integer
+scalar arithmetic/function/CASE predicates as of M7a-4) and runs 61 identical
+SELECT/INSERT/UPDATE/DELETE statements against Sqlite++ CLI and SQLite3 (seeds
+1/7/42/99 matched), including CTE, UNION/INTERSECT/EXCEPT, views, correlated
+scalar subqueries, DEFAULT and UPSERT statements. Documented intentional difference: `AVG` is integer
 division in Sqlite++ (`SUM/COUNT` semantics), while SQLite3 returns REAL.
 Backup `.backup` copies the `<path>-sum` checksum sidecar with the main file;
 opening such a backup validates its pages (loose WAL-base matching for fresh

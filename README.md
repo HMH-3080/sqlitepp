@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-106%20Blood%20%2B%2026%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-112%20Blood%20%2B%2026%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="Status" src="https://img.shields.io/badge/status-prototype%20%E2%86%92%20v1.0-orange">
 </p>
@@ -168,11 +168,12 @@ node --test node/test/sqlpp.test.mjs
 
 ### SQL layer
 - B+tree tables keyed by hidden rowid / `INTEGER PRIMARY KEY`; per-table/per-index `TMET` root metadata pages; overflow chains; leaf merges; freelist reuse; `VACUUM`.
-- SQL: `CREATE TABLE`, `[UNIQUE] INDEX` (with `IF NOT EXISTS`), `DROP` (`IF EXISTS`), `ALTER ADD COLUMN`, `ALTER RENAME TO`, `ALTER RENAME [COLUMN] ... TO ...`, INTEGER/TEXT range + composite equality indexes, multi-row `INSERT`, `UPDATE` (including expressions/IPK moves), `DELETE`, `VACUUM`, session `BEGIN/COMMIT/ROLLBACK`.
+- SQL DDL: `CREATE TABLE` with `NOT NULL`/`UNIQUE`/`DEFAULT`/`AUTOINCREMENT`/column & table `CHECK`/`REFERENCES` and table `FOREIGN KEY`, `CREATE [UNIQUE] INDEX` (with `IF NOT EXISTS`), `CREATE VIEW`/`DROP VIEW` (`IF NOT EXISTS`/`IF EXISTS`), `DROP TABLE/INDEX` (`IF EXISTS`), `ALTER ADD COLUMN`, `ALTER RENAME TO`, `ALTER RENAME [COLUMN] ... TO ...`, `VACUUM`, session `BEGIN/COMMIT/ROLLBACK`.
 - Scalar expressions across WHERE/JOIN ON/HAVING/GROUP BY/ORDER BY/SELECT projections/UPDATE SET (M7a-4): arithmetic `+ - * / %`, unary `-`, string concat `||`, parentheses, searched and simple-form `CASE [expr] WHEN ... THEN ... ELSE ... END`, `CAST(expr AS INTEGER|TEXT|REAL|BLOB)`, `COALESCE`/`IFNULL`/`NULLIF`, and functions `lower/upper/length/substr/trim/ltrim/rtrim/abs/round`; aggregate expressions like `SUM(x) + 1` in SELECT/HAVING/ORDER BY; `IN`/`BETWEEN`/`LIKE` with scalar left operands; `?` parameters bind inside expressions; arithmetic/string/comparison SQL NULL semantics (division/modulo by zero → NULL).
-- Queries: `SELECT [DISTINCT]`, `INNER/LEFT/CROSS JOIN`, `WHERE` with three-valued NULL logic, `IN`/`EXISTS` uncorrelated subqueries, derived tables, `GROUP BY`/`HAVING` over expressions, `COUNT/SUM/AVG/MIN/MAX` plus aggregate expressions, `ORDER BY` expressions/aggregates/aliases and `LIMIT/OFFSET`, aliases/qualified columns.
-- Prepared statements with `?` bind parameters in values, `UPDATE` assignments/WHERE, `DELETE`/`SELECT` predicates, `IN`/`BETWEEN`, subqueries, JOIN `ON`, `LIKE` patterns and `LIMIT`/`OFFSET` (currently binds by cloning the AST per execution — plan cache is roadmap; identifiers/DDL remain literal-only).
-- Constraints: `NOT NULL`, `UNIQUE` (auto single-column indexes).
+- Queries: `SELECT [DISTINCT]`, `INNER/LEFT/RIGHT/FULL/CROSS JOIN`, comma joins and `USING(...)`, `WHERE` with three-valued NULL logic, uncorrelated & correlated `IN`/`EXISTS` and scalar subqueries (arbitrary scalar left sides), derived tables, non-recursive CTEs (`WITH`, multiple, column lists), views, `UNION`/`INTERSECT`/`EXCEPT` (`ALL`/`DISTINCT`), `GROUP BY`/`HAVING` over expressions, `COUNT/SUM/AVG/MIN/MAX` plus aggregate expressions, `ORDER BY` expressions/aggregates/aliases/ordinals and `LIMIT/OFFSET`, aliases/qualified columns.
+- DML: `INSERT` with column defaults/explicit `DEFAULT` and `ON CONFLICT ... DO NOTHING` / `DO UPDATE SET ... [WHERE ...]` using `excluded.col`; `UPDATE` supports expressions/IPK moves; `DELETE` supports scalar/correlated predicates; constraints (`CHECK`, immediate `FOREIGN KEY` restrict, `NOT NULL`, `UNIQUE`) enforced on writes.
+- Prepared statements with `?` bind parameters in values (including `DEFAULT`), `UPDATE`/UPSERT assignments/WHERE, `DELETE`/`SELECT` predicates, `IN`/`BETWEEN`, correlated/scalar subqueries, CTEs/views, JOIN `ON`, `LIKE` patterns and `LIMIT`/`OFFSET` (currently binds by cloning the AST per execution — plan cache is roadmap; identifiers/DDL remain literal-only).
+- Constraints: `NOT NULL`, `UNIQUE` (auto single-column indexes), `DEFAULT`, `AUTOINCREMENT` (persistent monotonic sequence), column/table `CHECK`, immediate `FOREIGN KEY`/`REFERENCES` restrict enforcement.
 
 ### Embedding & tooling
 - **Stateful C ABI** (`c_api_state.blood`, declarations in `include/sqlpp.h`): opaque connection/statement handles, `prepare/bind/step/reset/columns`, transactions, error codes/messages, checkpoint/backup, lane quota config.
@@ -186,7 +187,7 @@ node --test node/test/sqlpp.test.mjs
 <summary><b>Detailed limits & roadmap gaps</b></summary>
 
 - **Types:** `NULL`, `INTEGER`, `TEXT`, `REAL` (f64; integer literals/params are coerced to REAL in REAL columns), `BLOB` (hex `X'...'` literals + bind APIs), including REAL/BLOB compare/order/aggregate (SUM/AVG numeric; integer AVG remains integer division) and hash-based secondary/unique index maintenance (planner falls back to table scan for REAL/BLOB predicates).
-- **Not supported yet:** views, CTE, correlated/scalar subqueries, RIGHT/FULL/USING/comma joins, `UPSERT`, `DEFAULT/AUTOINCREMENT/CHECK/FK`, aggregate calls over expressions (`SUM(x * y)` — arguments remain column refs/`*`), scalar left sides on `IN (SELECT ...)`, placeholders in identifiers/DDL, SAVEPOINT, SQLite byte-format compatibility, multi-node/distributed.
+- **Not supported yet:** recursive CTEs; `CREATE VIEW` column lists; `INSERT OR REPLACE`/`INSERT OR IGNORE`/`RETURNING`/`INSERT ... SELECT`; foreign-key actions (`ON DELETE CASCADE`/`SET NULL`, deferred FKs — only immediate restrict), table-level composite `UNIQUE(...)`/`PRIMARY KEY(...)` declarations (use `CREATE UNIQUE INDEX` / single-column PK); aggregate calls over expressions (`SUM(x * y)` — arguments remain column refs/`*`); correlated compound/set-operation subqueries; `alias.*`; `ALTER TABLE DROP COLUMN`; placeholders in identifiers/DDL; SAVEPOINT; SQLite byte-format compatibility; multi-node/distributed.
 - **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go driver statements parse/prepare per execution unless caller reuses prepared statements; no JSON/date types; UPDATE expressions/aggregate expression rules follow the SQL subset above.
 - **Durability/performance:** tmpfs benchmark numbers; real-disk fsync cost still being optimized (further group commit, plan/schema/page caches); `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active).
 - **Scope:** single-server embedded database. See [DESIGN.md](DESIGN.md) for architecture, file formats, protocol and detailed limitations; [BENCHMARKS.md](BENCHMARKS.md) for full results and caveats.
@@ -267,7 +268,7 @@ sqlpp_close(conn);
 | Path | What it contains |
 |---|---|
 | `engine.blood`, `wal.blood` | page store, versions/snapshots, optimistic commit, checkpoint/GC, locks, lane staging, WAL v2 codec |
-| `storage.blood`, `btree.blood` | row/catalog/overflow codecs, `CAT6`/`TMET`, ordered B+tree |
+| `storage.blood`, `btree.blood` | row/catalog/overflow codecs, `CAT7`/`TMET`, ordered B+tree |
 | `sql.blood`, `db.blood` | SQL lexer/parser/prepared AST, execution, transactions, drivers-facing `Db` |
 | `main.blood`, `bench.blood` | CLI/REPL and benchmark harnesses |
 | `c_api.blood`, `c_api_state.blood` | one-shot `sqlpp_query` + stateful C ABI |
