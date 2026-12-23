@@ -832,6 +832,7 @@ pub fn Db.exec_script(mut db: Db, sql: str) -> Vec<ExecResult> needs { std.sys.F
 priv fn stmt_is_read(stmt: Stmt) -> bool {
     match stmt {
         .Select { .. } => true,
+        .SetOp { .. } => true,
         _ => false,
     }
 }
@@ -1009,6 +1010,7 @@ priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, move stmt: Stmt,
         .Update { table, sets, cond } => exec_update(e, mut tx, table, move sets, cond, mut catalog)?,
         .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog)?,
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
+        .SetOp { op, all, left, right, order_by, limit, offset } => exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset)?,
         .Vacuum => exec_vacuum(e, mut tx)?,
         .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
         .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
@@ -2161,6 +2163,8 @@ priv fn run_subquery_ctx(e: view Engine, mut tx: WriteTx, catalog: Catalog, move
     match move sub {
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } =>
             exec_select_ctx(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, has_outer, outer_scope, outer_row)?,
+        .SetOp { op, all, left, right, order_by, limit, offset } =>
+            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset)?,
         _ => fail Error.Sql { msg: "only SELECT statements are allowed as subqueries" },
     }
 }
@@ -4722,6 +4726,243 @@ priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: V
             eval_scalar_ctx(scope, expr, rep, matched, grp, true, expr_subs, expr.root)?
         },
     }
+}
+
+priv fn row_in_rows(row: Vec<Value>, rows: Vec<Vec<Value>>) -> bool {
+    let i: u64 = 0
+    while i < rows.len() {
+        if same_output_row(row, rows[i]) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn cmp_full_rows(a: Vec<Value>, b: Vec<Value>) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ord = cmp_value_sql(a[i], b[i])
+        match ord {
+            .Equal => { i += 1 },
+            _ => return ord,
+        }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn sort_full_rows(move rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    rows.sort_by(|a: Vec<Value>, b: Vec<Value>| -> std.Ordering {
+        cmp_full_rows(a, b)
+    });
+    rows
+}
+
+priv fn find_out_col(out_names: Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < out_names.len() {
+        if out_names[i] == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn run_compound_arm(e: view Engine, mut tx: WriteTx, catalog: Catalog, move arm: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    match move arm {
+        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } =>
+            exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
+        .SetOp { op, all, left, right, order_by, limit, offset } =>
+            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset)?,
+        _ => fail Error.Sql { msg: "compound SELECT arms must be SELECT" },
+    }
+}
+
+priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp, all: bool, left: Vec<Stmt>, right: Vec<Stmt>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if left.len() == 0 || right.len() == 0 { fail Error.Sql { msg: "empty compound SELECT arm" } }
+    let larm = left[0].clone()
+    let rarm = right[0].clone()
+    let lres = run_compound_arm(e, mut tx, catalog, move larm)?
+    let rres = run_compound_arm(e, mut tx, catalog, move rarm)?
+    let lcols: Vec<str> = []
+    let lrows: Vec<Vec<Value>> = []
+    match lres {
+        .Rows { columns, rows } => { lcols = columns; lrows = rows },
+        .Changed { .. } => fail Error.Sql { msg: "compound SELECT must return rows" },
+    }
+    let lcols_fixed = lcols
+    let rrows: Vec<Vec<Value>> = []
+    let rcol_count: u64 = 0
+    match rres {
+        .Rows { columns, rows } => { rcol_count = columns.len(); rrows = rows },
+        .Changed { .. } => fail Error.Sql { msg: "compound SELECT must return rows" },
+    }
+    if lcols_fixed.len() != rcol_count {
+        fail Error.Sql { msg: "compound SELECT arms have different column counts" }
+    }
+    let out_names = lcols_fixed
+    let final_rows: Vec<Vec<Value>> = []
+    match op {
+        .Union => {
+            let combined: Vec<Vec<Value>> = []
+            for row in move lrows { combined.push(row) }
+            for row in move rrows { combined.push(row) }
+            if all {
+                final_rows = combined
+            } else {
+                let deduped = dedupe_rows(move combined)
+                final_rows = sort_full_rows(move deduped)
+            }
+        },
+        .Intersect => {
+            if all {
+                let used: Vec<bool> = []
+                let ui: u64 = 0
+                while ui < rrows.len() { used.push(false); ui += 1 }
+                for lr in move lrows {
+                    let ri: u64 = 0
+                    while ri < rrows.len() {
+                        if !used[ri] && same_output_row(lr, rrows[ri]) {
+                            used[ri] = true
+                            final_rows.push(lr.clone())
+                            break
+                        }
+                        ri += 1
+                    }
+                }
+            } else {
+                let left_unique = dedupe_rows(move lrows)
+                for lr in move left_unique {
+                    if row_in_rows(lr, rrows) { final_rows.push(lr) }
+                }
+                final_rows = sort_full_rows(move final_rows)
+            }
+        },
+        .Except => {
+            if all {
+                let used: Vec<bool> = []
+                let ui: u64 = 0
+                while ui < rrows.len() { used.push(false); ui += 1 }
+                for lr in move lrows {
+                    let matched = false
+                    let ri: u64 = 0
+                    while ri < rrows.len() {
+                        if !used[ri] && same_output_row(lr, rrows[ri]) {
+                            used[ri] = true
+                            matched = true
+                            break
+                        }
+                        ri += 1
+                    }
+                    if !matched { final_rows.push(lr) }
+                }
+            } else {
+                let left_unique = dedupe_rows(move lrows)
+                for lr in move left_unique {
+                    if !row_in_rows(lr, rrows) { final_rows.push(lr) }
+                }
+                final_rows = sort_full_rows(move final_rows)
+            }
+        },
+    }
+    if order_by.len() == 0 {
+        let sliced = apply_limit(move final_rows, limit, offset)?
+        return .Rows { columns: out_names, rows: sliced }
+    }
+    // Build a one-source result scope for ordering expressions.
+    let rcols: Vec<Column> = []
+    let ci: u64 = 0
+    while ci < out_names.len() {
+        let kind = infer_col_kind(final_rows, ci)
+        rcols.push(Column { name: out_names[ci].clone(), kind, not_null: false, unique: false })
+        ci += 1
+    }
+    let rscope = ColumnScope {
+        cols: rcols,
+        joined: false,
+        sources: [JoinSource { qualifier: "", start: 0, ncols: out_names.len() }],
+        using_merges: [],
+        outer_cols_len: 0,
+        local_sources_n: 1,
+    }
+    let ot: u64 = 0
+    while ot < order_by.len() {
+        match order_by[ot].key.clone() {
+            .Column { name } => {
+                match find_out_col(out_names, name) {
+                    .Some(_) => {},
+                    .None => fail Error.Sql { msg: "no such column in ORDER BY: $name" },
+                }
+            },
+            .Expr { expr } => {
+                let ordinal: Option<i64> = .None
+                match scalar_const_literal(expr) {
+                    .Some(v) => match v {
+                        .Int(n) => ordinal = .Some(n),
+                        _ => {},
+                    },
+                    .None => {},
+                }
+                match ordinal {
+                    .Some(n) => {
+                        if n < 1 || n > out_names.len().to_i64() { fail Error.Sql { msg: "ORDER BY column ordinal out of range" } }
+                    },
+                    .None => {
+                        validate_scalar_scope(rscope, expr)?
+                        if scalar_has_agg(expr) { fail Error.Sql { msg: "aggregate in ORDER BY is not allowed in compound query" } }
+                    },
+                }
+            },
+            .Aggregate { call: _ } => fail Error.Sql { msg: "aggregate in ORDER BY is not allowed in compound query" },
+        }
+        ot += 1
+    }
+    let desc_flags: Vec<bool> = []
+    let od: u64 = 0
+    while od < order_by.len() {
+        desc_flags.push(order_by[od].desc)
+        od += 1
+    }
+    let sort_rows: Vec<SortRow> = []
+    for row in move final_rows {
+        let keys: Vec<Value> = []
+        let kt: u64 = 0
+        while kt < order_by.len() {
+            match order_by[kt].key.clone() {
+                .Column { name } => {
+                    match find_out_col(out_names, name) {
+                        .Some(idx) => keys.push(row[idx].clone()),
+                        .None => fail Error.Sql { msg: "no such column in ORDER BY: $name" },
+                    }
+                },
+                .Expr { expr } => {
+                    let ordinal: Option<i64> = .None
+                    match scalar_const_literal(expr) {
+                        .Some(v) => match v {
+                            .Int(n) => ordinal = .Some(n),
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                    match ordinal {
+                        .Some(n) => keys.push(row[(n - 1).to_u64()].clone()),
+                        .None => {
+                            let subs = prepare_scalar_subs(e, mut tx, catalog, expr, rscope, row)?
+                            keys.push(eval_scalar_plain(rscope, expr, row, subs)?)
+                        },
+                    }
+                },
+                .Aggregate { call: _ } => fail Error.Sql { msg: "aggregate in ORDER BY is not allowed in compound query" },
+            }
+            kt += 1
+        }
+        sort_rows.push(SortRow { keys, row })
+    }
+    sort_rows.sort_by(|a: SortRow, b: SortRow| -> std.Ordering {
+        cmp_sort_keys(a.keys, b.keys, desc_flags)
+    });
+    let ordered: Vec<Vec<Value>> = []
+    for sr in move sort_rows { ordered.push(sr.row) }
+    let sliced = apply_limit(move ordered, limit, offset)?
+    .Rows { columns: out_names, rows: sliced }
 }
 
 priv fn using_where(scope: ColumnScope, ji: u64, cols: Vec<str>) -> Where fails { Error } {

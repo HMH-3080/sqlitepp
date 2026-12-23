@@ -3024,3 +3024,55 @@ test "SQL scalar and correlated subqueries" {
         assert t_sql_fails(mut db, "SELECT (SELECT nope FROM emp) FROM depts")?
     }
 }
+
+test "SQL compound SELECT (UNION/INTERSECT/EXCEPT)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-setops")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE sa (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO sa VALUES (1, 'a'), (2, 'b'), (3, 'c')")?)?
+        t_changed(db.exec("CREATE TABLE sb (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO sb VALUES (2, 'b'), (3, 'c'), (4, 'd')")?)?
+
+        let (_, ru) = t_rows(db.exec("SELECT id, v FROM sa UNION SELECT id, v FROM sb ORDER BY id")?)?
+        assert ru.len() == 4 && t_is_int(ru[0][0], 1) && t_is_int(ru[3][0], 4) && t_is_text(ru[3][1], "d")
+        let (_, rua) = t_rows(db.exec("SELECT id, v FROM sa UNION ALL SELECT id, v FROM sb ORDER BY id, v")?)?
+        assert rua.len() == 6
+        assert t_is_int(rua[1][0], 2) && t_is_int(rua[2][0], 2) && t_is_int(rua[3][0], 3) && t_is_int(rua[4][0], 3)
+        let (_, ri) = t_rows(db.exec("SELECT id FROM sa INTERSECT SELECT id FROM sb ORDER BY id")?)?
+        assert ri.len() == 2 && t_is_int(ri[0][0], 2) && t_is_int(ri[1][0], 3)
+        let (_, re) = t_rows(db.exec("SELECT id FROM sa EXCEPT SELECT id FROM sb ORDER BY id")?)?
+        assert re.len() == 1 && t_is_int(re[0][0], 1)
+        let (_, rt) = t_rows(db.exec("SELECT id AS x FROM sa UNION SELECT id FROM sb ORDER BY x DESC LIMIT 3 OFFSET 1")?)?
+        assert rt.len() == 3 && t_is_int(rt[0][0], 3) && t_is_int(rt[1][0], 2) && t_is_int(rt[2][0], 1)
+        let (_, rord) = t_rows(db.exec("SELECT id FROM sa UNION SELECT id FROM sb ORDER BY 1 DESC LIMIT 2")?)?
+        assert rord.len() == 2 && t_is_int(rord[0][0], 4) && t_is_int(rord[1][0], 3)
+        let (_, runw) = t_rows(db.exec("SELECT COUNT(*) FROM (SELECT id FROM sa UNION SELECT id FROM sb) AS u")?)?
+        assert runw.len() == 1 && t_is_int(runw[0][0], 4)
+        let (_, rcte) = t_rows(db.exec("WITH cs AS (SELECT id FROM sa UNION SELECT id FROM sb) SELECT COUNT(*) FROM cs")?)?
+        assert rcte.len() == 1 && t_is_int(rcte[0][0], 4)
+
+        let p = prepare_sql("SELECT id FROM sa WHERE id >= ? UNION SELECT id FROM sb WHERE id <= ? ORDER BY id LIMIT ? OFFSET ?")?
+        assert Prepared.param_count(p) == 4
+        let (_, rp) = t_rows(db.exec_prepared(p, [Value.Int(2), Value.Int(3), Value.Int(10), Value.Int(0)])?)?
+        assert rp.len() == 2 && t_is_int(rp[0][0], 2) && t_is_int(rp[1][0], 3)
+
+        // Multiset ALL variants on a table with duplicates.
+        t_changed(db.exec("CREATE TABLE dupa (v INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO dupa VALUES (1), (1), (2), (3)")?)?
+        t_changed(db.exec("CREATE TABLE dupb (v INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO dupb VALUES (1), (2), (2), (4)")?)?
+        let (_, rdist) = t_rows(db.exec("SELECT v FROM dupa UNION SELECT v FROM dupb ORDER BY v")?)?
+        assert rdist.len() == 4 && t_is_int(rdist[0][0], 1) && t_is_int(rdist[3][0], 4)
+        let (_, riall) = t_rows(db.exec("SELECT v FROM dupa INTERSECT ALL SELECT v FROM dupb ORDER BY v")?)?
+        assert riall.len() == 2 && t_is_int(riall[0][0], 1) && t_is_int(riall[1][0], 2)
+        let (_, reall) = t_rows(db.exec("SELECT v FROM dupa EXCEPT ALL SELECT v FROM dupb ORDER BY v")?)?
+        assert reall.len() == 2 && t_is_int(reall[0][0], 1) && t_is_int(reall[1][0], 3)
+
+        assert t_sql_fails(mut db, "SELECT id FROM sa UNION SELECT id, v FROM sb")?
+        assert t_sql_fails(mut db, "SELECT id FROM sa UNION SELECT * FROM missing")?
+    }
+}
