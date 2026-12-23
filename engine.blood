@@ -48,9 +48,8 @@ priv const WAL_IDX_KIND_LANE: u64 = 3
 /// next slot id) followed by fixed sparse slots. Each open shared Engine owns
 /// one slot and stages dirty page payloads there without the global lock.
 priv const LANE_MAGIC: u64 = 0x314e_4c50_5051_4c53
-priv const LANE_VERSION: u64 = 1
+priv const LANE_VERSION: u64 = 2
 priv const LANE_HEADER_SIZE: u64 = 64
-priv const LANE_SLOT_SIZE: u64 = 16 * 1024 * 1024
 priv const SHM_FILE_SIZE: u64 = 4096
 
 /// Main-file checksum sidecar (`<path>-sum`): header 24 bytes (magic, reserved,
@@ -127,8 +126,10 @@ pub struct Engine {
     priv idx_end: u64
     priv alloc_raw: i32
     priv lanes_raw: i32
-    priv lane_base: u64
+    priv lane_id: u64
     priv lane_cursor: u64
+    priv lane_fds: Map<u64, i32>
+    priv path: str
     priv shm_raw: i32
     priv shm_ptr: u64
     priv shared: bool
@@ -354,6 +355,8 @@ priv fn close_raw(move e: Engine) needs { std.sys.Fs, ShmLockSys } {
     std.sys.close_quiet(std.os.from_raw(e.sum_raw))
     if e.shared {
         if e.shm_ptr != 0 { let _ = ShmLockSys.unmap(e.shm_ptr, SHM_FILE_SIZE) }
+        let lfds: Vec<i32> = e.lane_fds.values()
+        for fd in lfds { std.sys.close_quiet(std.os.from_raw(fd)) }
         std.sys.close_quiet(std.os.from_raw(e.lock_raw))
         std.sys.close_quiet(std.os.from_raw(e.snaps_raw))
         std.sys.close_quiet(std.os.from_raw(e.idx_raw))
@@ -422,8 +425,26 @@ priv fn read_wal_page(e: view Engine, offset: u64) -> Vec<u8> needs { std.sys.Fs
 }
 
 priv fn read_version_page(e: view Engine, v: Version) -> Vec<u8> needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    if v.lane { return read_exact_raw(e.lanes_raw, v.offset, PAGE_SIZE)? }
+    if v.lane_id != 0 {
+        if v.lane_id == e.lane_id { return read_exact_raw(e.lanes_raw, v.offset, PAGE_SIZE)? }
+        match e.lane_fds.get_view(v.lane_id) {
+            .Some(fd) => return read_exact_raw(fd, v.offset, PAGE_SIZE)?,
+            .None => fail Error.Corrupt,
+        }
+    }
     read_wal_page(e, v.offset)?
+}
+
+/// Opens and caches the read descriptor for another engine's lane file.
+priv fn ensure_lane_fd(mut e: Engine, lane_id: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if lane_id == 0 || lane_id == e.lane_id { return }
+    match e.lane_fds.get_view(lane_id) {
+        .Some(_) => return,
+        .None => {},
+    }
+    let lp: str = "${e.path}-lane-${lane_id}"
+    let fd = open_file_raw(lp, .Read)?
+    e.lane_fds.insert(lane_id, fd)
 }
 
 priv fn read_main_page(e: view Engine, page: u64) -> Vec<u8> needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -634,7 +655,7 @@ priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64, verify_pages
         }
         if head.kind == KIND_PAGE || head.kind == KIND_LANE {
             let is_lane = head.kind == KIND_LANE
-            let payload_len: u64 = if is_lane { 8 } else { PAGE_SIZE }
+            let payload_len: u64 = if is_lane { 16 } else { PAGE_SIZE }
             if head.len != payload_len.to_u32() { break }
             let payload_at: u64 = pos + RECORD_HEADER_SIZE
             if payload_at + payload_len > wal_size { break }
@@ -643,13 +664,13 @@ priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64, verify_pages
             if head.txid <= e.last_txid { break }
             if pending.len() > 0 && pending_txid != head.txid { break }
             if is_lane {
-                let payload = std.bytes.Bytes.with_capacity(8)
-                let got_p = read_into_raw(e.wal_raw, payload_at, 8, mut payload)?
-                if got_p != 8 { break }
+                let payload = std.bytes.Bytes.with_capacity(16)
+                let got_p = read_into_raw(e.wal_raw, payload_at, 16, mut payload)?
+                if got_p != 16 { break }
                 if verify_pages && !record_crc_ok(hdr.view_of(), head, payload.view_of()) { break }
                 pending_txid = head.txid
-                pending.push(PendingPage { page: head.page_no, offset: get_u64_le(payload.view_of(), 0), lane: true })
-                pos = payload_at + 8
+                pending.push(PendingPage { page: head.page_no, offset: get_u64_le(payload.view_of(), 8), lane_id: get_u64_le(payload.view_of(), 0) })
+                pos = payload_at + 16
             } else {
                 if verify_pages {
                     let payload = std.bytes.Bytes.with_capacity(PAGE_SIZE)
@@ -658,7 +679,7 @@ priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64, verify_pages
                     if !record_crc_ok(hdr.view_of(), head, payload.view_of()) { break }
                 }
                 pending_txid = head.txid
-                pending.push(PendingPage { page: head.page_no, offset: payload_at, lane: false })
+                pending.push(PendingPage { page: head.page_no, offset: payload_at, lane_id: 0 })
                 pos = payload_at + PAGE_SIZE
             }
         } else if head.kind == KIND_COMMIT {
@@ -672,7 +693,8 @@ priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64, verify_pages
             // `page_no` may be smaller than `e.page_count` when a transaction
             // explicitly shrinks the database (VACUUM).
             for i in 0..pending.len() {
-                add_version(mut e.versions, pending[i].page, Version { txid: head.txid, offset: pending[i].offset, lane: pending[i].lane })
+                if pending[i].lane_id != 0 { ensure_lane_fd(mut e, pending[i].lane_id)? }
+                add_version(mut e.versions, pending[i].page, Version { txid: head.txid, offset: pending[i].offset, lane_id: pending[i].lane_id })
             }
             e.sizes.push(SizeMark { txid: head.txid, pages: head.page_no })
             e.last_txid = head.txid
@@ -719,8 +741,8 @@ priv fn scan_wal_headers_buffered(mut e: Engine, start_pos: u64, wal_size: u64, 
             }
             if head.kind == KIND_PAGE || head.kind == KIND_LANE {
                 let is_lane = head.kind == KIND_LANE
-                let rec_size: u64 = if is_lane { RECORD_HEADER_SIZE + 8 } else { RECORD_HEADER_SIZE + PAGE_SIZE }
-                let need_len: u64 = if is_lane { 8 } else { PAGE_SIZE }
+                let rec_size: u64 = if is_lane { RECORD_HEADER_SIZE + 16 } else { RECORD_HEADER_SIZE + PAGE_SIZE }
+                let need_len: u64 = if is_lane { 16 } else { PAGE_SIZE }
                 if head.len != need_len.to_u32() { stop = true; break }
                 if local + rec_size > got { stop = true; break }
                 if head.txid <= e.last_txid { stop = true; break }
@@ -728,14 +750,14 @@ priv fn scan_wal_headers_buffered(mut e: Engine, start_pos: u64, wal_size: u64, 
                 pending_txid = head.txid
                 if is_lane {
                     let payload_at = local + RECORD_HEADER_SIZE
-                    let payload = buf.view_range(payload_at, payload_at + 8)
+                    let payload = buf.view_range(payload_at, payload_at + 16)
                     if !record_crc_ok(buf.view_range(local, local + RECORD_HEADER_SIZE), head, payload) {
                         stop = true
                         break
                     }
-                    pending.push(PendingPage { page: head.page_no, offset: get_u64_le(payload, 0), lane: true })
+                    pending.push(PendingPage { page: head.page_no, offset: get_u64_le(payload, 8), lane_id: get_u64_le(payload, 0) })
                 } else {
-                    pending.push(PendingPage { page: head.page_no, offset: pos + local + RECORD_HEADER_SIZE, lane: false })
+                    pending.push(PendingPage { page: head.page_no, offset: pos + local + RECORD_HEADER_SIZE, lane_id: 0 })
                 }
                 local += rec_size
             } else if head.kind == KIND_COMMIT {
@@ -748,7 +770,8 @@ priv fn scan_wal_headers_buffered(mut e: Engine, start_pos: u64, wal_size: u64, 
                 if head.txid <= e.last_txid { stop = true; break }
                 if pending.len() > 0 && pending_txid != head.txid { stop = true; break }
                 for i in 0..pending.len() {
-                    add_version(mut e.versions, pending[i].page, Version { txid: head.txid, offset: pending[i].offset, lane: pending[i].lane })
+                    if pending[i].lane_id != 0 { ensure_lane_fd(mut e, pending[i].lane_id)? }
+                    add_version(mut e.versions, pending[i].page, Version { txid: head.txid, offset: pending[i].offset, lane_id: pending[i].lane_id })
                 }
                 e.sizes.push(SizeMark { txid: head.txid, pages: head.page_no })
                 e.last_txid = head.txid
@@ -879,7 +902,7 @@ priv fn idx_append_tx(e: view Engine, txid: u64, dirty_pages: Vec<u64>, offsets:
     write_at_raw(e.idx_raw, e.idx_end, b.view_of())?
 }
 
-priv fn idx_append_lane_tx(e: view Engine, txid: u64, dirty_pages: Vec<u64>, offsets: Vec<u64>, new_pages: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn idx_append_lane_tx(e: view Engine, txid: u64, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, new_pages: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let b = std.bytes.Bytes.zeroed((dirty_pages.len() + 1) * WAL_IDX_ENTRY)
     let i: u64 = 0
     while i < dirty_pages.len() {
@@ -888,6 +911,7 @@ priv fn idx_append_lane_tx(e: view Engine, txid: u64, dirty_pages: Vec<u64>, off
         b.put_u64_le(at + 8, txid)
         b.put_u64_le(at + 16, dirty_pages[i])
         b.put_u64_le(at + 24, offsets[i])
+        b.put_u64_le(at + 32, lane_id)
         i += 1
     }
     let at = dirty_pages.len() * WAL_IDX_ENTRY
@@ -897,7 +921,7 @@ priv fn idx_append_lane_tx(e: view Engine, txid: u64, dirty_pages: Vec<u64>, off
     write_at_raw(e.idx_raw, e.idx_end, b.view_of())?
 }
 
-priv fn apply_idx_entries(mut e: Engine, move raw: Vec<u8>) -> bool {
+priv fn apply_idx_entries(mut e: Engine, move raw: Vec<u8>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if raw.len() == 0 || raw.len() % WAL_IDX_ENTRY != 0 { return false }
     let lb = std.bytes.Bytes.from_vec(move raw)
     let lv = lb.view_of()
@@ -918,7 +942,9 @@ priv fn apply_idx_entries(mut e: Engine, move raw: Vec<u8>) -> bool {
         let a = get_u64_le(lv, at + 16)
         if kind == WAL_IDX_KIND_PAGE || kind == WAL_IDX_KIND_LANE {
             let offset = get_u64_le(lv, at + 24)
-            add_version(mut e.versions, a, Version { txid, offset, lane: kind == WAL_IDX_KIND_LANE })
+            let lid: u64 = if kind == WAL_IDX_KIND_LANE { get_u64_le(lv, at + 32) } else { 0u64 }
+            if lid != 0 { ensure_lane_fd(mut e, lid)? }
+            add_version(mut e.versions, a, Version { txid, offset, lane_id: lid })
         } else {
             e.sizes.push(SizeMark { txid, pages: a })
             e.last_txid = txid
@@ -959,7 +985,7 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { E
             let idx_size = file_size_raw(e.idx_raw)?
             if idx_size > e.idx_end && (idx_size - e.idx_end) % WAL_IDX_ENTRY == 0 && idx_header_matches(e) {
                 let raw = read_exact_raw(e.idx_raw, e.idx_end, idx_size - e.idx_end)?
-                if apply_idx_entries(mut e, move raw) {
+                if apply_idx_entries(mut e, move raw)? {
                     e.idx_end = idx_size
                     e.wal_end = wal_size
                     used_idx = true
@@ -983,33 +1009,46 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { E
 }
 
 priv fn init_lanes(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    // Caller holds the shared main lock.
-    let sz = file_size_raw(e.lanes_raw)?
-    let next_slot: u64 = if sz < LANE_HEADER_SIZE {
+    // Caller holds the shared main lock. `e.lanes_raw` currently holds the
+    // `<path>-lanes` header fd; allocate a monotonic lane id and replace it
+    // with the engine's own append-only lane file descriptor.
+    let hdr_raw = e.lanes_raw
+    let sz = file_size_raw(hdr_raw)?
+    let next_id: u64 = if sz < LANE_HEADER_SIZE {
         let h = std.bytes.Bytes.zeroed(LANE_HEADER_SIZE)
         h.put_u64_le(0, LANE_MAGIC)
         h.put_u64_le(8, LANE_VERSION)
-        h.put_u64_le(16, 0)
-        write_at_raw(e.lanes_raw, 0, h.view_of())?
-        truncate_raw(e.lanes_raw, LANE_HEADER_SIZE)?
-        sync_raw(e.lanes_raw)?
-        0u64
+        h.put_u64_le(16, 1)
+        write_at_raw(hdr_raw, 0, h.view_of())?
+        truncate_raw(hdr_raw, LANE_HEADER_SIZE)?
+        sync_raw(hdr_raw)?
+        1u64
     } else {
-        let hb = std.bytes.Bytes.from_vec(read_exact_raw(e.lanes_raw, 0, 24)?)
+        let hb = std.bytes.Bytes.from_vec(read_exact_raw(hdr_raw, 0, 24)?)
         let hv = hb.view_of()
         if get_u64_le(hv, 0) != LANE_MAGIC || get_u64_le(hv, 8) != LANE_VERSION {
             fail Error.Corrupt
         }
         get_u64_le(hv, 16)
     }
-    let slot = next_slot
+    let lid: u64 = if next_id == 0 { 1u64 } else { next_id }
     let nh = std.bytes.Bytes.zeroed(LANE_HEADER_SIZE)
     nh.put_u64_le(0, LANE_MAGIC)
     nh.put_u64_le(8, LANE_VERSION)
-    nh.put_u64_le(16, next_slot + 1)
-    write_at_raw(e.lanes_raw, 0, nh.view_of())?
-    sync_raw(e.lanes_raw)?
-    e.lane_base = LANE_HEADER_SIZE + slot * LANE_SLOT_SIZE
+    nh.put_u64_le(16, lid + 1)
+    write_at_raw(hdr_raw, 0, nh.view_of())?
+    sync_raw(hdr_raw)?
+    let lp: str = "${e.path}-lane-${lid}"
+    let own: i32 = try {
+        open_file_raw(lp, .ReadWriteCreate)?
+    } catch { err => {
+        std.sys.close_quiet(std.os.from_raw(hdr_raw))
+        fail err
+    } }
+    std.sys.close_quiet(std.os.from_raw(hdr_raw))
+    truncate_raw(own, 0)?
+    e.lanes_raw = own
+    e.lane_id = lid
     e.lane_cursor = 0
 }
 
@@ -1151,8 +1190,10 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         idx_end: WAL_IDX_HEADER,
         alloc_raw,
         lanes_raw,
-        lane_base: 0,
+        lane_id: 0,
         lane_cursor: 0,
+        lane_fds: Map.new(),
+        path: path.clone(),
         shm_raw,
         shm_ptr: 0,
         shared,
@@ -1223,6 +1264,9 @@ pub fn Engine.close_in_place(mut e: Engine) needs { std.sys.Fs, ShmLockSys } {
     std.sys.close_quiet(std.os.from_raw(e.sum_raw))
     if e.shared {
         if e.shm_ptr != 0 { let _ = ShmLockSys.unmap(e.shm_ptr, SHM_FILE_SIZE) }
+        let lfds: Vec<i32> = e.lane_fds.values()
+        for fd in lfds { std.sys.close_quiet(std.os.from_raw(fd)) }
+        e.lane_fds.clear()
         std.sys.close_quiet(std.os.from_raw(e.lock_raw))
         std.sys.close_quiet(std.os.from_raw(e.snaps_raw))
         std.sys.close_quiet(std.os.from_raw(e.idx_raw))
@@ -1238,9 +1282,44 @@ pub fn Engine.close_in_place(mut e: Engine) needs { std.sys.Fs, ShmLockSys } {
     e.idx_raw = -1
     e.alloc_raw = -1
     e.lanes_raw = -1
+    e.lane_id = 0
     e.shm_raw = -1
     e.shm_ptr = 0
     e.poisoned = true
+}
+
+/// Best-effort removal of all per-engine lane files referenced by the
+/// `<path>-lanes` header (used by CLI/bench/restore temp cleanup).
+pub fn cleanup_lane_files(path: str) needs { std.sys.Fs } {
+    let hdr = try {
+        std.sys.Fs.read_regular_bounded("$path-lanes", 64)?
+    } catch { std.sys.IoError { .. } => return }
+    let v = hdr.view_of()
+    if v.len() < 24 { return }
+    let next: u64 = v[16].to_u64()
+        | (v[17].to_u64() << 8)
+        | (v[18].to_u64() << 16)
+        | (v[19].to_u64() << 24)
+        | (v[20].to_u64() << 32)
+        | (v[21].to_u64() << 40)
+        | (v[22].to_u64() << 48)
+        | (v[23].to_u64() << 56)
+    if next == 0 || next > 1_000_000 { return }
+    let id: u64 = 1
+    while id < next {
+        let lp: str = "$path-lane-${id}"
+        let exists: bool = try {
+            std.sys.Fs.exists(lp)?
+        } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let done: bool = try {
+                std.sys.Fs.remove(lp)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            let _ = done
+        }
+        id += 1
+    }
 }
 
 /// Closes all descriptors. Any open transactions must be finished first.
@@ -1568,7 +1647,7 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
 /// synced to this engine's lane slot. The WAL gets compact kind-3 references
 /// and the commit record only, shrinking the globally serialized critical
 /// section to metadata. Caller holds `<path>-lock` and refreshed `e`.
-priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, new_pages: u64) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, new_pages: u64) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
     if resolved is .Conflict { return .Conflict }
     if resolved is .Merged && dirty_pages.len() > 0 {
@@ -1592,10 +1671,10 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     }
     let txid: u64 = e.last_txid + 1
     let start: u64 = e.wal_end
-    let per_page: u64 = RECORD_HEADER_SIZE + 8
+    let per_page: u64 = RECORD_HEADER_SIZE + 16
     let batch = std.bytes.Bytes.with_capacity(dirty_pages.len() * per_page + RECORD_HEADER_SIZE)
     for i in 0..dirty_pages.len() {
-        append_lane_record(mut batch, txid, dirty_pages[i], offsets[i])
+        append_lane_record(mut batch, txid, dirty_pages[i], lane_id, offsets[i])
     }
     append_commit_record(mut batch, txid, new_pages)
     let publish: Option<Error> = try {
@@ -1612,7 +1691,7 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         .None => {},
     }
     let idx_res: Result<(), Error> = try {
-        idx_append_lane_tx(e, txid, dirty_pages, offsets, new_pages)?
+        idx_append_lane_tx(e, txid, dirty_pages, offsets, lane_id, new_pages)?
         .Ok(())
     } catch { err => .Err(err) }
     match idx_res {
@@ -1623,7 +1702,7 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         },
     }
     for i in 0..dirty_pages.len() {
-        add_version(mut e.versions, dirty_pages[i], Version { txid, offset: offsets[i], lane: true })
+        add_version(mut e.versions, dirty_pages[i], Version { txid, offset: offsets[i], lane_id })
     }
     e.sizes.push(SizeMark { txid, pages: new_pages })
     e.last_txid = txid
@@ -1687,7 +1766,7 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
         }
     }
     for i in 0..dirty_pages.len() {
-        add_version(mut e.versions, dirty_pages[i], Version { txid, offset: offsets[i], lane: false })
+        add_version(mut e.versions, dirty_pages[i], Version { txid, offset: offsets[i], lane_id: 0 })
     }
     e.sizes.push(SizeMark { txid, pages: new_pages })
     e.last_txid = txid
@@ -1711,9 +1790,6 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let dirty_pages: Vec<u64> = tx.dirty.keys()
         let page_bytes: u64 = dirty_pages.len() * PAGE_SIZE
         let lane_start = e.lane_cursor
-        if lane_start + page_bytes > LANE_SLOT_SIZE {
-            fail Error.Sql { msg: "lane slot full; checkpoint required" }
-        }
         if page_bytes > 0 {
             let stage = std.bytes.Bytes.with_capacity(page_bytes)
             for i in 0..dirty_pages.len() {
@@ -1723,7 +1799,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
                 }
             }
             let staged: Option<Error> = try {
-                write_at_raw(e.lanes_raw, e.lane_base + lane_start, stage.view_of())?
+                write_at_raw(e.lanes_raw, lane_start, stage.view_of())?
                 sync_raw(e.lanes_raw)?
                 .None
             } catch { err => .Some(err) }
@@ -1737,7 +1813,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         }
         let offsets: Vec<u64> = []
         for i in 0..dirty_pages.len() {
-            offsets.push(e.lane_base + lane_start + i * PAGE_SIZE)
+            offsets.push(lane_start + i * PAGE_SIZE)
         }
         shared_lock(e)?
         defer { shared_unlock(e) }
@@ -1760,7 +1836,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             .None => if tx.max_page > e.page_count { tx.max_page } else { e.page_count },
         }
         let outcome: CommitOutcome = try {
-            publish_lane_tx(mut e, move tx, dirty_pages, offsets, new_pages)?
+            publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, new_pages)?
         } catch { err => {
             let _ = snap_release(e, slot, token)
             fail err
@@ -1792,6 +1868,27 @@ pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) needs { std.sys.Fs, ShmL
 // ---------------------------------------------------------------------------
 // Checkpoint.
 // ---------------------------------------------------------------------------
+
+/// Truncates every allocated lane file to zero bytes while preserving the
+/// monotonic `<path>-lanes` header. Caller holds the shared lock and has
+/// verified there are no active snapshots.
+priv fn reset_all_lanes(e: view Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let hfd = open_file_raw("${e.path}-lanes", .Read)?
+    let hb = std.bytes.Bytes.from_vec(read_exact_raw(hfd, 0, 24)?)
+    std.sys.close_quiet(std.os.from_raw(hfd))
+    let hv = hb.view_of()
+    if get_u64_le(hv, 0) != LANE_MAGIC || get_u64_le(hv, 8) != LANE_VERSION { fail Error.Corrupt }
+    let next = get_u64_le(hv, 16)
+    let id: u64 = 1
+    while id < next {
+        let lp: str = "${e.path}-lane-${id}"
+        let fd = open_file_raw(lp, .ReadWriteCreate)?
+        truncate_raw(fd, 0)?
+        std.sys.close_quiet(std.os.from_raw(fd))
+        id += 1
+    }
+    truncate_raw(e.lanes_raw, 0)?
+}
 
 /// Materializes the latest committed state into the main file and resets the
 /// WAL. Caller has already verified that no snapshot needs the current WAL.
@@ -1833,9 +1930,10 @@ priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs
         let aw = std.bytes.Bytes.zeroed(8)
         aw.put_u64_le(0, target_pages)
         write_at_raw(e.alloc_raw, 0, aw.view_of())?
-        // Old lane data is unreferenced after the WAL reset; keep the header
-        // (monotonic slot ids) and drop the payload area.
-        truncate_raw(e.lanes_raw, LANE_HEADER_SIZE)?
+        // Old lane data is unreferenced after the WAL reset; truncate all
+        // lane files but keep the monotonic id header so files are never reused
+        // while another idle Engine still holds an fd for its own lane.
+        reset_all_lanes(e)?
         e.lane_cursor = 0
     }
     .Done { txid: target, pages: target_pages }

@@ -135,6 +135,7 @@ priv fn run_repl(move db: Db) -> u8 needs { std.sys.Fs, std.sys.Stdio, ShmLockSy
 }
 
 priv fn remove_bench_files(path: str) -> () needs { std.sys.Fs, ShmLockSys } fails { std.sys.IoError } {
+    cleanup_lane_files(path)
     let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum", "$path-idx", "$path-alloc", "$path-lanes", "$path-shm"]
     for f in files {
         if std.sys.Fs.exists(f)? {

@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **93 tests passing**. All benchmark databases are temporary and
+findings**, **94 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -551,6 +551,22 @@ temporary DB first (checkpoints it, swaps main+sum after closing the old
 engine, cleans target WAL/idx/alloc, reopens shared/non-shared mode), so an
 invalid restore script leaves the live database untouched; shared reopen also
 rejects checkpointed main-page checksum corruption.
+
+### M4zm: per-engine dynamic lane files (no fixed 16 MiB cap)
+
+Each open shared Engine now appends to its own `<path>-lane-<id>` file (id from the monotonic `<path>-lanes` header); `LANE_SLOT_SIZE`/16 MiB lifetime cap is gone and concurrent lane fsyncs target separate files. `KIND_LANE` payload + kind-3 index entries carry `(lane_id, offset)`; readers cache other lane fds; checkpoint truncates every lane file to 0 while keeping ids monotonic.
+
+`--bench-writers 16 4500` (72,000 tx; ~18 MiB staged per worker, beyond the old 16 MiB limit): disjoint **39,565 tx/s**, ranges **42,959**, hot **37,632**, 0 conflicts, 0 failures. `--bench-scaling 300`: 1w 48.2k, 2w 56.6k (117%), 4w 59.8k (123%), 8w 47.8k (99%), 16w 37.5k (77%). Profile 16×300: 38.6k tx/s; begin 62 µs (21%), exec 28 µs (9%), commit 196 µs (68%).
+
+Paired 16×1000 (`examples/compare_sqlite3.py`):
+
+| phase | Sqlite++ tx/s | SQLite3 tx/s | ratio | Sqlite++ conflicts | SQLite3 busy |
+|---|---:|---:|---:|---:|---:|
+| disjoint | 38,903 | 28,658 | 1.36× | 0 | 206,961 |
+| ranges | 41,898 | 25,839 | 1.62× | 0 | 256,755 |
+| hot | 37,089 | 25,100 | 1.48× | 0 | 270,059 |
+
+Caveats: lane files grow until a quiescent checkpoint (no quota/auto-checkpoint yet); begin+commit still take one global metadata lock each; tmpfs single samples; `-shm` falls back to flock on virtual filesystems.
 
 ### M4zl: lane-staged commits + process-shared futex lock
 

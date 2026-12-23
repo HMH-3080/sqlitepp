@@ -396,6 +396,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLoc
     let tmp_sum: str = "${tmp_path}-sum"
     let dst_sum: str = "${open_path}-sum"
     Engine.close_in_place(mut db.engine)
+    cleanup_lane_files(open_path)
     let remove_sides: Vec<str> = ["${open_path}-wal", "${open_path}-idx", "${open_path}-alloc", "${open_path}-lanes", "${open_path}-shm"]
     for f in remove_sides {
         try {

@@ -574,3 +574,50 @@ test "shared engines: torn WAL tail and torn WAL header recover from main and co
         Engine.close(move e4)
     }
 }
+
+test "shared lanes grow beyond 16MiB per engine and checkpoint resets lane files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-lanegrow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+
+        let page = t_page(77)
+        let i: u64 = 0
+        while i < 4300 {
+            let tx = e.begin_write(.Snapshot)?
+            tx.write(1, page.view_of())?
+            match e.commit(move tx)? {
+                .Committed { txid } => assert txid == i + 1,
+                .Conflict => assert false,
+            }
+            i += 1
+        }
+        let lane_path = "$path-lane-1"
+        let grown = std.sys.Fs.stat(lane_path)?.len
+        assert grown > 16 * 1024 * 1024
+
+        let r = e.begin_read()?
+        assert r.read(e, 1)? == page
+        e.end_read(move r)
+
+        match e.checkpoint()? {
+            .Done { txid, .. } => assert txid == 4300,
+            .Busy => assert false,
+        }
+        assert std.sys.Fs.stat(lane_path)?.len == 0
+
+        // Continue committing after checkpoint: lane cursor resets and reuses
+        // the same lane file without any fixed 16MiB cap.
+        let tx2 = e.begin_write(.Snapshot)?
+        tx2.write(1, page.view_of())?
+        match e.commit(move tx2)? {
+            .Committed { txid } => assert txid == 4301,
+            .Conflict => assert false,
+        }
+        let r2 = e.begin_read()?
+        assert r2.read(e, 1)? == page
+        e.end_read(move r2)
+    }
+}

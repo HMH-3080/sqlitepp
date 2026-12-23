@@ -65,7 +65,7 @@ priv struct RecordHead {
 priv struct Version {
     txid: u64
     offset: u64
-    lane: bool
+    lane_id: u64
 }
 
 @derive(Copy)
@@ -78,7 +78,7 @@ priv struct SizeMark {
 priv struct PendingPage {
     page: u64
     offset: u64
-    lane: bool
+    lane_id: u64
 }
 
 priv fn get_u32_le(b: [u8], at: u64) -> u32 {
@@ -142,9 +142,10 @@ priv fn append_page_record(mut out: std.bytes.Bytes, txid: u64, page_no: u64, pa
     append_record(mut out, KIND_PAGE, txid, page_no, payload)
 }
 
-priv fn append_lane_record(mut out: std.bytes.Bytes, txid: u64, page_no: u64, lane_offset: u64) {
-    let payload = std.bytes.Bytes.zeroed(8)
-    payload.put_u64_le(0, lane_offset)
+priv fn append_lane_record(mut out: std.bytes.Bytes, txid: u64, page_no: u64, lane_id: u64, lane_offset: u64) {
+    let payload = std.bytes.Bytes.zeroed(16)
+    payload.put_u64_le(0, lane_id)
+    payload.put_u64_le(8, lane_offset)
     append_record(mut out, KIND_LANE, txid, page_no, payload.view_of())
 }
 
