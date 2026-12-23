@@ -7,6 +7,56 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 
 **Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, per-transaction page cache, prepared statements with `?` bind parameters, header-only buffered incremental WAL refresh, compact shared WAL-index sidecar (`<path>-idx`), process-shared futex spin/futex lock (`<path>-shm`) + per-writer lane-staged shared commits (`<path>-lanes`) + snapshot-registry lock removal, in-place SQL `UPDATE`, Snapshot row-level leaf merge, built-in `sqlpp --bench` single-process benchmark, cross-process `sqlpp --bench-writers [WORKERS] [TXNS]` + `sqlpp --bench-scaling [TXNS]` + realistic read-modify-write `sqlpp --bench-app [WORKERS] [TXNS] [THINK_US]` benchmarks and step-by-step examples, secondary indexes (`CREATE [UNIQUE] INDEX`, TEXT ranges, composite tuple indexes), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... FROM ... [INNER|LEFT|CROSS] JOIN ... ON ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT/OFFSET` with table qualifiers/aliases, derived tables, `IN`/`EXISTS` subqueries, aggregates/`DISTINCT`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. Reliability is exercised with a `pkg/verify` model check of the optimistic commit/snapshot/checkpoint protocol, crash-injection tests over `std.sys.MemFs`, `std.sim.SimFs` IO-fault injection (EIO/ENOSPC/short writes/sub-sector tears/EINTR/read+meta faults), a per-page main-file checksum sidecar, directory fsync on open, a poisoned-handle state after ambiguous IO failures, and stale-snapshot-slot reclamation for crashed processes. No RIGHT/FULL joins, views or correlated subqueries yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap, and [BENCHMARKS.md](BENCHMARKS.md) for full benchmark methodology, raw results and the SQLite3 comparison.
 
+## Performance highlights — multi-writer vs SQLite3 WAL
+
+Latest paired benchmark run on the same machine (Linux, 12 logical cores, 13 GiB RAM, temp files on `/tmp` tmpfs; single sample, full methodology and history in [BENCHMARKS.md](BENCHMARKS.md)):
+
+### 1) 16 workers × 2000 short explicit transactions
+
+| phase | Sqlite++ | SQLite3 WAL | Sqlite++ ratio | Sqlite++ conflicts | SQLite3 busy retries |
+|---|---:|---:|---:|---:|---:|
+| disjoint (worker-owned tables) | **39,279 tx/s** | 26,220 tx/s | **1.50×** | 0 | 466,139 |
+| ranges (disjoint rows in shared table) | **42,118 tx/s** | 24,738 tx/s | **1.70×** | 0 | 531,797 |
+| hot leaf (different rows, same page) | **33,043 tx/s** | 23,118 tx/s | **1.43×** | 0 | 641,965 |
+
+### 2) Realistic read-modify-write app (`BEGIN → SELECT → 2 ms think → UPDATE → COMMIT`)
+
+8 worker processes × 50 transactions, exact lost-update verification:
+
+| metric | Sqlite++ | SQLite3 WAL (`BEGIN IMMEDIATE`) | Ratio |
+|---|---:|---:|---:|
+| throughput | **3,593 tx/s** | 294 tx/s | **12.22×** |
+| average transaction latency | **2.18 ms** | 13.40 ms | **6.15× lower** |
+| max transaction latency | **2.46 ms** | 1.23 s | ~500× lower |
+| conflicts / retries | 0 | 0 | — |
+
+SQLite3's single writer lock is held for the whole `BEGIN IMMEDIATE` transaction (including application think time), so writers serialize. Sqlite++ runs snapshot transactions optimistically and merges disjoint-row leaf updates at commit.
+
+### 3) Heavy batched writes — 16 workers × 300 tx × 32 rows/tx
+
+| phase | Sqlite++ | SQLite3 WAL | Sqlite++ ratio | Sqlite++ conflicts | SQLite3 busy retries |
+|---|---:|---:|---:|---:|---:|
+| `batch_tables` (update worker's table rows) | **29,268 tx/s** (936,591 row-writes/s) | 24,980 tx/s | **1.17×** | 0 | 72,638 |
+| `batch_shared` (worker's range in shared table) | **24,505 tx/s** (784,189 row-writes/s) | 20,309 tx/s | **1.21×** | 0 | 110,906 |
+| `batch_insert` (32 new rows/tx) | **7,510 tx/s** (240,323 row-writes/s) | 6,623 tx/s | **1.13×** | 0 | 404,473 |
+
+**Why Sqlite++ can commit concurrently:** SQLite WAL allows one writer at a time per database, so even writers touching independent tables/rows collide on the writer lock (`SQLITE_BUSY` / retries). Sqlite++ uses optimistic snapshot transactions with page-level validation, Snapshot leaf-merge for disjoint inline row updates, per-writer append-only lane staging, a process-shared spin/futex publish lock, group-commit-friendly WAL sync outside the lock, and online incremental checkpoint/GC. In these workloads it commits with **0 optimistic conflicts** while SQLite3 records hundreds of thousands of busy retries.
+
+### Fairness caveats
+
+- Numbers are from `/tmp` **tmpfs**, not a durable SSD/NVMe; real-disk results and their caveats (fsync dominates, small noisy sample) are tracked in [BENCHMARKS.md](BENCHMARKS.md). `SQLPP_BENCH_DIR=/path` runs CLI benchmarks on a real directory.
+- Not apples-to-apples: mature C SQLite3 engine/statement cache vs a Blood prototype; SQLite3 runs `synchronous=FULL`, `wal_autocheckpoint=0`, `busy_timeout=0` with immediate retry; SQLite's "conflicts" are busy lock retries, not Sqlite++ stale-snapshot conflicts.
+- 16 workers on 12 logical cores, includes process spawn/reap, single sample; no median/P99 here. SQLite3 still has far broader SQL compatibility and a mature ecosystem; Sqlite++ is single-node/embedded, not distributed and not SQLite-byte-compatible.
+
+### Reproduce
+
+```sh
+blood build sqlpp.main -o /tmp/sqlpp
+python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
+python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
+```
+
 ## What works today
 
 - Raw page database (`<path>`) plus an append-only WAL v2 (`<path>-wal`); `.backup` copies the `<path>-sum` checksum sidecar and opening a backup validates its pages. Shared mode also keeps a compact auxiliary WAL-index sidecar (`<path>-idx`: header + 48-byte page/commit entries) so refresh reads tiny metadata instead of rescanning WAL headers (falls back/revalidates against WAL on open/checkpoint/corruption).
@@ -25,7 +75,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 
 - `Engine.open_shared(path)` / `Db.open_shared(path)` open the same database from several processes. Sidecars: `<path>-lock` (init/fallback `flock`), `<path>-shm` (process-shared lock word), `<path>-snaps` (1536-byte snapshot-slot registry), `<path>-idx` (compact page/commit index), `<path>-alloc` (shared page-id allocator), `<path>-lanes` (64-byte monotonic lane-id header) plus `<path>-lane-<id>` (one append-only staging file per open shared engine; `-lanes` alone is also created). Commit staging runs concurrently per writer; validation/reference publish/checkpoint serializes briefly under the shared lock; checkpoints truncate all lane files to zero while keeping ids monotonic; CLI/bench/restore cleanup removes all lane files.
 - Every `begin_read`/`begin_write`/`commit` refreshes the in-memory index from the WAL under the lock: new records appended by other processes are scanned and applied; a changed WAL header (`salt`/`base_txid`) means another process checkpointed, so the index is rebuilt from the new base and the main file. Incremental runtime refreshes read only 32-byte WAL record headers (no page payload reads/CRC) while initial open/recovery verifies full page payload CRC-32; `--bench-scaling [TXNS]` reports disjoint throughput for 1/2/4/8/16 workers vs the single-worker baseline.
-- Commits validate against the refreshed index: writers in different processes on disjoint pages both commit; a conflicting writer gets `.Conflict`. If an active transaction in any process blocks a checkpoint, `Engine.checkpoint` returns `.Busy` (shared mode uses a conservative quiescent checkpoint).
+- Commits validate against the refreshed index: writers in different processes on disjoint pages both commit; a conflicting writer gets `.Conflict`. `Engine.checkpoint` runs online/incremental at the oldest active snapshot horizon (materializing main, compacting retained WAL/lane payloads, preserving old generations for old snapshots, then GC later); SimFs/virtual fallback without mmap uses quiescent `.Busy`.
 - Snapshot slots store the owner PID (offset 4); when scanning/registering slots, `Engine` checks `/proc/<pid>` and clears slots left behind by dead processes, so a crashed process no longer blocks checkpoints forever.
 - The CLI uses `Db.open_shared`, so two `sqlpp` processes can write to the same file concurrently (auto-commit retries conflicts). Shared page extensions use a globally unique allocator in `<path>-alloc` (short main-lock reservation; gaps on abort rather than page-id collisions); checkpoint resets it to the compacted page count.
 
