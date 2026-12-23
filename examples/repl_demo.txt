@@ -1,0 +1,16 @@
+CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT, tag TEXT);
+CREATE INDEX idx_notes_tag ON notes (tag);
+INSERT INTO notes VALUES (1, 'first', 'hello', 'work'), (2, 'second', 'world', 'home'), (3, 'third', 'again', 'work');
+BEGIN;
+UPDATE notes SET title = 'first edited' WHERE id = 1;
+COMMIT;
+.tables
+.schema
+SELECT id, title FROM notes WHERE tag >= 'home' AND tag <= 'work' ORDER BY id;
+.dump demo_dump.sql
+.backup demo_backup.db
+.checkpoint
+.restore demo_backup.db
+.tables
+SELECT COUNT(*) AS total FROM notes;
+.quit

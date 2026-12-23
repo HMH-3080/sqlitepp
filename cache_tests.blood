@@ -1,0 +1,75 @@
+/// Tests for the per-transaction FIFO page cache and the benchmark entry point.
+namespace sqlpp
+
+priv fn cache_page(tag: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    b.set(0, tag)
+    b.into_vec()
+}
+
+test "WriteTx page cache hits, dirty precedence and bounded eviction" {
+    provide { std.sys.MemFs } {
+        let e = Engine.open("/cache.db")?
+        let seed = e.begin_write(.Snapshot)?
+        let i: u64 = 1
+        while i <= 140 {
+            let p = cache_page(1)
+            seed.write(i, p.view_of())?
+            i += 1
+        }
+        match e.commit(move seed)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+
+        let tx = e.begin_write(.Snapshot)?
+        let a = tx.read(e, 1)?
+        let b = tx.read(e, 1)?
+        assert a == b
+        assert WriteTx.cache_hits(tx) == 1
+        assert WriteTx.cache_misses(tx) == 1
+        assert WriteTx.cache_len(tx) == 1
+
+        // Buffered writes bypass the cache and stay visible.
+        let dirty = cache_page(77)
+        tx.write(1, dirty.view_of())?
+        let got_dirty = tx.read(e, 1)?
+        assert got_dirty == dirty
+        assert WriteTx.cache_hits(tx) == 1
+
+        // Read 140 snapshot pages; cached old page 1 is evicted along the way.
+        let j: u64 = 1
+        while j <= 140 {
+            let _ = tx.read(e, j)?
+            j += 1
+        }
+        assert WriteTx.cache_len(tx) == PAGE_CACHE_PAGES
+        assert WriteTx.cache_len(tx) == 128
+        let hits_before = WriteTx.cache_hits(tx)
+        let _ = tx.read(e, 140)?
+        assert WriteTx.cache_hits(tx) == hits_before + 1
+        // Page 3 was evicted by the FIFO fill; reading it misses and evicts again.
+        let misses_before = WriteTx.cache_misses(tx)
+        let _ = tx.read(e, 3)?
+        assert WriteTx.cache_misses(tx) == misses_before + 1
+        assert WriteTx.cache_len(tx) == PAGE_CACHE_PAGES
+        e.rollback(move tx)
+        Engine.close(move e)
+    }
+}
+
+test "benchmark report runs a small workload over MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let report = benchmark_report("/bench.db", 20)?
+        assert report.contains("bulk_insert")
+        assert report.contains("ipk_point_select")
+        assert report.contains("text_index_equality")
+        assert report.contains("text_index_range")
+        assert report.contains("composite_index_equality")
+        assert report.contains("auto_commit_update")
+        assert report.contains("join_group_aggregate")
+        assert report.contains("subquery_derived_aggregate")
+        assert report.contains("delete_range")
+        assert report.contains("vacuum")
+    }
+}

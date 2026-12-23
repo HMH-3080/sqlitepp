@@ -1,0 +1,43 @@
+# First real experiment (non-production)
+
+Build the CLI first:
+
+```sh
+blood build sqlpp.main -o sqlpp
+```
+
+## 1) Script walkthrough
+
+```sh
+rm -f demo.db demo.db-*
+./sqlpp demo.db < examples/demo.sql
+```
+
+The script creates constrained tables, bulk inserts, builds single/composite/unique indexes,
+moves an `INTEGER PRIMARY KEY`, runs LEFT JOIN + GROUP BY + ORDER BY, TEXT index ranges,
+composite equality, a derived-table join, an IN subquery, UPDATE/DELETE and VACUUM.
+
+## 2) Interactive REPL walkthrough (dump / backup / restore)
+
+```sh
+rm -f notes.db notes.db-* demo_dump.sql demo_backup.db
+./sqlpp --repl notes.db < examples/repl_demo.txt
+```
+
+The script uses SQL inside the REPL, then `.tables`, `.schema`, `.dump`, `.backup`,
+`.checkpoint`, `.restore` and `.quit`. In a terminal just run `./sqlpp notes.db` and copy the
+SQL/dot lines interactively.
+
+## 3) Built-in benchmark
+
+```sh
+./sqlpp --bench
+```
+
+It runs a fresh temporary database through bulk insert, IPK point selects, TEXT index equality and
+ranges, composite equality, auto-commit updates, JOIN/GROUP BY aggregates, a subquery/derived
+aggregate and DELETE/VACUUM, printing `ops in us (ops/s)` per stage.
+
+Expect this to be a small single-process prototype measurement, not a SQLite parity benchmark.
+Good next experiments: run the same workload with 1k-10k rows, try two CLI writers on different
+tables, and inspect `VACUUM`/`.checkpoint` sizes.

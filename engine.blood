@@ -23,6 +23,8 @@ namespace sqlpp
 priv const SNAP_SLOTS: u64 = 64
 priv const SNAP_SLOT_SIZE: u64 = 24
 priv const SNAP_FILE_SIZE: u64 = SNAP_SLOTS * SNAP_SLOT_SIZE
+/// Per-transaction FIFO page cache capacity (snapshot pages, writes bypass it).
+pub const PAGE_CACHE_PAGES: u64 = 128
 
 @derive(Copy, Eq)
 pub enum Isolation {
@@ -63,6 +65,9 @@ pub struct WriteTx {
     priv reads: Set<u64>
     priv snap_slot: u64
     priv snap_token: u64
+    priv cache: Map<u64, Vec<u8>>
+    priv cache_hits: u64
+    priv cache_misses: u64
     /// Optional final page count requested via `WriteTx.set_page_count`
     /// (VACUUM compaction). Ignored when `.None`, in which case the page count
     /// only grows.
@@ -731,6 +736,9 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             reads: Set.new(),
             snap_slot: slot,
             snap_token: token,
+            cache: Map.new(),
+            cache_hits: 0,
+            cache_misses: 0,
             trim_pages: .None,
         }
     }
@@ -746,6 +754,9 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
         reads: Set.new(),
         snap_slot: 0,
         snap_token: 0,
+        cache: Map.new(),
+        cache_hits: 0,
+        cache_misses: 0,
         trim_pages: .None,
     }
 }
@@ -798,8 +809,35 @@ pub fn WriteTx.read(mut tx: WriteTx, e: view Engine, page: u64) -> Vec<u8> needs
         .Some(data) => return data,
         .None => {},
     }
-    Engine.read_page(e, tx.snapshot, page)?
+    match tx.cache.get_cloned(page) {
+        .Some(data) => {
+            tx.cache_hits += 1
+            return data
+        },
+        .None => {},
+    }
+    tx.cache_misses += 1
+    let data = Engine.read_page(e, tx.snapshot, page)?
+    if tx.cache.len() >= PAGE_CACHE_PAGES {
+        let keys = tx.cache.keys_view()
+        if keys.len() > 0 {
+            let oldest = keys[0]
+            let evicted = tx.cache.shift_remove(oldest)
+            let _ = evicted
+        }
+    }
+    tx.cache.insert(page, data.clone())
+    data
 }
+
+/// Number of reads served from this transaction's page cache.
+pub fn WriteTx.cache_hits(tx: WriteTx) -> u64 { tx.cache_hits }
+
+/// Number of snapshot page reads that missed this transaction's page cache.
+pub fn WriteTx.cache_misses(tx: WriteTx) -> u64 { tx.cache_misses }
+
+/// Current number of cached snapshot pages.
+pub fn WriteTx.cache_len(tx: WriteTx) -> u64 { tx.cache.len() }
 
 // ---------------------------------------------------------------------------
 // Commit validation and publishing.

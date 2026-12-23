@@ -134,15 +134,43 @@ priv fn run_repl(move db: Db) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn remove_bench_files(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps"]
+    for f in files {
+        if std.sys.Fs.exists(f)? {
+            std.sys.Fs.remove(f)?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() < 1 {
-        std.sys.Stdio.eprintln("usage: sqlpp <db-path> [sql] | sqlpp --repl <db-path>")
+        std.sys.Stdio.eprintln("usage: sqlpp <db-path> [sql] | sqlpp --repl <db-path> | sqlpp --bench")
         return 1
     }
     if args[0] == "--help" || args[0] == "-h" {
-        std.sys.Stdio.write_out("usage: sqlpp <db-path> [sql]\n       sqlpp --repl <db-path>\n\nInteractive dot commands:\n  .help  .tables  .schema [TABLE]  .dump [FILE]\n  .backup FILE  .restore FILE  .checkpoint  .quit/.exit\n")?
+        std.sys.Stdio.write_out("usage: sqlpp <db-path> [sql]\n       sqlpp --repl <db-path>\n       sqlpp --bench\n\nInteractive dot commands:\n  .help  .tables  .schema [TABLE]  .dump [FILE]\n  .backup FILE  .restore FILE  .checkpoint  .quit/.exit\n")?
         return 0
+    }
+    if args[0] == "--bench" {
+        let pid = std.os.current_pid()
+        let bench_path = "/tmp/sqlpp-bench-${pid}.db"
+        remove_bench_files(bench_path)?
+        let res: Result<str, Error> = try {
+            .Ok(run_benchmark(bench_path)?)
+        } catch { err => .Err(err) }
+        remove_bench_files(bench_path)?
+        match res {
+            .Ok(report) => {
+                std.sys.Stdio.write_out(report)?
+                return 0
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln(Error.message(err))
+                return 1
+            },
+        }
     }
     let force_repl = false
     let db_path: str = ""

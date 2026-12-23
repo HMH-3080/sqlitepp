@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, secondary indexes (`CREATE [UNIQUE] INDEX`, TEXT ranges, composite tuple indexes), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... FROM ... [INNER|LEFT|CROSS] JOIN ... ON ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT/OFFSET` with table qualifiers/aliases, derived tables, `IN`/`EXISTS` subqueries, aggregates/`DISTINCT`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. Reliability is exercised with a `pkg/verify` model check of the optimistic commit/snapshot/checkpoint protocol, crash-injection tests over `std.sys.MemFs`, `std.sim.SimFs` IO-fault injection (EIO/ENOSPC/short writes), directory fsync on open, a poisoned-handle state after ambiguous IO failures, and stale-snapshot-slot reclamation for crashed processes. No RIGHT/FULL joins, views or correlated subqueries yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
+**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, per-transaction page cache, built-in `sqlpp --bench` benchmark and step-by-step examples, secondary indexes (`CREATE [UNIQUE] INDEX`, TEXT ranges, composite tuple indexes), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... FROM ... [INNER|LEFT|CROSS] JOIN ... ON ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT/OFFSET` with table qualifiers/aliases, derived tables, `IN`/`EXISTS` subqueries, aggregates/`DISTINCT`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. Reliability is exercised with a `pkg/verify` model check of the optimistic commit/snapshot/checkpoint protocol, crash-injection tests over `std.sys.MemFs`, `std.sim.SimFs` IO-fault injection (EIO/ENOSPC/short writes), directory fsync on open, a poisoned-handle state after ambiguous IO failures, and stale-snapshot-slot reclamation for crashed processes. No RIGHT/FULL joins, views or correlated subqueries yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
 
 ## What works today
 
@@ -26,6 +26,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 
 ### SQL layer
 
+- Per-transaction FIFO snapshot page cache (`PAGE_CACHE_PAGES = 128`) in `WriteTx.read`: dirty pages win, then cached snapshot pages, then `Engine.read_page`; counters via `WriteTx.cache_hits`/`cache_misses`/`cache_len`. Direct `ReadTx`/`Engine.read_page` calls are uncached.
 - `Db.open(path)` wraps the engine. `Db.exec(sql)` parses and runs one statement; outside a session transaction it auto-commits (writes retry optimistic conflicts up to 16 times; SELECT uses a snapshot).
 - SQL session transactions: `BEGIN` / `BEGIN TRANSACTION` starts a transaction stored on `Db`; subsequent `Db.exec`/`exec_script`/CLI statements run inside it (own writes visible to their SELECTs), `COMMIT` publishes it and `ROLLBACK` discards it. Nested `BEGIN` and `COMMIT`/`ROLLBACK` with no active transaction fail with `Error.Sql`; a conflict at `COMMIT` returns `Error.Sql` and clears the session; `Db.close` rolls back any active session transaction.
 - Explicit API transactions remain separate: `Db.begin_tx(mode)` → `SqlTx.exec(db, sql)` → `Db.commit_tx` (`.Committed`/`.Conflict`) or `Db.rollback_tx`; transaction-control keywords are rejected inside `SqlTx.exec`.
@@ -63,7 +64,8 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `btree.blood` | Ordered B+tree: leaf/internal encoding, inline/overflow entry storage, insert/put/splits, delete/merge, freelist allocation, bulk build, get/scan/collect, max key |
 | `sql.blood` | Lexer, parser and AST for the SQL subset (WHERE expression tree, ORDER BY/LIMIT) |
 | `db.blood` | `Db`, `SqlTx`, execution, WHERE tri-state evaluator, sorting/limit, auto-commit retry, scripts, TSV formatting |
-| `main.blood` | CLI entry (`sqlpp.main`): SQL argument/script mode, interactive REPL with dot commands, TSV rows |
+| `main.blood` | CLI entry (`sqlpp.main`): SQL argument/script mode, interactive REPL with dot commands, `--bench`, TSV rows |
+| `bench.blood` | Built-in benchmark workload and report (`benchmark_report`, `run_benchmark`) |
 | `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery, explicit page-count shrink |
 | `storage_tests.blood` | Row/page/catalog/free-page codecs |
 | `btree_tests.blood` | B+tree ordering, lookups, duplicates, splits, overflow chains, delete/merge, freelist reuse, bulk build, persistence |
@@ -72,6 +74,8 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `cli_tests.blood` | Dot commands: tables/schema/dump SQL, binary backup and SQL/binary restore, checkpoints, transaction guards |
 | `crash_tests.blood` | MemFs crash injection: WAL append truncation phases, partial checkpoint, stale WAL tail, torn header |
 | `model_tests.blood` | `pkg/verify` model of optimistic commits/snapshots/checkpoint with mutant proofs |
+| `cache_tests.blood` | WriteTx page cache hits/dirty/eviction tests and small benchmark report test |
+| `examples/` | `demo.sql`, `repl_demo.txt`, step-by-step first experiment README |
 | `fault_tests.blood` | SimFs fault injection: directory fsync crash seeds, EIO commit/checkpoint sweeps, ENOSPC/short writes, poisoned-handle recovery |
 
 ## CLI
@@ -98,8 +102,22 @@ Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): p
 | `.restore FILE` | rejects an active transaction; accepts either a SQL dump or a binary `.backup` (detected by the `CAT6` catalog magic), drops existing tables, then executes the recovered SQL script |
 | `.checkpoint` | checkpoints the WAL and prints `checkpoint done`/`checkpoint busy` |
 | `.quit` / `.exit` | leave the shell (uncommitted SQL transaction is rolled back on close) |
+| `--bench` | run the built-in benchmark on a fresh temp DB in `/tmp` and print `stage: ops in us (ops/s)` lines; the temp DB and sidecars are removed afterwards |
 
 `--help` prints usage and the dot-command summary.
+
+### Try it: first experiment and benchmark
+
+See [`examples/README.md`](examples/README.md) for a step-by-step walkthrough. Quick version:
+
+```sh
+blood build sqlpp.main -o sqlpp
+./sqlpp demo.db < examples/demo.sql                 # script: DDL/indexes/join/aggregate/subquery/VACUUM
+./sqlpp --repl notes.db < examples/repl_demo.txt    # REPL: SQL + .tables/.schema/.dump/.backup/.restore/.checkpoint
+./sqlpp --bench                                     # timed CRUD/index/join/aggregate/VACUUM workload
+```
+
+The `--bench` stages are bulk insert (explicit tx), IPK point selects, TEXT index equality/range, composite index equality, auto-commit updates, JOIN+GROUP BY aggregate, subquery+derived aggregate, range delete and VACUUM.
 
 ## Run the checks
 

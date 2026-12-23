@@ -1,0 +1,191 @@
+/// Built-in benchmark workload for the CLI (`sqlpp --bench`): CRUD, IPK and
+/// secondary index lookups/ranges, composite equality, joins, aggregates and
+/// vacuum over a fresh database, reporting integer microsecond timings.
+namespace sqlpp
+
+priv fn bench_now() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn bench_line(mut out: str, name: str, count: u64, elapsed_ns: u64) {
+    out.push(name)
+    out.push(": ")
+    std.text.push_u64(mut out, count)
+    out.push(" ops in ")
+    std.text.push_u64(mut out, elapsed_ns / 1000)
+    out.push(" us (")
+    let ops = if elapsed_ns == 0 { 0 } else { count * 1_000_000_000 / elapsed_ns }
+    std.text.push_u64(mut out, ops)
+    out.push(" ops/s)\n")
+}
+
+priv fn bench_expect_changed(res: ExecResult) fails { Error } {
+    match res {
+        .Changed { .. } => {},
+        .Rows { .. } => fail Error.Sql { msg: "bench expected write result" },
+    }
+}
+
+priv fn bench_expect_rows(move res: ExecResult) fails { Error } {
+    match move res {
+        .Rows { columns: _, rows } => {
+            if rows.len() == 0 { fail Error.Sql { msg: "bench expected rows" } }
+        },
+        .Changed { .. } => fail Error.Sql { msg: "bench expected rows" },
+    }
+}
+
+priv fn bench_run(mut db: Db, rows_input: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let out: str = ""
+    let rows: u64 = if rows_input < 20 { 20 } else { rows_input }
+    let groups: u64 = 10
+
+    // Schema creation (untimed).
+    bench_expect_changed(db.exec("CREATE TABLE bench_groups (id INTEGER PRIMARY KEY, gname TEXT NOT NULL UNIQUE)")?)?
+    let g: u64 = 1
+    while g <= groups {
+        let sql: str = "INSERT INTO bench_groups VALUES (${g}, 'group_${g}')"
+        bench_expect_changed(db.exec(sql)?)?
+        g += 1
+    }
+    bench_expect_changed(db.exec("CREATE TABLE bench_items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, name TEXT NOT NULL, score INTEGER)")?)?
+    bench_expect_changed(db.exec("CREATE INDEX idx_bi_name ON bench_items (name)")?)?
+    bench_expect_changed(db.exec("CREATE INDEX idx_bi_score_grp ON bench_items (score, grp)")?)?
+
+    // Bulk insert.
+    let t0 = bench_now()
+    let tx = db.begin_tx(.Snapshot)?
+    let i: u64 = 1
+    while i <= rows {
+        let grp: u64 = (i % groups) + 1
+        let score: u64 = (i * 7) % 100
+        let sql: str = "INSERT INTO bench_items VALUES (${i}, ${grp}, 'item_${i}', ${score})"
+        bench_expect_changed(tx.exec(db, sql)?)?
+        i += 1
+    }
+    let _ = match db.commit_tx(move tx)? {
+        .Committed { txid: _ } => {},
+        .Conflict => fail Error.Sql { msg: "bench bulk insert conflict" },
+    }
+    let t1 = bench_now()
+    bench_line(mut out, "bulk_insert", rows, t1 - t0)
+
+    // IPK point selects.
+    let n: u64 = if rows > 200 { 200 } else { rows }
+    let t0 = bench_now()
+    let k: u64 = 1
+    while k <= n {
+        let id: u64 = ((k * 13) % rows) + 1
+        let sql: str = "SELECT score FROM bench_items WHERE id = ${id}"
+        bench_expect_rows(db.exec(sql)?)?
+        k += 1
+    }
+    let t1 = bench_now()
+    bench_line(mut out, "ipk_point_select", n, t1 - t0)
+
+    // TEXT index equality point lookups.
+    let t0 = bench_now()
+    let k2: u64 = 1
+    while k2 <= n {
+        let id: u64 = ((k2 * 17) % rows) + 1
+        let sql: str = "SELECT id FROM bench_items WHERE name = 'item_${id}'"
+        bench_expect_rows(db.exec(sql)?)?
+        k2 += 1
+    }
+    let t1 = bench_now()
+    bench_line(mut out, "text_index_equality", n, t1 - t0)
+
+    // TEXT index range scans.
+    let t0 = bench_now()
+    let k3: u64 = 1
+    while k3 <= 50 {
+        let sql: str = "SELECT id FROM bench_items WHERE name >= 'item_10' AND name < 'item_20'"
+        bench_expect_rows(db.exec(sql)?)?
+        k3 += 1
+    }
+    let t1 = bench_now()
+    bench_line(mut out, "text_index_range", 50, t1 - t0)
+
+    // Composite index equality.
+    let t0 = bench_now()
+    let k4: u64 = 1
+    while k4 <= 50 {
+        let id: u64 = ((k4 * 19) % rows) + 1
+        let grp: u64 = (id % groups) + 1
+        let score: u64 = (id * 7) % 100
+        let sql: str = "SELECT id FROM bench_items WHERE score = ${score} AND grp = ${grp}"
+        bench_expect_rows(db.exec(sql)?)?
+        k4 += 1
+    }
+    let t1 = bench_now()
+    bench_line(mut out, "composite_index_equality", 50, t1 - t0)
+
+    // Auto-commit updates.
+    let updates: u64 = if rows > 100 { 100 } else { rows }
+    let t0 = bench_now()
+    let u: u64 = 1
+    while u <= updates {
+        let sql: str = "UPDATE bench_items SET score = ${u % 100} WHERE id = ${u}"
+        bench_expect_changed(db.exec(sql)?)?
+        u += 1
+    }
+    let t1 = bench_now()
+    bench_line(mut out, "auto_commit_update", updates, t1 - t0)
+
+    // Joins + GROUP BY + aggregates.
+    let t0 = bench_now()
+    let j: u64 = 1
+    while j <= 5 {
+        let sql: str = "SELECT g.gname, COUNT(*) AS n, SUM(i.score) AS total FROM bench_items AS i JOIN bench_groups AS g ON i.grp = g.id GROUP BY g.gname ORDER BY g.gname LIMIT 5"
+        bench_expect_rows(db.exec(sql)?)?
+        j += 1
+    }
+    let t1 = bench_now()
+    bench_line(mut out, "join_group_aggregate", 5, t1 - t0)
+
+    // Subquery + derived table query.
+    let t0 = bench_now()
+    let q: u64 = 1
+    while q <= 10 {
+        let sql: str = "SELECT d.grp, d.n FROM (SELECT grp, COUNT(*) AS n FROM bench_items GROUP BY grp) AS d WHERE d.grp IN (SELECT id FROM bench_groups WHERE id <= 3) ORDER BY d.grp"
+        bench_expect_rows(db.exec(sql)?)?
+        q += 1
+    }
+    let t1 = bench_now()
+    bench_line(mut out, "subquery_derived_aggregate", 10, t1 - t0)
+
+    // Delete + VACUUM.
+    let t0 = bench_now()
+    let cut: u64 = rows / 2
+    if cut > 0 {
+        let sql: str = "DELETE FROM bench_items WHERE id > ${cut}"
+        bench_expect_changed(db.exec(sql)?)?
+    }
+    let t1 = bench_now()
+    bench_line(mut out, "delete_range", rows - cut, t1 - t0)
+
+    let t0 = bench_now()
+    bench_expect_changed(db.exec("VACUUM")?)?
+    let t1 = bench_now()
+    bench_line(mut out, "vacuum", 1, t1 - t0)
+    out
+}
+
+/// Runs the built-in benchmark against a fresh database at `path` and returns
+/// a report string. Defaults to 400 rows; callers clean up the database files.
+pub fn run_benchmark(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    benchmark_report(path, 400)?
+}
+
+/// Parameterized benchmark entry point (used by tests with a small row count).
+pub fn benchmark_report(path: str, rows: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = Db.open(path)?
+    let res: Result<str, Error> = try {
+        .Ok(bench_run(mut db, rows)?)
+    } catch { err => .Err(err) }
+    Db.close(move db)
+    match res {
+        .Ok(report) => report,
+        .Err(err) => fail err,
+    }
+}
