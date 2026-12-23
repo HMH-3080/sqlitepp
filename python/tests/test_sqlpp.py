@@ -1,0 +1,199 @@
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+
+import sqlpp
+
+
+class SqlppDBAPITest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sqlpp-py-")
+        self.db = os.path.join(self.tmp, "main.db")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_module_contract(self):
+        self.assertEqual(sqlpp.apilevel, "2.0")
+        self.assertEqual(sqlpp.paramstyle, "qmark")
+        self.assertIn(sqlpp.threadsafety, (1, 2, 3))
+        for cls in (sqlpp.Warning, sqlpp.Error, sqlpp.InterfaceError, sqlpp.DatabaseError,
+                    sqlpp.DataError, sqlpp.OperationalError, sqlpp.IntegrityError,
+                    sqlpp.InternalError, sqlpp.ProgrammingError, sqlpp.NotSupportedError):
+            self.assertTrue(issubclass(cls, Exception))
+        self.assertTrue(issubclass(sqlpp.InterfaceError, sqlpp.Error))
+        self.assertTrue(issubclass(sqlpp.OperationalError, sqlpp.DatabaseError))
+        self.assertGreaterEqual(sqlpp.abi_version(), 1)
+
+    def test_crud_flow_and_description(self):
+        conn = sqlpp.connect(self.db, shared=True)
+        try:
+            conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            cur = conn.execute("INSERT INTO users VALUES (?, ?)", (1, "alice"))
+            self.assertEqual(cur.rowcount, 1)
+            cur = conn.execute("INSERT INTO users VALUES (?, ?)", (2, None))
+            self.assertEqual(cur.rowcount, 1)
+
+            cur = conn.execute("SELECT id, name FROM users ORDER BY id")
+            self.assertIsNotNone(cur.description)
+            self.assertEqual([d[0] for d in cur.description], ["id", "name"])
+            self.assertEqual(cur.rowcount, -1)
+            self.assertEqual(cur.fetchone(), (1, "alice"))
+            self.assertEqual(cur.fetchall(), [(2, None)])
+            self.assertIsNone(cur.fetchone())
+
+            cur = conn.execute("SELECT id FROM users WHERE id = ?", (99,))
+            self.assertIsNotNone(cur.description)
+            self.assertEqual(cur.fetchall(), [])
+        finally:
+            conn.close()
+
+    def test_fetchmany_and_iteration(self):
+        with sqlpp.connect(self.db) as conn:
+            conn.execute("CREATE TABLE t (v INTEGER PRIMARY KEY)")
+            cur = conn.executemany("INSERT INTO t VALUES (?)", [(i,) for i in range(1, 6)])
+            self.assertEqual(cur.rowcount, 5)
+            rows = conn.execute("SELECT v FROM t ORDER BY v")
+            self.assertEqual(rows.fetchmany(2), [(1,), (2,)])
+            self.assertEqual(rows.fetchone(), (3,))
+            self.assertEqual(list(rows), [(4,), (5,)])
+
+    def test_executemany_rollback_and_commit(self):
+        conn = sqlpp.connect(self.db)
+        try:
+            conn.execute("CREATE TABLE t (v INTEGER PRIMARY KEY)")
+            conn.begin()
+            self.assertTrue(conn.in_transaction)
+            conn.executemany("INSERT INTO t VALUES (?)", [(1,), (2,)])
+            conn.rollback()
+            self.assertFalse(conn.in_transaction)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM t").fetchone(), (0,))
+            conn.begin()
+            conn.executemany("INSERT INTO t VALUES (?)", [(3,), (4,)])
+            conn.commit()
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM t").fetchone(), (2,))
+            conn.commit()  # no-op outside transaction
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_bind_null_and_type_errors(self):
+        with sqlpp.connect(self.db) as conn:
+            conn.execute("CREATE TABLE t (v TEXT)")
+            conn.execute("INSERT INTO t VALUES (?)", (None,))
+            self.assertEqual(conn.execute("SELECT v FROM t").fetchone(), (None,))
+            with self.assertRaises(sqlpp.ProgrammingError):
+                conn.execute("SELECT ? WHERE ? = ?", (1,))
+            with self.assertRaises(sqlpp.NotSupportedError):
+                conn.execute("SELECT v FROM t WHERE v = ?", (1.5,))
+            with self.assertRaises(sqlpp.NotSupportedError):
+                conn.execute("SELECT v FROM t WHERE v = ?", (b"blob",))
+
+    def test_sql_and_integrity_errors(self):
+        with sqlpp.connect(self.db) as conn:
+            with self.assertRaises(sqlpp.ProgrammingError) as cm:
+                conn.execute("SELECT FROM nowhere")
+            self.assertGreater(len(str(cm.exception)), 0)
+            conn.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE)")
+            conn.execute("INSERT INTO u VALUES (1, 'a@x')")
+            with self.assertRaises(sqlpp.IntegrityError):
+                conn.execute("INSERT INTO u VALUES (1, 'b@x')")
+            with self.assertRaises(sqlpp.IntegrityError):
+                conn.execute("INSERT INTO u VALUES (2, 'a@x')")
+
+    def test_executescript_checkpoint_backup(self):
+        conn = sqlpp.connect(self.db, lane_quota=64 * 1024)
+        try:
+            cur = conn.executescript(
+                "CREATE TABLE s (id INTEGER PRIMARY KEY, v TEXT);"
+                "INSERT INTO s VALUES (1, 'a'), (2, 'b');"
+            )
+            self.assertEqual(cur.rowcount, 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM s").fetchone(), (2,))
+            self.assertGreater(conn.lane_bytes, 0)
+            self.assertTrue(conn.checkpoint())
+            bak = os.path.join(self.tmp, "backup.db")
+            conn.backup(bak)
+            with sqlpp.connect(bak) as bc:
+                self.assertEqual(bc.execute("SELECT COUNT(*) FROM s").fetchone(), (2,))
+        finally:
+            conn.close()
+
+    def test_closed_handles_and_context_manager(self):
+        conn = sqlpp.connect(self.db)
+        cur = conn.execute("CREATE TABLE t (v INTEGER PRIMARY KEY)")
+        cur.close()
+        with self.assertRaises(sqlpp.ProgrammingError):
+            cur.execute("SELECT 1")
+        conn.begin()
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.rollback()
+        conn.close()
+        with self.assertRaises(sqlpp.ProgrammingError):
+            conn.cursor()
+        # context manager rolls back on exception, commits otherwise
+        with self.assertRaises(RuntimeError):
+            with sqlpp.connect(self.db) as c2:
+                c2.begin()
+                c2.execute("INSERT INTO t VALUES (2)")
+                raise RuntimeError("boom")
+        with sqlpp.connect(self.db) as c3:
+            self.assertEqual(c3.execute("SELECT COUNT(*) FROM t").fetchone(), (0,))
+            c3.begin()
+            c3.execute("INSERT INTO t VALUES (3)")
+        with sqlpp.connect(self.db) as c4:
+            self.assertEqual(c4.execute("SELECT v FROM t").fetchall(), [(3,)])
+
+    def test_multithreaded_serialized_connection(self):
+        conn = sqlpp.connect(self.db)
+        try:
+            conn.execute("CREATE TABLE mt (v INTEGER PRIMARY KEY)")
+            errors = []
+
+            def worker(base):
+                try:
+                    for i in range(base, base + 20):
+                        with conn._lock:
+                            conn.execute("INSERT INTO mt VALUES (?)", (i,))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(t * 20,)) for t in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM mt").fetchone(), (80,))
+        finally:
+            conn.close()
+
+    def test_multiple_connections_concurrent(self):
+        setup = sqlpp.connect(self.db)
+        setup.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+        setup.close()
+        errors = []
+
+        def worker(wid):
+            try:
+                c = sqlpp.connect(self.db, shared=True)
+                for i in range(10):
+                    c.execute("INSERT INTO t VALUES (?, ?)", (wid * 10 + i, i))
+                c.close()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(w,)) for w in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        with sqlpp.connect(self.db) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM t").fetchone(), (40,))
+
+
+if __name__ == "__main__":
+    unittest.main()

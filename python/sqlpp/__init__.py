@@ -1,0 +1,611 @@
+"""Sqlite++ Python DB-API 2.0 driver over the stateful C ABI.
+
+Requires the native library built with:
+    blood build sqlpp --emit cdylib -o libsqlpp.so
+Set SQLPP_LIBRARY=/path/to/libsqlpp.so (or place libsqlpp.so next to this package).
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import threading
+from typing import Any, Iterable, Optional, Sequence
+
+apilevel = "2.0"
+threadsafety = 1  # connections are serialized internally; do not share cursors
+paramstyle = "qmark"
+
+# --- SQLPP_* constants from include/sqlpp.h ---------------------------------
+SQLPP_OK = 0
+SQLPP_ROW = 100
+SQLPP_DONE = 101
+SQLPP_SQL = -1
+SQLPP_BUSY = -5
+SQLPP_CONFLICT = -6
+SQLPP_IO = -10
+SQLPP_CORRUPT = -11
+SQLPP_NOTFOUND = -12
+SQLPP_STALE = -13
+SQLPP_BADPAGE = -14
+SQLPP_MISUSE = -21
+SQLPP_RANGE = -25
+SQLPP_UNSUPPORTED = -1001
+
+SQLPP_INTEGER = 1
+SQLPP_REAL = 2
+SQLPP_TEXT = 3
+SQLPP_BLOB = 4
+SQLPP_NULL = 5
+SQLPP_OPEN_EXCLUSIVE = 0
+SQLPP_OPEN_SHARED = 1
+
+
+class Warning(Exception):
+    pass
+
+
+class Error(Exception):
+    pass
+
+
+class InterfaceError(Error):
+    pass
+
+
+class DatabaseError(Error):
+    pass
+
+
+class DataError(DatabaseError):
+    pass
+
+
+class OperationalError(DatabaseError):
+    pass
+
+
+class IntegrityError(DatabaseError):
+    pass
+
+
+class InternalError(DatabaseError):
+    pass
+
+
+class ProgrammingError(DatabaseError):
+    pass
+
+
+class NotSupportedError(DatabaseError):
+    pass
+
+
+def _exception_for(code: int, message: str) -> Error:
+    msg = message or f"sqlpp error {code}"
+    low = msg.lower()
+    if code == SQLPP_SQL:
+        if any(k in low for k in ("unique", "not null", "duplicate", "constraint")):
+            return IntegrityError(msg)
+        if any(k in low for k in ("no such", "syntax", "unexpected", "expected ", "unknown", "trailing")):
+            return ProgrammingError(msg)
+        return DatabaseError(msg)
+    if code in (SQLPP_BUSY, SQLPP_CONFLICT, SQLPP_IO, SQLPP_NOTFOUND, SQLPP_STALE):
+        return OperationalError(msg)
+    if code in (SQLPP_CORRUPT, SQLPP_BADPAGE):
+        return DatabaseError(msg)
+    if code in (SQLPP_MISUSE, SQLPP_RANGE):
+        return InterfaceError(msg)
+    if code == SQLPP_UNSUPPORTED:
+        return NotSupportedError(msg)
+    return DatabaseError(msg)
+
+
+_LIB: Optional[ctypes.CDLL] = None
+_LIB_PATH: Optional[str] = None
+
+
+def _find_library() -> str:
+    env = os.environ.get("SQLPP_LIBRARY")
+    if env:
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "libsqlpp.so"),
+        os.path.join(here, "sqlpp", "libsqlpp.so"),
+        os.path.abspath(os.path.join(here, "..", "..", "libsqlpp.so")),
+        "/tmp/libsqlpp.so",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    raise InterfaceError("libsqlpp.so not found; build it or set SQLPP_LIBRARY")
+
+
+def _get_lib() -> ctypes.CDLL:
+    global _LIB, _LIB_PATH
+    if _LIB is not None:
+        return _LIB
+    path = _find_library()
+    try:
+        lib = ctypes.CDLL(path)
+    except OSError as exc:
+        raise InterfaceError(f"cannot load {path}: {exc}") from exc
+    u8p = ctypes.POINTER(ctypes.c_uint8)
+    c_u64p = ctypes.POINTER(ctypes.c_uint64)
+
+    def sig(name: str, restype: Any, argtypes: Sequence[Any]) -> None:
+        fn = getattr(lib, name)
+        fn.restype = restype
+        fn.argtypes = list(argtypes)
+
+    sig("sqlpp_abi_version", ctypes.c_uint32, [])
+    sig("sqlpp_open", ctypes.c_int32, [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, c_u64p])
+    sig("sqlpp_close", ctypes.c_int32, [ctypes.c_uint64])
+    sig("sqlpp_exec", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t])
+    sig("sqlpp_prepare", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t, c_u64p])
+    sig("sqlpp_stmt_close", ctypes.c_int32, [ctypes.c_uint64])
+    sig("sqlpp_bind_i64", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int64])
+    sig("sqlpp_bind_text", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t])
+    sig("sqlpp_bind_null", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32])
+    sig("sqlpp_bind_real", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_double])
+    sig("sqlpp_bind_blob", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t])
+    sig("sqlpp_bind_count", ctypes.c_uint32, [ctypes.c_uint64])
+    sig("sqlpp_reset", ctypes.c_int32, [ctypes.c_uint64])
+    sig("sqlpp_clear_bindings", ctypes.c_int32, [ctypes.c_uint64])
+    sig("sqlpp_step", ctypes.c_int32, [ctypes.c_uint64])
+    sig("sqlpp_column_count", ctypes.c_uint32, [ctypes.c_uint64])
+    sig("sqlpp_column_name", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32, u8p, ctypes.c_size_t])
+    sig("sqlpp_column_type", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32])
+    sig("sqlpp_column_i64", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32])
+    sig("sqlpp_column_text", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32, u8p, ctypes.c_size_t])
+    sig("sqlpp_changes", ctypes.c_uint64, [ctypes.c_uint64])
+    sig("sqlpp_errmsg", ctypes.c_int64, [ctypes.c_uint64, u8p, ctypes.c_size_t])
+    sig("sqlpp_stmt_errmsg", ctypes.c_int64, [ctypes.c_uint64, u8p, ctypes.c_size_t])
+    sig("sqlpp_begin", ctypes.c_int32, [ctypes.c_uint64])
+    sig("sqlpp_commit", ctypes.c_int32, [ctypes.c_uint64])
+    sig("sqlpp_rollback", ctypes.c_int32, [ctypes.c_uint64])
+    sig("sqlpp_in_transaction", ctypes.c_uint32, [ctypes.c_uint64])
+    sig("sqlpp_checkpoint", ctypes.c_int32, [ctypes.c_uint64])
+    sig("sqlpp_set_lane_quota", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint64])
+    sig("sqlpp_lane_bytes", ctypes.c_uint64, [ctypes.c_uint64])
+    sig("sqlpp_backup", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t])
+    _LIB = lib
+    _LIB_PATH = path
+    return lib
+
+
+def _decode_utf8(data: bytes) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InterfaceError("sqlpp returned invalid UTF-8") from exc
+
+
+def _read_text(fn: Any, handle: int, col: Optional[int] = None) -> str:
+    cap = 64
+    while True:
+        buf = (ctypes.c_uint8 * cap)()
+        if col is None:
+            n = fn(handle, buf, cap)
+        else:
+            n = fn(handle, col, buf, cap)
+        if n >= 0:
+            return _decode_utf8(bytes(buf[: int(n)]))
+        if n == -1:
+            raise InterfaceError("buffer query failed")
+        cap = max(int(-n - 2), cap * 2)
+
+
+class Connection:
+    def __init__(self, database: str, *, shared: bool = True, lane_quota: Optional[int] = None) -> None:
+        self._lib = _get_lib()
+        if not isinstance(database, str) or not database:
+            raise InterfaceError("database path must be a non-empty string")
+        self._lock = threading.RLock()
+        conn = ctypes.c_uint64(0)
+        flags = SQLPP_OPEN_SHARED if shared else SQLPP_OPEN_EXCLUSIVE
+        path_b = database.encode("utf-8")
+        rc = self._lib.sqlpp_open(path_b, len(path_b), flags, ctypes.byref(conn))
+        if rc != SQLPP_OK:
+            raise _exception_for(rc, f"cannot open database {database!r}")
+        self._conn = int(conn.value)
+        self._closed = False
+        self._cursors: list[Cursor] = []
+        if lane_quota is not None:
+            self.set_lane_quota(lane_quota)
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise ProgrammingError("Cannot operate on a closed database")
+
+    def _conn_error(self) -> str:
+        return _read_text(self._lib.sqlpp_errmsg, self._conn)
+
+    def _raise_conn(self, rc: int) -> None:
+        msg = ""
+        try:
+            msg = self._conn_error()
+        except Exception:
+            pass
+        raise _exception_for(rc, msg or f"sqlpp error {rc}")
+
+    def _stmt_error(self, stmt: int) -> str:
+        try:
+            return _read_text(self._lib.sqlpp_stmt_errmsg, stmt)
+        except Exception:
+            return ""
+
+    def cursor(self) -> "Cursor":
+        with self._lock:
+            self._check_open()
+            cur = Cursor(self)
+            self._cursors.append(cur)
+            return cur
+
+    def execute(self, sql: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
+        cur = self.cursor()
+        return cur.execute(sql, parameters)
+
+    def executemany(self, sql: str, seq_of_parameters: Iterable[Sequence[Any]]) -> "Cursor":
+        cur = self.cursor()
+        return cur.executemany(sql, seq_of_parameters)
+
+    def executescript(self, sql_script: str) -> "Cursor":
+        with self._lock:
+            self._check_open()
+            cur = Cursor(self)
+            cur._exec_script(sql_script)
+            self._cursors.append(cur)
+            return cur
+
+    @property
+    def in_transaction(self) -> bool:
+        with self._lock:
+            self._check_open()
+            return bool(self._lib.sqlpp_in_transaction(self._conn))
+
+    def begin(self) -> None:
+        with self._lock:
+            self._check_open()
+            rc = self._lib.sqlpp_begin(self._conn)
+            if rc != SQLPP_OK:
+                self._raise_conn(rc)
+
+    def commit(self) -> None:
+        with self._lock:
+            self._check_open()
+            if not bool(self._lib.sqlpp_in_transaction(self._conn)):
+                return
+            rc = self._lib.sqlpp_commit(self._conn)
+            if rc != SQLPP_OK:
+                self._raise_conn(rc)
+
+    def rollback(self) -> None:
+        with self._lock:
+            self._check_open()
+            if not bool(self._lib.sqlpp_in_transaction(self._conn)):
+                return
+            rc = self._lib.sqlpp_rollback(self._conn)
+            if rc != SQLPP_OK:
+                self._raise_conn(rc)
+
+    def checkpoint(self) -> bool:
+        """Returns True when checkpoint completed, False when Busy."""
+        with self._lock:
+            self._check_open()
+            rc = self._lib.sqlpp_checkpoint(self._conn)
+            if rc == SQLPP_OK:
+                return True
+            if rc == 1:
+                return False
+            self._raise_conn(rc)
+            return False
+
+    def set_lane_quota(self, bytes_: int) -> None:
+        with self._lock:
+            self._check_open()
+            rc = self._lib.sqlpp_set_lane_quota(self._conn, int(bytes_))
+            if rc != SQLPP_OK:
+                self._raise_conn(rc)
+
+    @property
+    def lane_bytes(self) -> int:
+        with self._lock:
+            self._check_open()
+            return int(self._lib.sqlpp_lane_bytes(self._conn))
+
+    def backup(self, destination: str) -> None:
+        with self._lock:
+            self._check_open()
+            b = destination.encode("utf-8")
+            rc = self._lib.sqlpp_backup(self._conn, b, len(b))
+            if rc != SQLPP_OK:
+                self._raise_conn(rc)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            for cur in list(self._cursors):
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            self._cursors.clear()
+            rc = self._lib.sqlpp_close(self._conn)
+            self._closed = True
+            if rc != SQLPP_OK:
+                self._raise_conn(rc)
+
+    def __enter__(self) -> "Connection":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        return False
+
+    def create_function(self, *args: Any, **kwargs: Any) -> None:
+        raise NotSupportedError("user-defined functions are not supported")
+
+
+class Cursor:
+    def __init__(self, connection: Connection) -> None:
+        self.connection = connection
+        self._lib = connection._lib
+        self._stmt = 0
+        self._closed = False
+        self._description: Optional[tuple] = None
+        self._rowcount = -1
+        self._lastrowid: Optional[int] = None
+        self._status = SQLPP_DONE
+        self.arraysize = 1
+        self._column_count = 0
+
+    # PEP 249 optional attribute aliases
+    @property
+    def description(self) -> Optional[tuple]:
+        return self._description
+
+    @property
+    def rowcount(self) -> int:
+        return self._rowcount
+
+    @property
+    def lastrowid(self) -> Optional[int]:
+        return self._lastrowid
+
+    def _check(self) -> None:
+        if self._closed:
+            raise ProgrammingError("Cannot operate on a closed cursor")
+        self.connection._check_open()
+
+    def _close_stmt(self) -> None:
+        if self._stmt:
+            rc = self._lib.sqlpp_stmt_close(self._stmt)
+            self._stmt = 0
+            if rc not in (SQLPP_OK, SQLPP_MISUSE):
+                self.connection._raise_conn(rc)
+
+    def _current_column_name(self, col: int) -> str:
+        return _read_text(self._lib.sqlpp_column_name, self._stmt, col)
+
+    def _read_row(self) -> Optional[tuple]:
+        ncol = self._lib.sqlpp_column_count(self._stmt)
+        if ncol == 0:
+            return None
+        row: list[Any] = []
+        for col in range(int(ncol)):
+            typ = self._lib.sqlpp_column_type(self._stmt, col)
+            if typ == SQLPP_NULL:
+                row.append(None)
+            elif typ == SQLPP_INTEGER:
+                row.append(int(self._lib.sqlpp_column_i64(self._stmt, col)))
+            elif typ == SQLPP_TEXT:
+                row.append(_read_text(self._lib.sqlpp_column_text, self._stmt, col))
+            elif typ < 0:
+                raise InterfaceError(self.connection._stmt_error(self._stmt) or "column access failed")
+            else:
+                raise NotSupportedError(f"unsupported column type {typ}")
+        return tuple(row)
+
+    def _bind_params(self, params: Sequence[Any]) -> None:
+        if self._stmt == 0:
+            raise ProgrammingError("statement is not prepared")
+        expected = int(self._lib.sqlpp_bind_count(self._stmt))
+        vals = tuple(params)
+        if len(vals) != expected:
+            raise ProgrammingError(f"Incorrect number of bindings supplied. The current statement uses {expected}, and there are {len(vals)} supplied.")
+        for i, value in enumerate(vals, start=1):
+            if value is None:
+                rc = self._lib.sqlpp_bind_null(self._stmt, i)
+            elif isinstance(value, bool):
+                rc = self._lib.sqlpp_bind_i64(self._stmt, i, int(value))
+            elif isinstance(value, int):
+                if not (-(1 << 63) <= value < (1 << 63)):
+                    raise OverflowError("Python int too large to convert to SQLite++ INTEGER")
+                rc = self._lib.sqlpp_bind_i64(self._stmt, i, value)
+            elif isinstance(value, str):
+                b = value.encode("utf-8")
+                rc = self._lib.sqlpp_bind_text(self._stmt, i, b, len(b))
+            elif isinstance(value, float):
+                raise NotSupportedError("REAL bindings are not supported yet by Sqlite++")
+            elif isinstance(value, (bytes, bytearray, memoryview)):
+                raise NotSupportedError("BLOB bindings are not supported yet by Sqlite++")
+            else:
+                raise InterfaceError(f"unsupported parameter type: {type(value).__name__}")
+            if rc != SQLPP_OK:
+                self.connection._raise_conn(rc)
+
+    def _refresh_metadata(self) -> None:
+        ncol = int(self._lib.sqlpp_column_count(self._stmt))
+        self._column_count = ncol
+        if ncol > 0:
+            desc = []
+            for i in range(ncol):
+                name = self._current_column_name(i)
+                desc.append((name, None, None, None, None, None, None))
+            self._description = tuple(desc)
+        else:
+            self._description = None
+
+    def _exec_script(self, sql_script: str) -> None:
+        self._close_stmt()
+        self._description = None
+        self._rowcount = -1
+        b = sql_script.encode("utf-8")
+        rc = self._lib.sqlpp_exec(self.connection._conn, b, len(b))
+        if rc != SQLPP_OK:
+            self.connection._raise_conn(rc)
+        self._rowcount = int(self._lib.sqlpp_changes(self.connection._conn))
+
+    def execute(self, sql: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
+        with self.connection._lock:
+            self._check()
+            self._close_stmt()
+            self._description = None
+            self._rowcount = -1
+            self._lastrowid = None
+            self._column_count = 0
+            if not isinstance(sql, str):
+                raise ProgrammingError("SQL must be a string")
+            sql_b = sql.encode("utf-8")
+            stmt = ctypes.c_uint64(0)
+            rc = self._lib.sqlpp_prepare(self.connection._conn, sql_b, len(sql_b), ctypes.byref(stmt))
+            if rc != SQLPP_OK:
+                self.connection._raise_conn(rc)
+            self._stmt = int(stmt.value)
+            try:
+                self._bind_params(parameters or ())
+                self._status = self._lib.sqlpp_step(self._stmt)
+            except Exception:
+                self._close_stmt()
+                raise
+            if self._status not in (SQLPP_ROW, SQLPP_DONE):
+                msg = self.connection._stmt_error(self._stmt)
+                self._close_stmt()
+                raise _exception_for(self._status, msg or f"step failed: {self._status}")
+            self._refresh_metadata()
+            if self._description is None:
+                self._rowcount = int(self._lib.sqlpp_changes(self.connection._conn))
+            return self
+
+    def executemany(self, sql: str, seq_of_parameters: Iterable[Sequence[Any]]) -> "Cursor":
+        with self.connection._lock:
+            self._check()
+            self._close_stmt()
+            self._description = None
+            self._rowcount = -1
+            if not isinstance(sql, str):
+                raise ProgrammingError("SQL must be a string")
+            sql_b = sql.encode("utf-8")
+            stmt = ctypes.c_uint64(0)
+            rc = self._lib.sqlpp_prepare(self.connection._conn, sql_b, len(sql_b), ctypes.byref(stmt))
+            if rc != SQLPP_OK:
+                self.connection._raise_conn(rc)
+            self._stmt = int(stmt.value)
+            total = 0
+            expected = int(self._lib.sqlpp_bind_count(self._stmt))
+            try:
+                for params in seq_of_parameters:
+                    vals = tuple(params)
+                    if len(vals) != expected:
+                        raise ProgrammingError(f"Incorrect number of bindings supplied. The current statement uses {expected}, and there are {len(vals)} supplied.")
+                    rc_reset = self._lib.sqlpp_reset(self._stmt)
+                    if rc_reset != SQLPP_OK:
+                        self.connection._raise_conn(rc_reset)
+                    self._bind_params(vals)
+                    st = self._lib.sqlpp_step(self._stmt)
+                    if st not in (SQLPP_ROW, SQLPP_DONE):
+                        msg = self.connection._stmt_error(self._stmt)
+                        raise _exception_for(st, msg or f"step failed: {st}")
+                    total += int(self._lib.sqlpp_changes(self.connection._conn))
+            except Exception:
+                self._close_stmt()
+                raise
+            self._rowcount = total
+            return self
+
+    def fetchone(self) -> Optional[tuple]:
+        with self.connection._lock:
+            self._check()
+            if self._stmt == 0:
+                raise ProgrammingError("no statement executed")
+            if self._description is None:
+                return None
+            if self._status == SQLPP_DONE:
+                return None
+            if self._status != SQLPP_ROW:
+                raise InterfaceError(f"unexpected cursor state {self._status}")
+            row = self._read_row()
+            self._status = self._lib.sqlpp_step(self._stmt)
+            if self._status not in (SQLPP_ROW, SQLPP_DONE):
+                msg = self.connection._stmt_error(self._stmt)
+                raise _exception_for(self._status, msg or f"step failed: {self._status}")
+            return row
+
+    def fetchmany(self, size: Optional[int] = None) -> list[tuple]:
+        n = self.arraysize if size is None else int(size)
+        rows: list[tuple] = []
+        with self.connection._lock:
+            self._check()
+            for _ in range(n):
+                row = self.fetchone()
+                if row is None:
+                    break
+                rows.append(row)
+        return rows
+
+    def fetchall(self) -> list[tuple]:
+        rows: list[tuple] = []
+        with self.connection._lock:
+            self._check()
+            while True:
+                row = self.fetchone()
+                if row is None:
+                    break
+                rows.append(row)
+        return rows
+
+    def __iter__(self) -> "Cursor":
+        return self
+
+    def __next__(self) -> tuple:
+        row = self.fetchone()
+        if row is None:
+            raise StopIteration
+        return row
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        with self.connection._lock:
+            self._close_stmt()
+            self._closed = True
+            self._description = None
+            try:
+                self.connection._cursors.remove(self)
+            except ValueError:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self._close_stmt()
+        except Exception:
+            pass
+
+    def setinputsizes(self, sizes: Any) -> None:
+        pass
+
+    def setoutputsize(self, size: Any, column: Optional[int] = None) -> None:
+        pass
+
+
+def connect(database: str, **kwargs: Any) -> Connection:
+    return Connection(database, **kwargs)
+
+
+def abi_version() -> int:
+    return int(_get_lib().sqlpp_abi_version())
