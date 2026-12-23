@@ -5,5 +5,12 @@ Package {
     caps: [.Fs, .Env, .Stdio, .Clock, .Process]
     test_caps: [.Env, .Fs, .Clock]
     test_deps: [Dep { name: "verify", source: .Blood }]
-    ffi: Ffi { symbols: ["sqlpp_query"] }
+    ffi: Ffi {
+        symbols: ["sqlpp_query", "sqlpp_shm_map", "sqlpp_shm_unmap", "sqlpp_shm_init", "sqlpp_shm_lock", "sqlpp_shm_unlock"]
+        common: Link {
+            c_sources: ["shm_lock.c"]
+            c_flags: ["-std=c11"]
+            ld_flags: ["-pthread"]
+        }
+    }
 }

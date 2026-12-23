@@ -177,7 +177,7 @@ priv fn overflow_pointer(head: u64, total_len: u64) -> Vec<u8> {
 
 /// Allocates overflow pages for `value` and writes its chain, answering the
 /// head page id. Pages come from `btree_alloc_page` (freelist first).
-priv fn write_overflow(e: view Engine, mut tx: WriteTx, value: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn write_overflow(e: view Engine, mut tx: WriteTx, value: [u8]) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let n = value.len()
     if n > 0x7fff_ffff { fail Error.Sql { msg: "value too large" } }
     let chunks = (n + OVF_CHUNK - 1) / OVF_CHUNK
@@ -205,7 +205,7 @@ priv fn write_overflow(e: view Engine, mut tx: WriteTx, value: [u8]) -> u64 need
 }
 
 /// Materializes an overflow chain starting at `head` and verifies its length.
-priv fn read_overflow(e: view Engine, mut tx: WriteTx, head: u64, total_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+priv fn read_overflow(e: view Engine, mut tx: WriteTx, head: u64, total_len: u64) -> Vec<u8> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if head == NONE_PAGE || head == 0 { fail Error.Corrupt }
     let out: Vec<u8> = []
     let cur = head
@@ -232,7 +232,7 @@ priv fn read_overflow(e: view Engine, mut tx: WriteTx, head: u64, total_len: u64
 }
 
 /// Frees every page of an overflow chain onto the catalog freelist.
-priv fn free_overflow_chain(e: view Engine, mut tx: WriteTx, head: u64) -> () needs { std.sys.Fs } fails { Error } {
+priv fn free_overflow_chain(e: view Engine, mut tx: WriteTx, head: u64) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let cur = head
     let guard: u64 = 0
     while cur != NONE_PAGE {
@@ -249,7 +249,7 @@ priv fn free_overflow_chain(e: view Engine, mut tx: WriteTx, head: u64) -> () ne
 
 /// Wraps a logical value for storage: inline when `<= INLINE_MAX`, otherwise
 /// writes an overflow chain and stores its 12-byte pointer.
-priv fn store_value(e: view Engine, mut tx: WriteTx, key: u64, value: [u8]) -> StoredEntry needs { std.sys.Fs } fails { Error } {
+priv fn store_value(e: view Engine, mut tx: WriteTx, key: u64, value: [u8]) -> StoredEntry needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if value.len() <= INLINE_MAX {
         let copy: Vec<u8> = []
         copy.push_bytes(value)
@@ -266,7 +266,7 @@ priv fn store_value(e: view Engine, mut tx: WriteTx, key: u64, value: [u8]) -> S
 }
 
 /// Turns a stored entry into a logical `LeafEntry`, resolving overflow if any.
-priv fn materialize_stored(e: view Engine, mut tx: WriteTx, move se: StoredEntry) -> LeafEntry needs { std.sys.Fs } fails { Error } {
+priv fn materialize_stored(e: view Engine, mut tx: WriteTx, move se: StoredEntry) -> LeafEntry needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let StoredEntry { key, raw_len, bytes } = se
     if (raw_len & OVERFLOW_BIT) == 0 {
         return LeafEntry { key, value: bytes }
@@ -281,7 +281,7 @@ priv fn materialize_stored(e: view Engine, mut tx: WriteTx, move se: StoredEntry
 
 /// Frees the overflow chain (if any) owned by a stored entry being deleted or
 /// replaced. Inline entries need no extra work.
-priv fn free_stored_entry(e: view Engine, mut tx: WriteTx, move se: StoredEntry) -> () needs { std.sys.Fs } fails { Error } {
+priv fn free_stored_entry(e: view Engine, mut tx: WriteTx, move se: StoredEntry) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let StoredEntry { key, raw_len, bytes } = se
     let _ = key
     if (raw_len & OVERFLOW_BIT) != 0 {
@@ -384,7 +384,7 @@ priv fn child_for(node: InternalNode, key: u64) -> u64 {
 /// Extends the file with the next page id, reserving page 1 first when the
 /// fresh database has only the catalog page 0 (or nothing yet). Shared engines
 /// reserve a globally unique id from the `<path>-alloc` counter.
-priv fn extend_btree_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn extend_btree_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     WriteTx.extend_alloc_page(e, mut tx)?
 }
 
@@ -392,7 +392,7 @@ priv fn extend_btree_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sy
 /// one exists, otherwise extends the transaction's page range. Updating the
 /// catalog free head dirties page 0, so concurrent allocations from the same
 /// freelist page conflict at commit (first committer wins).
-pub fn btree_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs } fails { Error } {
+pub fn btree_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let cat_opt: Option<Vec<u8>> = try {
         .Some(tx.read(e, 0)?)
     } catch {
@@ -422,7 +422,7 @@ pub fn btree_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.
 /// head and making it the new head in catalog page 0. Writing both pages keeps
 /// validation aware of the freed page so concurrent writers conflict instead
 /// of silently resurrecting/merging stale references.
-priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () needs { std.sys.Fs } fails { Error } {
+priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if page_id == 0 { fail Error.Corrupt }
     let cv = tx.read(e, 0)?
     let cat = std.bytes.Bytes.from_vec(move cv)
@@ -435,7 +435,7 @@ priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () nee
 
 /// Public wrapper for freeing an arbitrary page (e.g. a per-table metadata
 /// page) onto the catalog freelist.
-pub fn btree_free_page(e: view Engine, mut tx: WriteTx, page_id: u64) needs { std.sys.Fs } fails { Error } {
+pub fn btree_free_page(e: view Engine, mut tx: WriteTx, page_id: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     free_btree_page(e, mut tx, page_id)?
 }
 
@@ -483,14 +483,14 @@ pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move lat
 /// Inserts `key -> value` into the tree rooted at `root` and answers the
 /// (possibly new) root page id. Fails `Error.Sql` on a duplicate key or a value
 /// too large for a leaf page.
-pub fn btree_insert(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+pub fn btree_insert(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8]) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     insert_or_put(e, mut tx, root, key, value, false)?
 }
 
 /// Inserts `key -> value`, or replaces the value when `key` already exists
 /// (used by secondary indexes to extend a rowid list). Answers the possibly new
 /// root page id; fails `Error.Sql` when a value cannot fit a leaf.
-pub fn btree_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+pub fn btree_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8]) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     insert_or_put(e, mut tx, root, key, value, true)?
 }
 
@@ -499,14 +499,14 @@ pub fn btree_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u
 /// leaf page bytes (no StoredEntry decode/encode). Returns `(affected, ok)`;
 /// `ok=false` means a row failed the fixed-width all-Int layout check and the
 /// caller should fall back to general SQL update (same new values are idempotent).
-pub fn btree_patch_int_range(e: view Engine, mut tx: WriteTx, root: u64, bounds: KeyBounds, cols: u64, col_offsets: Vec<u64>, values: Vec<i64>) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
+pub fn btree_patch_int_range(e: view Engine, mut tx: WriteTx, root: u64, bounds: KeyBounds, cols: u64, col_offsets: Vec<u64>, values: Vec<i64>) -> (u64, bool) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let affected: u64 = 0
     let ok: bool = true
     patch_int_range_rec(e, mut tx, root, bounds, cols, col_offsets, values, mut affected, mut ok)?
     (affected, ok)
 }
 
-priv fn patch_int_range_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bounds: KeyBounds, cols: u64, col_offsets: Vec<u64>, values: Vec<i64>, mut affected: u64, mut ok: bool) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn patch_int_range_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bounds: KeyBounds, cols: u64, col_offsets: Vec<u64>, values: Vec<i64>, mut affected: u64, mut ok: bool) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if !ok { return true }
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
@@ -588,7 +588,7 @@ priv fn patch_int_range_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bound
 /// tree once and rewriting each touched leaf page once (no per-row leaf
 /// decode/encode loop). Only inline values are handled; returns false (with
 /// caller falling back to per-row `btree_put`) if a split/overflow is needed.
-pub fn btree_replace_batch_existing(e: view Engine, mut tx: WriteTx, root: u64, keys: Vec<u64>, values: Vec<Vec<u8>>) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn btree_replace_batch_existing(e: view Engine, mut tx: WriteTx, root: u64, keys: Vec<u64>, values: Vec<Vec<u8>>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if keys.len() == 0 || keys.len() != values.len() { return false }
     let i: u64 = 1
     while i < keys.len() {
@@ -600,7 +600,7 @@ pub fn btree_replace_batch_existing(e: view Engine, mut tx: WriteTx, root: u64, 
     ok && pos == keys.len()
 }
 
-priv fn replace_batch_rec(e: view Engine, mut tx: WriteTx, page_id: u64, keys: Vec<u64>, values: Vec<Vec<u8>>, mut pos: u64, has_hi: bool, hi: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn replace_batch_rec(e: view Engine, mut tx: WriteTx, page_id: u64, keys: Vec<u64>, values: Vec<Vec<u8>>, mut pos: u64, has_hi: bool, hi: u64) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if pos >= keys.len() { return true }
     if has_hi && keys[pos] >= hi { return true }
     let pv = tx.read(e, page_id)?
@@ -649,7 +649,7 @@ priv fn replace_batch_rec(e: view Engine, mut tx: WriteTx, page_id: u64, keys: V
     replace_batch_rec(e, mut tx, node.rightmost, keys, values, mut pos, false, 0)?
 }
 
-priv fn insert_or_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8], allow_replace: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn insert_or_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8], allow_replace: bool) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let split = insert_rec(e, mut tx, root, key, value, allow_replace)?
     match split {
         .None => root,
@@ -663,7 +663,7 @@ priv fn insert_or_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, valu
     }
 }
 
-priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, value: [u8], allow_replace: bool) -> Option<SplitInfo> needs { std.sys.Fs } fails { Error } {
+priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, value: [u8], allow_replace: bool) -> Option<SplitInfo> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
@@ -797,7 +797,7 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
 }
 
 /// Point lookup: the value for `key`, or `.None`.
-pub fn btree_get(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+pub fn btree_get(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> Option<Vec<u8>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let cur: u64 = root
     let done = false
     let found: Option<Vec<u8>> = .None
@@ -837,14 +837,14 @@ pub struct KeyBounds {
 
 /// Collects leaf entries whose key lies in `bounds` (inclusive) in ascending
 /// key order, pruning subtrees outside it.
-pub fn btree_scan_range(e: view Engine, mut tx: WriteTx, root: u64, bounds: KeyBounds) -> Vec<LeafEntry> needs { std.sys.Fs } fails { Error } {
+pub fn btree_scan_range(e: view Engine, mut tx: WriteTx, root: u64, bounds: KeyBounds) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let out: Vec<LeafEntry> = []
     if bounds.has_lo && bounds.has_hi && bounds.lo > bounds.hi { return out }
     scan_rec(e, mut tx, root, bounds, mut out)?
     out
 }
 
-priv fn scan_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bounds: KeyBounds, mut out: Vec<LeafEntry>) -> () needs { std.sys.Fs } fails { Error } {
+priv fn scan_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bounds: KeyBounds, mut out: Vec<LeafEntry>) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
@@ -874,13 +874,13 @@ priv fn scan_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bounds: KeyBound
 }
 
 /// Collects every leaf entry in ascending key order.
-pub fn btree_collect(e: view Engine, mut tx: WriteTx, root: u64) -> Vec<LeafEntry> needs { std.sys.Fs } fails { Error } {
+pub fn btree_collect(e: view Engine, mut tx: WriteTx, root: u64) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let out: Vec<LeafEntry> = []
     collect_rec(e, mut tx, root, mut out)?
     out
 }
 
-priv fn collect_rec(e: view Engine, mut tx: WriteTx, page_id: u64, mut out: Vec<LeafEntry>) -> () needs { std.sys.Fs } fails { Error } {
+priv fn collect_rec(e: view Engine, mut tx: WriteTx, page_id: u64, mut out: Vec<LeafEntry>) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
@@ -901,11 +901,11 @@ priv fn collect_rec(e: view Engine, mut tx: WriteTx, page_id: u64, mut out: Vec<
 }
 
 /// The highest key in the tree, or `.None` when every leaf is empty.
-pub fn btree_max_key(e: view Engine, mut tx: WriteTx, root: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+pub fn btree_max_key(e: view Engine, mut tx: WriteTx, root: u64) -> Option<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     max_rec(e, mut tx, root)?
 }
 
-priv fn max_rec(e: view Engine, mut tx: WriteTx, page_id: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+priv fn max_rec(e: view Engine, mut tx: WriteTx, page_id: u64) -> Option<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
@@ -1054,7 +1054,7 @@ priv fn pick_child(node: InternalNode, key: u64) -> ChildPick {
 
 /// Merges two adjacent leaves into `left_id` when their combined entries fit
 /// one page, frees `right_id`, and answers whether the merge happened.
-priv fn try_merge_leaves(e: view Engine, mut tx: WriteTx, left_id: u64, right_id: u64) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn try_merge_leaves(e: view Engine, mut tx: WriteTx, left_id: u64, right_id: u64) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let lpv = tx.read(e, left_id)?
     let lpage = std.bytes.Bytes.from_vec(move lpv)
     if btree_page_kind(lpage) != NODE_LEAF { return false }
@@ -1079,7 +1079,7 @@ priv fn try_merge_leaves(e: view Engine, mut tx: WriteTx, left_id: u64, right_id
 /// possible, else with its left sibling, provided it is empty or under half a
 /// page and the combined entries fit. Updates `node`'s entries/rightmost to
 /// keep separators attached to the surviving children.
-priv fn rebalance_leaf(e: view Engine, mut tx: WriteTx, mut node: InternalNode, is_entry: bool, idx: u64, child_id: u64, child_page: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn rebalance_leaf(e: view Engine, mut tx: WriteTx, mut node: InternalNode, is_entry: bool, idx: u64, child_id: u64, child_page: std.bytes.Bytes) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let centries = decode_leaf_stored(child_page)?
     let csize = stored_leaf_size(centries)
     if centries.len() > 0 && csize * 2 >= PAGE_SIZE { return false }
@@ -1151,7 +1151,7 @@ priv fn rebalance_leaf(e: view Engine, mut tx: WriteTx, mut node: InternalNode, 
     false
 }
 
-priv fn delete_node(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64) -> NodeDelete needs { std.sys.Fs } fails { Error } {
+priv fn delete_node(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64) -> NodeDelete needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
@@ -1209,7 +1209,7 @@ priv fn delete_node(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64) -> 
 /// underfull/empty leaves with a neighbor when they fit, collapses unary
 /// internal nodes, frees removed pages onto the catalog freelist and answers
 /// the possibly new root plus whether the key was present.
-pub fn btree_delete(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> BTreeDelete needs { std.sys.Fs } fails { Error } {
+pub fn btree_delete(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> BTreeDelete needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let res = delete_node(e, mut tx, root, key)?
     if !res.removed { return BTreeDelete { root, removed: false } }
     if res.has_replacement && res.replacement != root {
@@ -1222,11 +1222,11 @@ pub fn btree_delete(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> BTr
 /// Frees an entire B+tree rooted at `root`: every leaf entry's overflow chain,
 /// all leaf/internal pages, and the root page itself are pushed onto the
 /// catalog freelist (used by SQL DROP TABLE / DROP INDEX).
-pub fn btree_free_tree(e: view Engine, mut tx: WriteTx, root: u64) -> () needs { std.sys.Fs } fails { Error } {
+pub fn btree_free_tree(e: view Engine, mut tx: WriteTx, root: u64) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     free_tree_rec(e, mut tx, root)?
 }
 
-priv fn free_tree_rec(e: view Engine, mut tx: WriteTx, page_id: u64) -> () needs { std.sys.Fs } fails { Error } {
+priv fn free_tree_rec(e: view Engine, mut tx: WriteTx, page_id: u64) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)

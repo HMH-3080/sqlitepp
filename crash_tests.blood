@@ -22,7 +22,7 @@ priv fn cr_main(p1: Vec<u8>, p2: Vec<u8>) -> Vec<u8> {
 }
 
 test "crash injection over MemFs: WAL append truncation at every record phase" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, ShmLockSys } {
         let path = "/crash-append.db"
         let wal_path = "$path-wal"
         let p1a = cr_page(11)
@@ -98,7 +98,7 @@ test "crash injection over MemFs: WAL append truncation at every record phase" {
 }
 
 test "crash injection over MemFs: partial checkpoint, stale WAL tail and torn header" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, ShmLockSys } {
         let path = "/crash-ckpt.db"
         let wal_path = "$path-wal"
         let p1a = cr_page(31)
@@ -199,7 +199,7 @@ test "crash injection over MemFs: partial checkpoint, stale WAL tail and torn he
 }
 
 test "main-file checksum sidecar detects corrupted checkpointed pages" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, ShmLockSys } {
         let path = "/checksum.db"
         let sum_path = "$path-sum"
         let p1 = cr_page(51)

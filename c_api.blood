@@ -11,7 +11,7 @@ pub fn sqlpp_query(db_path: [u8], sql: [u8], mut out: [u8]) -> i64 {
     let query: str = try {
         std.bytes.to_str(sql)?
     } catch { std.Malformed { .. } => return -1 }
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, ShmLockSys } {
         let opened: Result<Db, Error> = try {
             .Ok(Db.open_shared(path)?)
         } catch { err => .Err(err) }

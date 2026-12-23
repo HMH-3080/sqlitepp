@@ -57,7 +57,7 @@ priv fn t_conflict(out: CommitOutcome) -> bool {
     }
 }
 
-priv fn t_sql_fails(mut db: Db, sql: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn t_sql_fails(mut db: Db, sql: str) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     try {
         let _ = db.exec(sql)?
         false
@@ -68,7 +68,7 @@ priv fn t_sql_fails(mut db: Db, sql: str) -> bool needs { std.sys.Fs } fails { E
 }
 
 test "SQL create, insert, select, where and parser errors" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-sql")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -113,7 +113,7 @@ test "SQL create, insert, select, where and parser errors" {
 }
 
 test "SQL explicit transactions: disjoint tables both commit" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-mw")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -143,7 +143,7 @@ test "SQL explicit transactions: disjoint tables both commit" {
 }
 
 test "SQL writers on the same table conflict, then auto-commit retries" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-conf")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -180,7 +180,7 @@ priv fn t_error_msg(r: Option<Error>) -> str {
 }
 
 test "script splitting, escaped semicolons, TSV formatting and error messages" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-script")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -202,7 +202,7 @@ test "script splitting, escaped semicolons, TSV formatting and error messages" {
 }
 
 test "SQL UPDATE and DELETE with WHERE, multi-column sets and type checks" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-dml")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -252,7 +252,7 @@ test "SQL UPDATE and DELETE with WHERE, multi-column sets and type checks" {
 }
 
 test "SQL concurrent UPDATE/DELETE on disjoint tables commit, same table conflicts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-dml-mw")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -297,7 +297,7 @@ priv fn t_long_text(n: u64) -> str {
 }
 
 test "SQL B-tree tables order by INTEGER PRIMARY KEY, reject duplicates and split pages" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-sql")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -376,7 +376,7 @@ test "SQL B-tree tables order by INTEGER PRIMARY KEY, reject duplicates and spli
 }
 
 test "SQL INTEGER PRIMARY KEY point and range fast paths with signed bounds" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-range")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -441,7 +441,7 @@ test "SQL INTEGER PRIMARY KEY point and range fast paths with signed bounds" {
 }
 
 test "SQL rollback hides buffered writes that were visible inside the tx" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-rb")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -462,7 +462,7 @@ test "SQL rollback hides buffered writes that were visible inside the tx" {
 }
 
 test "SQL DELETE merges leaves, freelist reuses pages and VACUUM compacts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-vacuum")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -553,7 +553,7 @@ test "SQL DELETE merges leaves, freelist reuses pages and VACUUM compacts" {
 }
 
 test "SQL VACUUM conflicts with a concurrent writer on old pages" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-vacuum-mw")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -580,7 +580,7 @@ test "SQL VACUUM conflicts with a concurrent writer on old pages" {
 }
 
 test "SQL VACUUM empty tables and DELETE all rows reset auto rowid" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-vacuum-empty")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -614,7 +614,7 @@ test "SQL VACUUM empty tables and DELETE all rows reset auto rowid" {
 }
 
 test "SQL secondary indexes on TEXT and INT columns answer predicates and stay in sync" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-index")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -743,7 +743,7 @@ test "SQL secondary indexes on TEXT and INT columns answer predicates and stay i
 }
 
 test "SQL UPDATE of INTEGER PRIMARY KEY moves rows and maintains secondary indexes" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-update-pk")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -812,7 +812,7 @@ test "SQL UPDATE of INTEGER PRIMARY KEY moves rows and maintains secondary index
 }
 
 test "SQL secondary index B-trees split, merge and compact under bulk writes and VACUUM" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-index-big")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -897,7 +897,7 @@ test "SQL secondary index B-trees split, merge and compact under bulk writes and
 }
 
 test "SQL CREATE INDEX backfills duplicates and UPDATE moves duplicate index groups" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-index-dups")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -956,7 +956,7 @@ priv fn t_is_text_len(v: Value, want: u64) -> bool {
 }
 
 test "SQL rows larger than pages overflow transparently across CRUD and VACUUM" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-ovf-sql")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1053,7 +1053,7 @@ test "SQL rows larger than pages overflow transparently across CRUD and VACUUM" 
 }
 
 test "SQL large secondary index rowid list overflows, shrinks and reuses pages" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-ovf-index")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1109,7 +1109,7 @@ test "SQL large secondary index rowid list overflows, shrinks and reuses pages" 
 }
 
 test "SQL BEGIN COMMIT ROLLBACK session transactions and multi-row INSERT" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-sql-tx")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1196,7 +1196,7 @@ test "SQL BEGIN COMMIT ROLLBACK session transactions and multi-row INSERT" {
 }
 
 test "closing Db rolls back an active SQL transaction" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-sql-tx-close")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1219,7 +1219,7 @@ test "closing Db rolls back an active SQL transaction" {
 }
 
 test "SQL COMMIT conflict reports an error and clears the session" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-sql-tx-conflict")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1249,7 +1249,7 @@ test "SQL COMMIT conflict reports an error and clears the session" {
 }
 
 test "SQL UNIQUE and NOT NULL column constraints" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-constraints")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1313,7 +1313,7 @@ test "SQL UNIQUE and NOT NULL column constraints" {
 }
 
 test "SQL CREATE UNIQUE INDEX, DROP INDEX and DROP TABLE reclaim pages" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-drop")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1379,7 +1379,7 @@ test "SQL CREATE UNIQUE INDEX, DROP INDEX and DROP TABLE reclaim pages" {
 }
 
 test "SQL ALTER TABLE ADD COLUMN and RENAME TO preserve data and indexes" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-alter")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1435,7 +1435,7 @@ test "SQL ALTER TABLE ADD COLUMN and RENAME TO preserve data and indexes" {
 }
 
 test "SQL WHERE OR NOT IS NULL IN BETWEEN LIKE and precedence" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-where")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1531,7 +1531,7 @@ test "SQL WHERE OR NOT IS NULL IN BETWEEN LIKE and precedence" {
 }
 
 test "SQL ORDER BY ASC/DESC, LIMIT and OFFSET" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-order")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1604,7 +1604,7 @@ test "SQL ORDER BY ASC/DESC, LIMIT and OFFSET" {
 }
 
 test "SQL aggregates COUNT SUM MIN MAX AVG and DISTINCT" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-agg")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1679,7 +1679,7 @@ test "SQL aggregates COUNT SUM MIN MAX AVG and DISTINCT" {
 }
 
 test "SQL GROUP BY, HAVING and ORDER BY aggregates" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-group")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1763,7 +1763,7 @@ test "SQL GROUP BY, HAVING and ORDER BY aggregates" {
 }
 
 test "SQL INNER JOIN with aliases, qualified columns, multi-join and aggregates" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-join")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1859,7 +1859,7 @@ test "SQL INNER JOIN with aliases, qualified columns, multi-join and aggregates"
 }
 
 test "SQL LEFT OUTER JOIN, CROSS JOIN and multi-condition ON" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-outer-join")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1926,7 +1926,7 @@ test "SQL LEFT OUTER JOIN, CROSS JOIN and multi-condition ON" {
 }
 
 test "SQL subqueries in WHERE and derived tables in FROM" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-subquery")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -2003,7 +2003,7 @@ test "SQL subqueries in WHERE and derived tables in FROM" {
 }
 
 test "SQL TEXT indexes support equality, ranges and prefix-collision buckets" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-text-range")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -2070,7 +2070,7 @@ test "SQL TEXT indexes support equality, ranges and prefix-collision buckets" {
 }
 
 test "SQL composite indexes: creation, equality lookup, unique constraints and vacuum" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-composite")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -2138,7 +2138,7 @@ test "SQL composite indexes: creation, equality lookup, unique constraints and v
 }
 
 test "prepared statements bind parameters across DML, WHERE, subqueries and reuse" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-prepared")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -2241,7 +2241,7 @@ test "prepared statements bind parameters across DML, WHERE, subqueries and reus
 }
 
 test "Snapshot leaf merge commits disjoint row updates on one leaf and conflicts overlapping keys" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-leaf-merge")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -2290,7 +2290,7 @@ test "Snapshot leaf merge commits disjoint row updates on one leaf and conflicts
 }
 
 test "multi-row UPDATE batches leaf replacement and keeps secondary indexes in sync" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-batch-update")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -2341,7 +2341,7 @@ test "multi-row UPDATE batches leaf replacement and keeps secondary indexes in s
 }
 
 test "explicit SqlTx catalog cache invalidates across splits and DDL" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-sqltx-cache")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -2376,7 +2376,7 @@ test "explicit SqlTx catalog cache invalidates across splits and DDL" {
 }
 
 test "INTEGER fast range UPDATE patches all-int rows and falls back on NULL cells" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-int-patch")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?

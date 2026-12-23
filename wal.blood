@@ -20,6 +20,9 @@ priv const WAL_VERSION: u32 = 2
 priv const RECORD_MAGIC: u32 = 0x3143_4552
 const KIND_PAGE: u8 = 1
 const KIND_COMMIT: u8 = 2
+/// Compact reference to a page payload staged in the shared `<path>-lanes`
+/// file (payload: 8-byte little-endian lane offset).
+const KIND_LANE: u8 = 3
 
 pub enum Error {
     Io
@@ -62,6 +65,7 @@ priv struct RecordHead {
 priv struct Version {
     txid: u64
     offset: u64
+    lane: bool
 }
 
 @derive(Copy)
@@ -74,6 +78,7 @@ priv struct SizeMark {
 priv struct PendingPage {
     page: u64
     offset: u64
+    lane: bool
 }
 
 priv fn get_u32_le(b: [u8], at: u64) -> u32 {
@@ -135,6 +140,12 @@ priv fn append_record(mut out: std.bytes.Bytes, kind: u8, txid: u64, page_no: u6
 
 priv fn append_page_record(mut out: std.bytes.Bytes, txid: u64, page_no: u64, payload: [u8]) {
     append_record(mut out, KIND_PAGE, txid, page_no, payload)
+}
+
+priv fn append_lane_record(mut out: std.bytes.Bytes, txid: u64, page_no: u64, lane_offset: u64) {
+    let payload = std.bytes.Bytes.zeroed(8)
+    payload.put_u64_le(0, lane_offset)
+    append_record(mut out, KIND_LANE, txid, page_no, payload.view_of())
 }
 
 priv fn append_commit_record(mut out: std.bytes.Bytes, txid: u64, new_pages: u64) {

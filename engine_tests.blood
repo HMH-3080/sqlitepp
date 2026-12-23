@@ -1,7 +1,7 @@
 /// Behavioural tests for the Sqlite++ optimistic multi-writer engine.
 namespace sqlpp
 
-priv fn t_append_tail(path: str, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn t_append_tail(path: str, at: u64, data: [u8]) needs { std.sys.Fs, ShmLockSys } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWrite)?
     defer std.sys.close_quiet(move fd)
     let _ = std.sys.Fs.write_at(fd, at, data)?
@@ -22,7 +22,7 @@ priv fn check_no_conflict(outcome: CommitOutcome) {
 }
 
 test "commit, page growth, checkpoint and recovery" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-basic")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -75,7 +75,7 @@ test "commit, page growth, checkpoint and recovery" {
 }
 
 test "two writers on disjoint pages both commit" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-disjoint")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -115,7 +115,7 @@ test "two writers on disjoint pages both commit" {
 }
 
 test "two writers on the same page: first commits, second conflicts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-conflict")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -166,7 +166,7 @@ test "two writers on the same page: first commits, second conflicts" {
 }
 
 test "snapshots stay readable across commits and checkpoint waits for them" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-snap")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -230,7 +230,7 @@ test "snapshots stay readable across commits and checkpoint waits for them" {
 }
 
 test "serializable mode aborts on read-write conflicts, snapshot mode does not" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-serial")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -279,7 +279,7 @@ test "serializable mode aborts on read-write conflicts, snapshot mode does not" 
 }
 
 test "explicit page-count shrink trims snapshots and main file" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shrink")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -359,7 +359,7 @@ test "explicit page-count shrink trims snapshots and main file" {
 }
 
 test "recovery cuts uncommitted frames and garbage after the last commit" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-recover")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -393,7 +393,7 @@ test "recovery cuts uncommitted frames and garbage after the last commit" {
 }
 
 test "recovery cuts a torn record header or payload at the WAL tail" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-torn")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?

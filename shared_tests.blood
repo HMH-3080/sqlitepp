@@ -3,7 +3,7 @@
 namespace sqlpp
 
 test "shared engines: disjoint page commits refresh each other" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared1")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -52,7 +52,7 @@ test "shared engines: disjoint page commits refresh each other" {
 }
 
 test "shared engines: same-page commit conflicts after refreshing the WAL" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared2")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -104,7 +104,7 @@ test "shared engines: same-page commit conflicts after refreshing the WAL" {
 }
 
 test "shared engines: snapshots and conservative checkpoint coordination" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared3")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -180,7 +180,7 @@ test "shared engines: snapshots and conservative checkpoint coordination" {
 }
 
 test "shared Db handles run SQL transactions across engines" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared4")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -224,7 +224,7 @@ test "shared Db handles run SQL transactions across engines" {
 }
 
 test "shared mode: stale snapshot slots from dead processes are reclaimed" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-stale")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -275,7 +275,7 @@ test "shared mode: stale snapshot slots from dead processes are reclaimed" {
 }
 
 test "shared engines: compact WAL index refreshes commits and tolerates reset sidecar" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-walidx")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -325,7 +325,7 @@ test "shared engines: compact WAL index refreshes commits and tolerates reset si
 }
 
 test "shared engines allocate unique page ids across processes without conflicts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-alloc")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -352,7 +352,7 @@ test "shared engines allocate unique page ids across processes without conflicts
 }
 
 test "shared engines recover from corrupted WAL index and missing allocator sidecars" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-sidecars")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -401,7 +401,7 @@ test "shared engines recover from corrupted WAL index and missing allocator side
 }
 
 test "shared checkpoint checksum detects corrupted main page on reopen" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-cksum")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -433,7 +433,7 @@ test "shared checkpoint checksum detects corrupted main page on reopen" {
 }
 
 test "shared engines: root splits on separate tables write per-table meta pages without conflicts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-meta")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -471,7 +471,7 @@ test "shared engines: root splits on separate tables write per-table meta pages 
 }
 
 test "shared engines: index root splits also use per-index meta pages without conflicts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-idxmeta")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -512,7 +512,7 @@ test "shared engines: index root splits also use per-index meta pages without co
 }
 
 test "shared engines: torn WAL tail and torn WAL header recover from main and continue commits" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-torn")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?

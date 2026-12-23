@@ -13,7 +13,7 @@ priv enum ReplAction {
     Quit
 }
 
-priv fn repl_exec_sql(mut db: Db, sql_text: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn repl_exec_sql(mut db: Db, sql_text: str) -> () needs { std.sys.Fs, std.sys.Stdio, ShmLockSys } fails { std.sys.IoError } {
     let run: Result<Vec<ExecResult>, Error> = try {
         .Ok(db.exec_script(sql_text)?)
     } catch { err => .Err(err) }
@@ -32,7 +32,7 @@ priv fn repl_exec_sql(mut db: Db, sql_text: str) -> () needs { std.sys.Fs, std.s
     }
 }
 
-priv fn repl_handle_line(mut db: Db, line: str, mut sql_buf: std.bytes.Bytes) -> ReplAction needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn repl_handle_line(mut db: Db, line: str, mut sql_buf: std.bytes.Bytes) -> ReplAction needs { std.sys.Fs, std.sys.Stdio, ShmLockSys } fails { std.sys.IoError } {
     let trimmed = std.text.trim(line)
     if sql_buf.len() == 0 && trimmed.len() > 0 && trimmed.byte(0) == '.' {
         let out: Result<DotResult, Error> = try {
@@ -72,7 +72,7 @@ priv fn repl_handle_line(mut db: Db, line: str, mut sql_buf: std.bytes.Bytes) ->
     .Continue
 }
 
-priv fn run_repl(move db: Db) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_repl(move db: Db) -> u8 needs { std.sys.Fs, std.sys.Stdio, ShmLockSys } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("Sqlite++ interactive shell. Type .help for commands, .quit to exit.\n")?
     let sql_buf = std.bytes.Bytes.new()
     let pending_line = std.bytes.Bytes.new()
@@ -134,8 +134,8 @@ priv fn run_repl(move db: Db) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
     0
 }
 
-priv fn remove_bench_files(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum", "$path-idx", "$path-alloc"]
+priv fn remove_bench_files(path: str) -> () needs { std.sys.Fs, ShmLockSys } fails { std.sys.IoError } {
+    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum", "$path-idx", "$path-alloc", "$path-lanes", "$path-shm"]
     for f in files {
         if std.sys.Fs.exists(f)? {
             std.sys.Fs.remove(f)?
@@ -143,7 +143,7 @@ priv fn remove_bench_files(path: str) -> () needs { std.sys.Fs } fails { std.sys
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ShmLockSys } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() < 1 {
         std.sys.Stdio.eprintln("usage: sqlpp <db-path> [sql] | sqlpp --repl <db-path> | sqlpp --bench | sqlpp --bench-writers [WORKERS] [TXNS] | sqlpp --bench-scaling [TXNS] | sqlpp --bench-app [WORKERS] [TXNS] [THINK_US] | sqlpp --bench-profile [WORKERS] [TXNS] | sqlpp --bench-heavy [WORKERS] [TXNS] [BATCH]")
@@ -437,4 +437,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     }
     Db.close(move db)
     0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    provide { ShmLockSys } {
+        main_cli()?
+    }
 }

@@ -29,17 +29,17 @@ pub struct SqlTx {
     priv cat_cache: Option<Catalog>
 }
 
-pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+pub fn Db.open(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open(path)?
     Db { engine, path: path.clone(), session: .None, shared: false }
 }
 
-pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open_shared(path)?
     Db { engine, path: path.clone(), session: .None, shared: true }
 }
 
-pub fn Db.close(move db: Db) needs { std.sys.Fs } {
+pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
     let Db { engine, path, session, shared: _ } = db
     let _ = path
     let e = engine
@@ -50,17 +50,17 @@ pub fn Db.close(move db: Db) needs { std.sys.Fs } {
     Engine.close(move e)
 }
 
-pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs } fails { Error } {
+pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let wt = Engine.begin_write(mut db.engine, mode)?
     SqlTx { tx: wt, cat_cache: .None }
 }
 
-pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
+pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let SqlTx { tx: wt, cat_cache: _ } = tx
     Engine.commit(mut db.engine, move wt)?
 }
 
-pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs } {
+pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs, ShmLockSys } {
     let SqlTx { tx: wt, cat_cache: _ } = tx
     Engine.rollback(mut db.engine, move wt)
 }
@@ -73,7 +73,7 @@ pub fn Db.page_count(db: Db) -> u64 {
 
 /// Materializes the committed state into the main file and resets the WAL when
 /// no active snapshot blocks it (in shared mode: no active transaction).
-pub fn Db.checkpoint(mut db: Db) -> CheckpointOutcome needs { std.sys.Fs } fails { Error } {
+pub fn Db.checkpoint(mut db: Db) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     Engine.checkpoint(mut db.engine)?
 }
 
@@ -93,7 +93,7 @@ pub fn Db.in_transaction(db: Db) -> bool {
 
 /// Loads the current catalog using the active session transaction when present
 /// (so metadata commands see uncommitted DDL) or a fresh snapshot otherwise.
-priv fn read_catalog_now(mut db: Db) -> Catalog needs { std.sys.Fs } fails { Error } {
+priv fn read_catalog_now(mut db: Db) -> Catalog needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     match session {
@@ -123,7 +123,7 @@ priv fn read_catalog_now(mut db: Db) -> Catalog needs { std.sys.Fs } fails { Err
 
 /// Sorted list of table names currently visible on `db` (including uncommitted
 /// DDL inside an active SQL session transaction).
-pub fn Db.table_names(mut db: Db) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+pub fn Db.table_names(mut db: Db) -> Vec<str> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let cat = read_catalog_now(mut db)?
     let names: Vec<str> = []
     let i: u64 = 0
@@ -200,12 +200,12 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
 }
 
 /// CREATE TABLE / CREATE INDEX DDL for all tables.
-pub fn Db.schema_sql(mut db: Db) -> str needs { std.sys.Fs } fails { Error } {
+pub fn Db.schema_sql(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
     Db.schema_sql_for(mut db, "")?
 }
 
 /// DDL for one table (empty string = all tables).
-pub fn Db.schema_sql_for(mut db: Db, table: str) -> str needs { std.sys.Fs } fails { Error } {
+pub fn Db.schema_sql_for(mut db: Db, table: str) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let cat = read_catalog_now(mut db)?
     render_schema(cat, table)?
 }
@@ -243,7 +243,7 @@ priv fn sql_literal(v: Value) -> str fails { Error } {
     }
 }
 
-priv fn dump_with_tx(e: view Engine, mut tx: WriteTx, catalog: Catalog) -> str needs { std.sys.Fs } fails { Error } {
+priv fn dump_with_tx(e: view Engine, mut tx: WriteTx, catalog: Catalog) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let out: str = "BEGIN TRANSACTION;\n"
     out.push(render_schema(catalog, "")?)
     let ti: u64 = 0
@@ -273,7 +273,7 @@ priv fn dump_with_tx(e: view Engine, mut tx: WriteTx, catalog: Catalog) -> str n
 }
 
 /// Full SQL dump (schema + INSERT statements, wrapped in BEGIN/COMMIT).
-pub fn Db.dump_sql(mut db: Db) -> str needs { std.sys.Fs } fails { Error } {
+pub fn Db.dump_sql(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     match session {
@@ -305,7 +305,7 @@ pub fn Db.dump_sql(mut db: Db) -> str needs { std.sys.Fs } fails { Error } {
 
 /// Checkpoints `db` and copies the materialized main database file to `dest`
 /// as a valid binary Sqlite++ database backup.
-pub fn Db.backup_to(mut db: Db, dest: str) -> () needs { std.sys.Fs } fails { Error } {
+pub fn Db.backup_to(mut db: Db, dest: str) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if Db.in_transaction(db) {
         fail Error.Sql { msg: "cannot backup while a transaction is active" }
     }
@@ -334,7 +334,7 @@ pub fn Db.backup_to(mut db: Db, dest: str) -> () needs { std.sys.Fs } fails { Er
 
 /// Restores `db` from a SQL dump file or a binary backup created by
 /// `.backup`: existing tables are dropped, then the recovered SQL script runs.
-pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs } fails { Error } {
+pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if Db.in_transaction(db) {
         fail Error.Sql { msg: "cannot restore while a transaction is active" }
     }
@@ -364,7 +364,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs } fails
     let tmp_path = "${open_path}.restore-${pid}"
     let cleanup_files: Vec<str> = [
         tmp_path.clone(), "${tmp_path}-wal", "${tmp_path}-lock", "${tmp_path}-snaps",
-        "${tmp_path}-sum", "${tmp_path}-idx", "${tmp_path}-alloc",
+        "${tmp_path}-sum", "${tmp_path}-idx", "${tmp_path}-alloc", "${tmp_path}-lanes", "${tmp_path}-shm",
     ]
     for f in cleanup_files { try { if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)? } } catch { std.sys.IoError { .. } => fail Error.Io } }
 
@@ -396,7 +396,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs } fails
     let tmp_sum: str = "${tmp_path}-sum"
     let dst_sum: str = "${open_path}-sum"
     Engine.close_in_place(mut db.engine)
-    let remove_sides: Vec<str> = ["${open_path}-wal", "${open_path}-idx", "${open_path}-alloc"]
+    let remove_sides: Vec<str> = ["${open_path}-wal", "${open_path}-idx", "${open_path}-alloc", "${open_path}-lanes", "${open_path}-shm"]
     for f in remove_sides {
         try {
             if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)? }
@@ -431,7 +431,7 @@ const DOT_HELP: str = ".help              show this help\n.tables            lis
 
 /// Executes one CLI dot command line (starting with `.`), returning output or
 /// `.Quit`. Used by the interactive REPL and testable without stdio.
-pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs } fails { Error } {
+pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let raw = std.text.trim(line)
     if raw.len() == 0 || raw.byte(0) != '.' { fail Error.Sql { msg: "not a dot command" } }
     let i: u64 = 1
@@ -506,7 +506,7 @@ pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs } f
 
 /// Runs one statement inside the explicit transaction. SQL transaction-control
 /// statements are rejected here because the handle itself is the transaction.
-pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
+pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let stmt = parse_sql(sql)?
     exec_sql_tx_stmt(mut tx, db, move stmt)?
 }
@@ -514,7 +514,7 @@ pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys
 /// Executes a prepared statement inside the explicit transaction, binding
 /// `params` to its `?` placeholders without re-parsing SQL. Transaction-control
 /// statements are rejected like `SqlTx.exec`.
-pub fn SqlTx.exec_prepared(mut tx: SqlTx, db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs } fails { Error } {
+pub fn SqlTx.exec_prepared(mut tx: SqlTx, db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let stmt = p.bind(params)?
     exec_sql_tx_stmt(mut tx, db, move stmt)?
 }
@@ -536,7 +536,7 @@ priv fn sql_cache_invalid(wtx: WriteTx, cat: Catalog) -> bool {
     false
 }
 
-priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
         .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
@@ -596,19 +596,19 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult n
 /// `ROLLBACK`) manage a session transaction stored on `Db`; other statements run
 /// inside that session transaction when active, else in auto-commit mode
 /// (writes retry up to 16 times on optimistic conflicts; SELECT uses a snapshot).
-pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
+pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let stmt = parse_sql(sql)?
     exec_dispatch(mut db, move stmt)?
 }
 
 /// Executes a prepared statement with bound values (auto-commit/session
 /// semantics identical to `Db.exec`, without re-parsing SQL).
-pub fn Db.exec_prepared(mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs } fails { Error } {
+pub fn Db.exec_prepared(mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let stmt = p.bind(params)?
     exec_dispatch(mut db, move stmt)?
 }
 
-priv fn exec_dispatch(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_dispatch(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Begin => exec_session_begin(mut db)?,
         .Commit => exec_session_commit(mut db)?,
@@ -627,7 +627,7 @@ priv fn exec_dispatch(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys
     }
 }
 
-priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let active = match db.session {
         .Some(_) => true,
         .None => false,
@@ -638,7 +638,7 @@ priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs } fails 
     .Changed { affected: 0 }
 }
 
-priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     match session {
@@ -652,7 +652,7 @@ priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs } fails
     }
 }
 
-priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     match session {
@@ -664,7 +664,7 @@ priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs } fai
     }
 }
 
-priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     match session {
@@ -682,7 +682,7 @@ priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std
 
 /// Runs one statement in an auto-commit transaction. Writes retry up to 16
 /// times on optimistic conflicts; SELECT runs on a snapshot and leaves no trace.
-priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if stmt_is_read(stmt) {
         let tx = db.begin_tx(.Snapshot)?
         let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx.tx, stmt.clone())
@@ -753,7 +753,7 @@ pub fn format_result(res: ExecResult) -> str {
     }
 }
 
-priv fn exec_chunk(mut db: Db, buf: std.bytes.Bytes, mut out: Vec<ExecResult>) -> () needs { std.sys.Fs } fails { Error } {
+priv fn exec_chunk(mut db: Db, buf: std.bytes.Bytes, mut out: Vec<ExecResult>) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let raw: str = try {
         buf.to_str()?
     } catch { std.Malformed { .. } => fail Error.Sql { msg: "invalid UTF-8 in script" } }
@@ -766,7 +766,7 @@ priv fn exec_chunk(mut db: Db, buf: std.bytes.Bytes, mut out: Vec<ExecResult>) -
 
 /// Runs a SQL script of semicolon-separated statements. Semicolons inside
 /// single-quoted strings (including doubled quotes) do not split statements.
-pub fn Db.exec_script(mut db: Db, sql: str) -> Vec<ExecResult> needs { std.sys.Fs } fails { Error } {
+pub fn Db.exec_script(mut db: Db, sql: str) -> Vec<ExecResult> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let results: Vec<ExecResult> = []
     let cur = std.bytes.Bytes.new()
     let in_str = false
@@ -810,13 +810,13 @@ priv fn stmt_is_read(stmt: Stmt) -> bool {
     }
 }
 
-priv fn run_in_tx(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> Result<ExecResult, Error> needs { std.sys.Fs } {
+priv fn run_in_tx(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
     try {
         .Ok(exec_stmt(e, mut tx, move stmt)?)
     } catch { err => .Err(err) }
 }
 
-priv fn load_catalog(e: view Engine, mut tx: WriteTx) -> Catalog needs { std.sys.Fs } fails { Error } {
+priv fn load_catalog(e: view Engine, mut tx: WriteTx) -> Catalog needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let page_opt: Option<Vec<u8>> = try {
         .Some(tx.read(e, 0)?)
     } catch {
@@ -897,7 +897,7 @@ priv fn write_meta_root(mut tx: WriteTx, meta_page: u64, root: u64) fails { Erro
 /// Persists table root changes into each table's own metadata page (avoiding
 /// shared catalog page 0); legacy tables without meta pages and secondary
 /// index roots still use page 0.
-priv fn write_catalog_roots(e: view Engine, mut tx: WriteTx, catalog: Catalog) needs { std.sys.Fs } fails { Error } {
+priv fn write_catalog_roots(e: view Engine, mut tx: WriteTx, catalog: Catalog) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let fresh = load_catalog(e, mut tx)?
     let page0_dirty = false
     let i: u64 = 0
@@ -958,7 +958,7 @@ priv fn check_value(v: Value, kind: ColKind) -> bool {
     }
 }
 
-priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Vacuum => exec_vacuum(e, mut tx)?,
         other => {
@@ -968,7 +968,7 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
     }
 }
 
-priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, move stmt: Stmt, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, move stmt: Stmt, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match move stmt {
         .Create { table, cols } => exec_create(e, mut tx, table, cols, catalog)?,
         .CreateIndex { name, table, cols, unique } => exec_create_index(e, mut tx, name, table, cols, unique, catalog)?,
@@ -996,7 +996,7 @@ priv fn index_name_taken(indexes: Vec<IndexInfo>, name: str) -> bool {
     false
 }
 
-priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let i: u64 = 0
     while i < catalog.tables.len() {
         if catalog.tables[i].name == table { fail Error.Sql { msg: "table already exists: $table" } }
@@ -1142,7 +1142,7 @@ priv fn same_index_tuple(a: Vec<Value>, b: Vec<Value>) -> bool {
 
 /// Adds `rowid_key` to the sorted rowid list stored at `key`, creating the key
 /// when absent, and answers the possibly new index root.
-priv fn index_add(e: view Engine, mut tx: WriteTx, root: u64, key: u64, rowid_key: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn index_add(e: view Engine, mut tx: WriteTx, root: u64, key: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ids: Vec<u64> = []
     match btree_get(e, mut tx, root, key)? {
         .Some(v) => {
@@ -1161,7 +1161,7 @@ priv fn index_add(e: view Engine, mut tx: WriteTx, root: u64, key: u64, rowid_ke
 
 /// Removes `rowid_key` from the index key `key`, deleting the key entry when it
 /// was the last rowid, and answers the possibly new index root.
-priv fn index_remove(e: view Engine, mut tx: WriteTx, root: u64, key: u64, rowid_key: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn index_remove(e: view Engine, mut tx: WriteTx, root: u64, key: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match btree_get(e, mut tx, root, key)? {
         .Some(v) => {
             let decoded = decode_rowid_list(v)?
@@ -1215,7 +1215,7 @@ priv fn same_col_value(a: Value, b: Value) -> bool {
 /// replaced by UPDATE). Existing rows are fetched and compared by full tuple
 /// values so single-column buckets and composite hash collisions do not
 /// reject distinct tuples.
-priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: IndexInfo, cols: Vec<Column>, new_vals: Vec<Value>, old_ids: Set<u64>) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: IndexInfo, cols: Vec<Column>, new_vals: Vec<Value>, old_ids: Set<u64>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ci_list = idx.cols
     match index_key_values(ci_list, cols, new_vals) {
         .None => false,
@@ -1256,7 +1256,7 @@ priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: I
 /// Inserts index entries for `row` into every index of `table_name`, updating
 /// `catalog.indexes[*].root` when an index tree splits/grows; answers whether
 /// any root changed.
-priv fn add_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table_name: str, cols: Vec<Column>, rowid_key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn add_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table_name: str, cols: Vec<Column>, rowid_key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let changed = false
     let ti = table_index(catalog.tables, table_name)?
     let table_root = catalog.tables[ti].root
@@ -1299,7 +1299,7 @@ priv fn add_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, t
 }
 
 /// Removes index entries for `row` from every index of `table_name`.
-priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table_name: str, cols: Vec<Column>, rowid_key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table_name: str, cols: Vec<Column>, rowid_key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let changed = false
     let i: u64 = 0
     while i < catalog.indexes.len() {
@@ -1333,7 +1333,7 @@ priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
     changed
 }
 
-priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str, colnames: Vec<str>, unique: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str, colnames: Vec<str>, unique: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let i: u64 = 0
     while i < catalog.indexes.len() {
         if catalog.indexes[i].name == name { fail Error.Sql { msg: "index already exists: $name" } }
@@ -1421,7 +1421,7 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
     .Changed { affected: 0 }
 }
 
-priv fn exec_drop_index(e: view Engine, mut tx: WriteTx, name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_drop_index(e: view Engine, mut tx: WriteTx, name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let i: u64 = 0
     while i < catalog.indexes.len() {
         if catalog.indexes[i].name == name { break }
@@ -1449,7 +1449,7 @@ priv fn exec_drop_index(e: view Engine, mut tx: WriteTx, name: str, catalog: Cat
     .Changed { affected: 0 }
 }
 
-priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let k: u64 = 0
     while k < catalog.indexes.len() {
@@ -1480,7 +1480,7 @@ priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, catalog: Ca
     .Changed { affected: 0 }
 }
 
-priv fn exec_alter_rename(e: view Engine, mut tx: WriteTx, table: str, new_name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_alter_rename(e: view Engine, mut tx: WriteTx, table: str, new_name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let _ti = table_index(catalog.tables, table)?
     if !(new_name == table) {
         let k: u64 = 0
@@ -1503,7 +1503,7 @@ priv fn exec_alter_rename(e: view Engine, mut tx: WriteTx, table: str, new_name:
     .Changed { affected: 0 }
 }
 
-priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: str, kind: ColKind, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: str, kind: ColKind, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let old_cols = catalog.tables[ti].cols.len()
     let ci: u64 = 0
@@ -1544,7 +1544,7 @@ priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: 
     .Changed { affected: 0 }
 }
 
-priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { std.sys.Fs } fails { Error } {
+priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match btree_max_key(e, mut tx, root)? {
         .Some(k) => {
             let n = btree_rowid_of_key(k)
@@ -1573,7 +1573,7 @@ priv fn check_not_null_rows(table_name: str, cols: Vec<Column>, rows: Vec<Prepar
     }
 }
 
-priv fn check_unique_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, table_root: u64, table_name: str, cols: Vec<Column>, rows: Vec<PreparedInsert>, old_ids: Set<u64>) needs { std.sys.Fs } fails { Error } {
+priv fn check_unique_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, table_root: u64, table_name: str, cols: Vec<Column>, rows: Vec<PreparedInsert>, old_ids: Set<u64>) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ii: u64 = 0
     while ii < catalog.indexes.len() {
         if catalog.indexes[ii].table == table_name && catalog.indexes[ii].unique {
@@ -1610,7 +1610,7 @@ priv fn check_unique_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, tab
     }
 }
 
-priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Value>>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Value>>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
@@ -1968,14 +1968,14 @@ priv fn conjunct_preds(cond: Where) -> Vec<Pred> {
     out
 }
 
-priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, move sub: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, move sub: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match move sub {
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
         _ => fail Error.Sql { msg: "only SELECT statements are allowed as subqueries" },
     }
 }
 
-priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Where) -> Vec<SubEval> needs { std.sys.Fs } fails { Error } {
+priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Where) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let out: Vec<SubEval> = []
     let i: u64 = 0
     while i < cond.nodes.len() {
@@ -2362,7 +2362,7 @@ priv fn where_covered_by_ipk_range(cond: Where, preds: Vec<Pred>, pred_idx: Vec<
     true
 }
 
-priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let pk_col = catalog.tables[ti].pk_col
@@ -2690,7 +2690,7 @@ priv fn text_key_range(col_idx: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> Ke
 }
 
 /// Fetches table rows for the given rowid keys in ascending key order.
-priv fn fetch_rows_by_ids(e: view Engine, mut tx: WriteTx, table_root: u64, mut ids: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs } fails { Error } {
+priv fn fetch_rows_by_ids(e: view Engine, mut tx: WriteTx, table_root: u64, mut ids: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     ids.sort()
     let out: Vec<LeafEntry> = []
     let i: u64 = 0
@@ -2707,7 +2707,7 @@ priv fn fetch_rows_by_ids(e: view Engine, mut tx: WriteTx, table_root: u64, mut 
     out
 }
 
-priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs } fails { Error } {
+priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let table_root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
     let rk = key_range(pk_col, preds, pred_idx)
@@ -2833,7 +2833,7 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
     btree_collect(e, mut tx, table_root)?
 }
 
-priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
@@ -2873,7 +2873,7 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
 /// Compacts every table and secondary index B+tree into sequential page ids
 /// starting at 1, clears the freelist, marks old tail pages dirty for conflict
 /// validation, rewrites the catalog and shrinks the committed page count.
-priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let catalog = load_catalog(e, mut tx)?
     let snap_pages = Engine.snapshot_pages(e, tx.snapshot())
     let written = WriteTx.high_water(tx)
@@ -2991,7 +2991,7 @@ priv struct LoadedRef {
     data: SourceData
 }
 
-priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: TableRef) -> LoadedRef needs { std.sys.Fs } fails { Error } {
+priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: TableRef) -> LoadedRef needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if tr.subs.len() > 0 {
         let sub_stmt = tr.subs[0].clone()
         let res = run_subquery(e, mut tx, catalog, move sub_stmt)?
@@ -3026,7 +3026,7 @@ priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: Ta
     LoadedRef { qualifier: qual, cols, data: SourceData.Table { ti } }
 }
 
-priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>) -> ScopeBuild needs { std.sys.Fs } fails { Error } {
+priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>) -> ScopeBuild needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let cols: Vec<Column> = []
     let sources: Vec<JoinSource> = []
     let join_data: Vec<SourceData> = []
@@ -3208,7 +3208,7 @@ priv fn join_cells_equal(row: Vec<Value>, jrow: Vec<Value>, li: u64, ri: u64) ->
     same_col_value(jrow[lji], jrow[rji])
 }
 
-priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let built = build_scope(e, mut tx, catalog, table, joins)?
     let ScopeBuild { scope, base_data, join_data } = built
     let all_cols: Vec<Column> = scope.cols.clone()

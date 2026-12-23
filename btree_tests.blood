@@ -40,7 +40,7 @@ priv fn bt_is_sql_error(r: Option<Error>) -> bool {
 }
 
 test "btree range scan respects bounds and prunes subtrees" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-range")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -75,7 +75,7 @@ test "btree range scan respects bounds and prunes subtrees" {
 }
 
 test "btree orders entries, splits leaves and internal nodes, and survives reopen" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -165,7 +165,7 @@ test "btree orders entries, splits leaves and internal nodes, and survives reope
 }
 
 test "btree delete merges leaves and reuses freelist pages" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-del")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -272,7 +272,7 @@ test "btree delete merges leaves and reuses freelist pages" {
 }
 
 test "btree bulk build packs sequential pages and survives mass delete" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-bulk")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -339,7 +339,7 @@ test "btree bulk build packs sequential pages and survives mass delete" {
 }
 
 test "btree put replaces values and splits when replacement grows" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-put")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -386,7 +386,7 @@ test "btree put replaces values and splits when replacement grows" {
 }
 
 test "btree overflow chains store, replace, delete, reuse and bulk build large values" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-ovf")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?

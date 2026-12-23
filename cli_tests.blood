@@ -11,14 +11,14 @@ priv fn ct_long_text(n: u64) -> str {
     s
 }
 
-priv fn ct_output(mut db: Db, line: str) -> str needs { std.sys.Fs } fails { Error } {
+priv fn ct_output(mut db: Db, line: str) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match Db.dot_command(mut db, line)? {
         .Output { text } => text,
         .Quit => fail Error.Sql { msg: "unexpected quit" },
     }
 }
 
-priv fn ct_sql_fails(mut db: Db, line: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn ct_sql_fails(mut db: Db, line: str) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     try {
         let _ = Db.dot_command(mut db, line)?
         false
@@ -28,7 +28,7 @@ priv fn ct_sql_fails(mut db: Db, line: str) -> bool needs { std.sys.Fs } fails {
     }
 }
 
-priv fn ct_sel_fails(mut db: Db, sql: str) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn ct_sel_fails(mut db: Db, sql: str) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     try {
         let _ = db.exec(sql)?
         false
@@ -60,7 +60,7 @@ priv fn ct_is_text(v: Value, want: str) -> bool {
 }
 
 test "CLI dot commands: tables, schema, dump, checkpoint, help and quit" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-cli-dot")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -133,7 +133,7 @@ test "CLI dot commands: tables, schema, dump, checkpoint, help and quit" {
 }
 
 test "CLI backup and restore from SQL dump and binary backup" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-cli-backup")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -201,7 +201,7 @@ test "CLI backup and restore from SQL dump and binary backup" {
 }
 
 test "CLI .read executes SQL file and backup checksum detects corruption" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-cli-read")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -233,7 +233,7 @@ test "CLI .read executes SQL file and backup checksum detects corruption" {
 }
 
 test "CLI restore is atomic on invalid SQL and preserves existing data" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-cli-atomic-restore")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?

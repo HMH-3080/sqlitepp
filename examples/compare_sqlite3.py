@@ -35,7 +35,7 @@ LINE_RE = re.compile(
 
 
 def remove_db(path):
-    for suffix in ("", "-wal", "-shm", "-journal"):
+    for suffix in ("", "-wal", "-shm", "-journal", "-idx", "-alloc", "-lanes", "-sum", "-snaps", "-lock"):
         try:
             os.remove(path + suffix)
         except FileNotFoundError:

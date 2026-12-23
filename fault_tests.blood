@@ -15,7 +15,7 @@ test "SimFs crash seeds: directory fsync keeps fresh DB files and committed WAL 
     let seed: u64 = 0
     while seed < 16 {
         let ok = provide { std.sim.SimDisk } {
-            let wrote = provide { std.sys.SimFs } {
+            let wrote = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e = Engine.open("/durable.db")?
                     let tx = e.begin_write(.Snapshot)?
@@ -29,7 +29,7 @@ test "SimFs crash seeds: directory fsync keeps fresh DB files and committed WAL 
                 } catch { err => fail err }
             }
             std.sim.Disk.crash(seed)
-            let recovered = provide { std.sys.SimFs } {
+            let recovered = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e2 = Engine.open("/durable.db")?
                     let r = e2.begin_read()?
@@ -56,7 +56,7 @@ test "SimFs EIO during commit: poisoned engine and atomic recovery across eio_at
     let k: u64 = 1
     while k <= 24 {
         let hit = provide { std.sim.SimDisk } {
-            let faulted = provide { std.sys.SimFs } {
+            let faulted = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e = Engine.open("/fault-commit.db")?
                     let t1 = e.begin_write(.Snapshot)?
@@ -116,7 +116,7 @@ test "SimFs EIO during commit: poisoned engine and atomic recovery across eio_at
             };
             if faulted {
                 std.sim.Disk.crash(k % 16)
-                let recovered = provide { std.sys.SimFs } {
+                let recovered = provide { std.sys.SimFs, ShmLockSys } {
                     try {
                         let e2 = Engine.open("/fault-commit.db")?
                         let r = e2.begin_read()?
@@ -149,7 +149,7 @@ test "SimFs EIO during checkpoint: poisoned engine and recovery keeps committed 
     let k: u64 = 1
     while k <= 24 {
         let hit = provide { std.sim.SimDisk } {
-            let faulted = provide { std.sys.SimFs } {
+            let faulted = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e = Engine.open("/fault-ckpt.db")?
                     let t1 = e.begin_write(.Snapshot)?
@@ -204,7 +204,7 @@ test "SimFs EIO during checkpoint: poisoned engine and recovery keeps committed 
             };
             if faulted {
                 std.sim.Disk.crash(k % 16)
-                let recovered = provide { std.sys.SimFs } {
+                let recovered = provide { std.sys.SimFs, ShmLockSys } {
                     try {
                         let e2 = Engine.open("/fault-ckpt.db")?
                         assert e2.latest_txid() == 2
@@ -235,7 +235,7 @@ test "SimFs ENOSPC and short writes during commit poison the engine" {
     let p1b = ft_page(71)
     let p2b = ft_page(72)
     let space_hit = provide { std.sim.SimDisk } {
-        let faulted = provide { std.sys.SimFs } {
+        let faulted = provide { std.sys.SimFs, ShmLockSys } {
             try {
                 let e = Engine.open("/fault-space.db")?
                 let t1 = e.begin_write(.Snapshot)?
@@ -269,7 +269,7 @@ test "SimFs ENOSPC and short writes during commit poison the engine" {
         };
         if faulted {
             std.sim.Disk.crash(3)
-            let recovered = provide { std.sys.SimFs } {
+            let recovered = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e2 = Engine.open("/fault-space.db")?
                     let r = e2.begin_read()?
@@ -293,7 +293,7 @@ test "SimFs ENOSPC and short writes during commit poison the engine" {
     let k: u64 = 1
     while k <= 12 {
         let hit = provide { std.sim.SimDisk } {
-            let faulted = provide { std.sys.SimFs } {
+            let faulted = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e = Engine.open("/fault-short.db")?
                     let t1 = e.begin_write(.Snapshot)?
@@ -333,7 +333,7 @@ test "SimFs ENOSPC and short writes during commit poison the engine" {
             };
             if faulted {
                 std.sim.Disk.crash(k)
-                let recovered = provide { std.sys.SimFs } {
+                let recovered = provide { std.sys.SimFs, ShmLockSys } {
                     try {
                         let e2 = Engine.open("/fault-short.db")?
                         let r = e2.begin_read()?
@@ -363,7 +363,7 @@ test "SimFs EINTR mask: engine raw IO helpers retry and commit stays durable" {
     let p1b = ft_page(81)
     let p2b = ft_page(82)
     let ok = provide { std.sim.SimDisk } {
-        let committed = provide { std.sys.SimFs } {
+        let committed = provide { std.sys.SimFs, ShmLockSys } {
             try {
                 let e = Engine.open("/eintr.db")?
                 let t1 = e.begin_write(.Snapshot)?
@@ -393,7 +393,7 @@ test "SimFs EINTR mask: engine raw IO helpers retry and commit stays durable" {
         assert committed
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
         std.sim.Disk.crash(5)
-        let recovered = provide { std.sys.SimFs } {
+        let recovered = provide { std.sys.SimFs, ShmLockSys } {
             try {
                 let e2 = Engine.open("/eintr.db")?
                 assert e2.latest_txid() == 2
@@ -420,7 +420,7 @@ test "SimFs subsector tear: failed-sync crash keeps commits atomic across seeds"
     let k: u64 = 1
     while k <= 12 {
         let hit = provide { std.sim.SimDisk } {
-            let faulted = provide { std.sys.SimFs } {
+            let faulted = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e = Engine.open("/tear-eio.db")?
                     let t1 = e.begin_write(.Snapshot)?
@@ -466,7 +466,7 @@ test "SimFs subsector tear: failed-sync crash keeps commits atomic across seeds"
             if faulted {
                 std.sim.Disk.crash(k)
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-                let recovered = provide { std.sys.SimFs } {
+                let recovered = provide { std.sys.SimFs, ShmLockSys } {
                     try {
                         let e2 = Engine.open("/tear-eio.db")?
                         let r = e2.begin_read()?
@@ -497,7 +497,7 @@ test "SimFs read faults fail reads cleanly and leave committed state recoverable
     let k: u64 = 1
     while k <= 20 {
         let hit = provide { std.sim.SimDisk } {
-            let prepared = provide { std.sys.SimFs } {
+            let prepared = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e = Engine.open("/readfault.db")?
                     let tx = e.begin_write(.Snapshot)?
@@ -512,7 +512,7 @@ test "SimFs read faults fail reads cleanly and leave committed state recoverable
                 } catch { err => fail err }
             }
             assert prepared
-            let faulted = provide { std.sys.SimFs } {
+            let faulted = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: k })
                     let saw = false
@@ -552,7 +552,7 @@ test "SimFs read faults fail reads cleanly and leave committed state recoverable
                 } catch { err => fail err }
             };
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-            let recovered = provide { std.sys.SimFs } {
+            let recovered = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e2 = Engine.open("/readfault.db")?
                     let r = e2.begin_read()?
@@ -579,7 +579,7 @@ test "SimFs metadata EIO during open fails cleanly and leaves database usable" {
     let k: u64 = 1
     while k <= 32 {
         let hit = provide { std.sim.SimDisk } {
-            let prepared = provide { std.sys.SimFs } {
+            let prepared = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e = Engine.open("/metafault.db")?
                     let tx = e.begin_write(.Snapshot)?
@@ -593,7 +593,7 @@ test "SimFs metadata EIO during open fails cleanly and leaves database usable" {
                 } catch { err => fail err }
             }
             assert prepared
-            let faulted = provide { std.sys.SimFs } {
+            let faulted = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: k })
                     let res: Result<bool, Error> = try {
@@ -611,7 +611,7 @@ test "SimFs metadata EIO during open fails cleanly and leaves database usable" {
                 } catch { err => fail err }
             };
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-            let recovered = provide { std.sys.SimFs } {
+            let recovered = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e2 = Engine.open("/metafault.db")?
                     let r = e2.begin_read()?
@@ -639,7 +639,7 @@ test "SimFs shared mode: crash seeds and commit EIO recover through WAL and side
     let seed: u64 = 0
     while seed < 8 {
         let ok = provide { std.sim.SimDisk } {
-            let wrote = provide { std.sys.SimFs } {
+            let wrote = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
                     let e = Engine.open_shared("/shared-durable.db")?
@@ -654,7 +654,7 @@ test "SimFs shared mode: crash seeds and commit EIO recover through WAL and side
                 } catch { err => fail err }
             }
             std.sim.Disk.crash(seed)
-            let recovered = provide { std.sys.SimFs } {
+            let recovered = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     let e2 = Engine.open_shared("/shared-durable.db")?
                     let r = e2.begin_read()?
@@ -674,9 +674,9 @@ test "SimFs shared mode: crash seeds and commit EIO recover through WAL and side
     // EIO during a shared commit must poison the handle and recover atomically.
     let failures: u64 = 0
     let k: u64 = 1
-    while k <= 24 {
+    while k <= 40 {
         let hit = provide { std.sim.SimDisk } {
-            let faulted = provide { std.sys.SimFs } {
+            let faulted = provide { std.sys.SimFs, ShmLockSys } {
                 try {
                     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
                     let e = Engine.open_shared("/shared-fault.db")?
@@ -718,7 +718,7 @@ test "SimFs shared mode: crash seeds and commit EIO recover through WAL and side
             if faulted {
                 std.sim.Disk.crash(k % 16)
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-                let recovered = provide { std.sys.SimFs } {
+                let recovered = provide { std.sys.SimFs, ShmLockSys } {
                     try {
                         let e2 = Engine.open_shared("/shared-fault.db")?
                         let r = e2.begin_read()?

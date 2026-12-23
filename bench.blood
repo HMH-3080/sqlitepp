@@ -35,7 +35,7 @@ priv fn bench_expect_rows(move res: ExecResult) fails { Error } {
     }
 }
 
-priv fn bench_run(mut db: Db, rows_input: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn bench_run(mut db: Db, rows_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let out: str = ""
     let rows: u64 = if rows_input < 20 { 20 } else { rows_input }
     let groups: u64 = 10
@@ -173,12 +173,12 @@ priv fn bench_run(mut db: Db, rows_input: u64) -> str needs { std.sys.Fs, std.sy
 
 /// Runs the built-in benchmark against a fresh database at `path` and returns
 /// a report string. Defaults to 400 rows; callers clean up the database files.
-pub fn run_benchmark(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn run_benchmark(path: str) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     benchmark_report(path, 400)?
 }
 
 /// Parameterized benchmark entry point (used by tests with a small row count).
-pub fn benchmark_report(path: str, rows: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn benchmark_report(path: str, rows: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let db = Db.open(path)?
     let res: Result<str, Error> = try {
         .Ok(bench_run(mut db, rows)?)
@@ -217,8 +217,8 @@ priv fn mw_expect_one(res: ExecResult) fails { Error } {
     }
 }
 
-priv fn mw_cleanup_db(path: str) -> () needs { std.sys.Fs } fails { Error } {
-    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum", "$path-idx", "$path-alloc"]
+priv fn mw_cleanup_db(path: str) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum", "$path-idx", "$path-alloc", "$path-lanes", "$path-shm"]
     for f in files {
         let existed: bool = try {
             std.sys.Fs.exists(f)?
@@ -229,7 +229,7 @@ priv fn mw_cleanup_db(path: str) -> () needs { std.sys.Fs } fails { Error } {
     }
 }
 
-priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.Fs } fails { Error } {
+priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let db = Db.open(path)?
     let res: Result<(), Error> = try {
         if mode == "disjoint" {
@@ -284,7 +284,7 @@ priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.
     }
 }
 
-priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -338,7 +338,7 @@ priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str n
 }
 
 /// Runs one multi-writer worker process entry point and returns its stats line.
-pub fn bench_worker_main(path: str, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn bench_worker_main(path: str, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let db = Db.open_shared(path)?
     let res: Result<str, Error> = try {
         .Ok(mw_worker_run(mut db, mode, worker_id, txns)?)
@@ -414,7 +414,7 @@ priv fn mw_line(mut out: str, mode: str, workers: u64, txns: u64, committed: u64
 
 /// Runs one multi-writer phase on `path` using `workers` worker processes and
 /// returns aggregated stats. Removes the phase database before/after.
-priv fn mw_run_phase(exe: str, path: str, mode: str, workers: u64, txns: u64) -> MwStats needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+priv fn mw_run_phase(exe: str, path: str, mode: str, workers: u64, txns: u64) -> MwStats needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ShmLockSys } fails { Error } {
     mw_cleanup_db(path)?
     mw_setup(path, mode, workers, txns)?
     let cmds: Vec<std.sys.Command> = Vec.new()
@@ -475,7 +475,7 @@ priv fn mw_run_phase(exe: str, path: str, mode: str, workers: u64, txns: u64) ->
 /// Returns one line per phase plus per-worker raw stats are summed. The caller
 /// supplies a fresh base path; each phase uses a `.disjoint`/`.ranges`/`.hot`
 /// suffix database and removes its files afterwards.
-pub fn multiwriter_report(base_path: str, workers_input: u64, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+pub fn multiwriter_report(base_path: str, workers_input: u64, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ShmLockSys } fails { Error } {
     let workers: u64 = if workers_input < 1 { 1 } else if workers_input > 16 { 16 } else { workers_input }
     let txns: u64 = if txns_input < 1 { 1 } else { txns_input }
     let out: str = ""
@@ -493,7 +493,7 @@ pub fn multiwriter_report(base_path: str, workers_input: u64, txns_input: u64) -
 
 /// Runs the `disjoint` phase at 1/2/4/8/16 workers (same `txns` per worker)
 /// and prints throughput plus speedup relative to one worker.
-pub fn scaling_report(base_path: str, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+pub fn scaling_report(base_path: str, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ShmLockSys } fails { Error } {
     let txns: u64 = if txns_input < 1 { 1 } else { txns_input }
     let exe = try {
         std.sys.Process.self_path()?
@@ -573,7 +573,7 @@ priv fn app_parse_stats(text: str) -> Option<AppStats> {
     .Some(AppStats { committed, conflicts, attempts, elapsed_ns, total_latency_ns, max_latency_ns })
 }
 
-priv fn app_setup(path: str, workers: u64) needs { std.sys.Fs } fails { Error } {
+priv fn app_setup(path: str, workers: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let db = Db.open(path)?
     let res: Result<(), Error> = try {
         let _ = db.exec("CREATE TABLE app_accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, note TEXT NOT NULL)")?
@@ -597,7 +597,7 @@ priv fn app_setup(path: str, workers: u64) needs { std.sys.Fs } fails { Error } 
     match res { .Ok(_) => {}, .Err(err) => fail err }
 }
 
-priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -665,7 +665,7 @@ priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> 
 }
 
 /// Worker process entry point for `--bench-app`.
-pub fn app_worker_main(path: str, worker_id: u64, txns: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn app_worker_main(path: str, worker_id: u64, txns: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let db = Db.open_shared(path)?
     let res: Result<str, Error> = try {
         .Ok(app_worker_run(mut db, worker_id, txns, think_us)?)
@@ -677,7 +677,7 @@ pub fn app_worker_main(path: str, worker_id: u64, txns: u64, think_us: u64) -> s
 /// Runs the realistic read-modify-write app workload using `workers` processes,
 /// `txns` per worker and `think_us` simulated application think time per
 /// transaction. Returns one summary line.
-pub fn app_benchmark_report(path: str, workers_input: u64, txns_input: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+pub fn app_benchmark_report(path: str, workers_input: u64, txns_input: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ShmLockSys } fails { Error } {
     let workers: u64 = if workers_input < 1 { 1 } else if workers_input > 16 { 16 } else { workers_input }
     let txns: u64 = if txns_input < 1 { 1 } else { txns_input }
     mw_cleanup_db(path)?
@@ -810,7 +810,7 @@ priv fn profile_parse_stats(text: str) -> Option<ProfileStats> {
     .Some(ProfileStats { committed, conflicts, attempts, elapsed_ns, begin_ns, exec_ns, commit_ns })
 }
 
-priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let t_start = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -851,7 +851,7 @@ priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs {
 }
 
 /// Worker entry point for `--bench-profile`.
-pub fn profile_worker_main(path: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn profile_worker_main(path: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let db = Db.open_shared(path)?
     let res: Result<str, Error> = try {
         .Ok(profile_worker_run(mut db, worker_id, txns)?)
@@ -862,7 +862,7 @@ pub fn profile_worker_main(path: str, worker_id: u64, txns: u64) -> str needs { 
 
 /// Runs explicit disjoint transactions and reports average begin_tx,
 /// exec_prepared and commit_tx time per attempt plus their shares.
-pub fn profile_report(path: str, workers_input: u64, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+pub fn profile_report(path: str, workers_input: u64, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ShmLockSys } fails { Error } {
     let workers: u64 = if workers_input < 1 { 1 } else if workers_input > 16 { 16 } else { workers_input }
     let txns: u64 = if txns_input < 1 { 1 } else { txns_input }
     mw_cleanup_db(path)?
@@ -977,7 +977,7 @@ priv fn heavy_expect_affected(res: ExecResult, want: u64) fails { Error } {
     }
 }
 
-priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) needs { std.sys.Fs } fails { Error } {
+priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let _ = txns
     let db = Db.open(path)?
     let res: Result<(), Error> = try {
@@ -1031,7 +1031,7 @@ priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) n
     match res { .Ok(_) => {}, .Err(err) => fail err }
 }
 
-priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -1096,7 +1096,7 @@ priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch
     "${txns} ${conflicts} ${attempts} ${t1 - t0}\n"
 }
 
-pub fn heavy_worker_main(path: str, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn heavy_worker_main(path: str, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
     let db = Db.open_shared(path)?
     let res: Result<str, Error> = try {
         .Ok(heavy_worker_run(mut db, mode, worker_id, txns, batch)?)
@@ -1105,7 +1105,7 @@ pub fn heavy_worker_main(path: str, mode: str, worker_id: u64, txns: u64, batch:
     match res { .Ok(line) => line, .Err(err) => fail err }
 }
 
-pub fn heavy_report(base_path: str, workers_input: u64, txns_input: u64, batch_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+pub fn heavy_report(base_path: str, workers_input: u64, txns_input: u64, batch_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ShmLockSys } fails { Error } {
     let workers: u64 = if workers_input < 1 { 1 } else if workers_input > 16 { 16 } else { workers_input }
     let txns: u64 = if txns_input < 1 { 1 } else { txns_input }
     let batch: u64 = if batch_input < 1 { 1 } else { batch_input }

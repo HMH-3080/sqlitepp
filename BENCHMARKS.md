@@ -552,6 +552,30 @@ engine, cleans target WAL/idx/alloc, reopens shared/non-shared mode), so an
 invalid restore script leaves the live database untouched; shared reopen also
 rejects checkpointed main-page checksum corruption.
 
+### M4zl: lane-staged commits + process-shared futex lock
+
+Shared engines now stage dirty page payloads into per-engine sparse slots in `<path>-lanes` *outside* the main lock (parallel writes + per-file sync), then append only compact 48-byte kind-3 lane references + commit metadata to the WAL under a process-shared hybrid spin/futex lock in mmap'd `<path>-shm` (flock fallback on virtual filesystems). Commit critical sections are tiny metadata publishes instead of full 4 KiB page appends, and the shared lock avoids flock wake-all convoying.
+
+Paired 16 workers × 1000 tx (`examples/compare_sqlite3.py --workers 16 --txns 1000`):
+
+| phase | Sqlite++ tx/s | SQLite3 tx/s | ratio | Sqlite++ conflicts | SQLite3 busy |
+|---|---:|---:|---:|---:|---:|
+| disjoint | 42,726 | 27,343 | 1.56× | 0 | 243,743 |
+| ranges | 40,328 | 27,250 | 1.48× | 0 | 239,338 |
+| hot | 36,501 | 26,747 | 1.36× | 0 | 252,314 |
+
+Paired heavy batches 16 × 300 × 32 (`examples/compare_heavy.py`):
+
+| phase | Sqlite++ tx/s | SQLite3 tx/s | ratio | Sqlite++ conflicts | SQLite3 busy |
+|---|---:|---:|---:|---:|---:|
+| batch_tables | 39,317 | 28,034 | 1.40× | 0 | 72,094 |
+| batch_shared | 35,100 | 23,940 | 1.47× | 0 | 93,529 |
+| batch_insert | 10,995 | 9,187 | 1.20× | 0 | 330,303 |
+
+`--bench-scaling 300` run on the same build: 1w 49.5k (100%), 2w 56.9k (114%), 4w 59.7k (120%), 8w 51.5k (104%), 16w 40.0k (80%) — up from 16w 26.5k before this milestone. Profile 16×300: begin 87 µs (30%), exec 30 µs (10%), commit 168 µs (58%).
+
+Caveats: each engine lane slot is bounded at 16 MiB before a quiescent checkpoint is required; lane payload syncs still go to one shared `<path>-lanes` inode; begin + commit still acquire one global metadata lock each; process startup/reap is included in wall times; all files are on tmpfs; `-shm` requires mmap and falls back to flock for SimFs/virtual filesystems; single samples without medians/warmup.
+
 ## 9. Reproducing and extending
 
 ```sh
