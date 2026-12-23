@@ -36,6 +36,7 @@ pub struct Assignment {
 
 pub enum Stmt {
     Create { table: str, cols: Vec<ColSpec> }
+    CreateIndex { name: str, table: str, col: str }
     Insert { table: str, cols: Option<Vec<str>>, values: Vec<Value> }
     Update { table: str, sets: Vec<Assignment>, preds: Vec<Pred> }
     Delete { table: str, preds: Vec<Pred> }
@@ -259,6 +260,16 @@ priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
 
 priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "CREATE")?
+    if tok_is_word(p, "INDEX") {
+        p.pos += 1
+        let name = take_name(mut p)?
+        expect_word(mut p, "ON")?
+        let table = take_name(mut p)?
+        expect_sym(mut p, "(")?
+        let col = take_name(mut p)?
+        expect_sym(mut p, ")")?
+        return Stmt.CreateIndex { name, table, col }
+    }
     expect_word(mut p, "TABLE")?
     let table = take_name(mut p)?
     expect_sym(mut p, "(")?

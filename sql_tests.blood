@@ -322,8 +322,15 @@ test "SQL B-tree tables order by INTEGER PRIMARY KEY, reject duplicates and spli
         let (_, rows2) = t_rows(db.exec("SELECT id FROM kv WHERE v = 'auto'")?)?
         assert rows2.len() == 1 && t_is_int(rows2[0][0], 6)
 
-        // Updating the key column is refused; other columns update fine.
-        assert t_sql_fails(mut db, "UPDATE kv SET id = 9 WHERE id = 1")?
+        // Updating INTEGER PRIMARY KEY moves the row; duplicate target keys are
+        // rejected and non-key columns update fine.
+        assert t_affected(db.exec("UPDATE kv SET id = 9 WHERE id = 1")?)? == 1
+        let (_, r_moved) = t_rows(db.exec("SELECT v FROM kv WHERE id = 9")?)?
+        assert r_moved.len() == 1 && t_is_text(r_moved[0][0], "one")
+        let (_, r_gone) = t_rows(db.exec("SELECT v FROM kv WHERE id = 1")?)?
+        assert r_gone.len() == 0
+        assert t_sql_fails(mut db, "UPDATE kv SET id = 3 WHERE id = 9")?
+        assert t_affected(db.exec("UPDATE kv SET id = 1 WHERE id = 9")?)? == 1
         assert t_affected(db.exec("UPDATE kv SET v = 'ONE' WHERE id = 1")?)? == 1
         let (_, r_one) = t_rows(db.exec("SELECT v FROM kv WHERE id = 1")?)?
         assert r_one.len() == 1 && t_is_text(r_one[0][0], "ONE")
@@ -603,5 +610,340 @@ test "SQL VACUUM empty tables and DELETE all rows reset auto rowid" {
         let (_, r4) = t_rows(db.exec("SELECT id, v FROM t")?)?
         assert r4.len() == 1
         assert t_is_int(r4[0][0], 1) && t_is_text(r4[0][1], "c")
+    }
+}
+
+test "SQL secondary indexes on TEXT and INT columns answer predicates and stay in sync" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+
+        t_changed(db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)")?)?
+        t_changed(db.exec("CREATE INDEX idx_name ON items (name)")?)?
+        t_changed(db.exec("CREATE INDEX idx_score ON items (score)")?)?
+        assert t_sql_fails(mut db, "CREATE INDEX idx_name ON items (score)")?
+        assert t_sql_fails(mut db, "CREATE INDEX bad1 ON missing (x)")?
+        assert t_sql_fails(mut db, "CREATE INDEX bad2 ON items (missing)")?
+        assert t_sql_fails(mut db, "CREATE INDEX bad3 ON items")?
+        t_changed(db.exec("INSERT INTO items VALUES (1, 'alpha', 10)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (2, 'beta', 20)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (3, 'alpha', -5)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (4, NULL, 20)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (5, 'gamma', NULL)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (6, 'alpha', 30)")?)?
+
+        // TEXT index equality (including duplicates; result order stays table key order).
+        let (_, rn) = t_rows(db.exec("SELECT id FROM items WHERE name = 'alpha'")?)?
+        assert rn.len() == 3
+        assert t_is_int(rn[0][0], 1) && t_is_int(rn[1][0], 3) && t_is_int(rn[2][0], 6)
+        let (_, rmiss) = t_rows(db.exec("SELECT id FROM items WHERE name = 'missing'")?)?
+        assert rmiss.len() == 0
+        let (_, rnull) = t_rows(db.exec("SELECT id FROM items WHERE name = NULL")?)?
+        assert rnull.len() == 0
+        let (_, rtype) = t_rows(db.exec("SELECT id FROM items WHERE name = 5")?)?
+        assert rtype.len() == 0
+        let (_, rbad_eq) = t_rows(db.exec("SELECT id FROM items WHERE name = 'alpha' AND name = 'beta'")?)?
+        assert rbad_eq.len() == 0
+
+        // INT index equality, range, signed values, NULLs and non-int literals.
+        let (_, rs20) = t_rows(db.exec("SELECT id FROM items WHERE score = 20")?)?
+        assert rs20.len() == 2
+        assert t_is_int(rs20[0][0], 2) && t_is_int(rs20[1][0], 4)
+        let (_, rsrange) = t_rows(db.exec("SELECT id FROM items WHERE score >= 10 AND score <= 20")?)?
+        assert rsrange.len() == 3
+        assert t_is_int(rsrange[0][0], 1) && t_is_int(rsrange[1][0], 2) && t_is_int(rsrange[2][0], 4)
+        let (_, rsmix) = t_rows(db.exec("SELECT id FROM items WHERE score > -10 AND score < 25")?)?
+        assert rsmix.len() == 4
+        assert t_is_int(rsmix[0][0], 1) && t_is_int(rsmix[1][0], 2)
+        assert t_is_int(rsmix[2][0], 3) && t_is_int(rsmix[3][0], 4)
+        let (_, rsneg) = t_rows(db.exec("SELECT id FROM items WHERE score = -5")?)?
+        assert rsneg.len() == 1 && t_is_int(rsneg[0][0], 3)
+        let (_, rsnull) = t_rows(db.exec("SELECT id FROM items WHERE score = NULL")?)?
+        assert rsnull.len() == 0
+        let (_, rswrong) = t_rows(db.exec("SELECT id FROM items WHERE score = 'x'")?)?
+        assert rswrong.len() == 0
+        // != alone does not narrow an index range; fallback scan still filters NULLs.
+        let (_, rsne) = t_rows(db.exec("SELECT id FROM items WHERE score != 20")?)?
+        assert rsne.len() == 3
+        assert t_is_int(rsne[0][0], 1) && t_is_int(rsne[1][0], 3) && t_is_int(rsne[2][0], 6)
+
+        // INSERT maintains both indexes (duplicates and missing indexed values).
+        t_changed(db.exec("INSERT INTO items VALUES (7, 'alpha', 20)")?)?
+        let (_, rn2) = t_rows(db.exec("SELECT id FROM items WHERE name = 'alpha'")?)?
+        assert rn2.len() == 4 && t_is_int(rn2[3][0], 7)
+        let (_, rs20b) = t_rows(db.exec("SELECT id FROM items WHERE score = 20")?)?
+        assert rs20b.len() == 3 && t_is_int(rs20b[2][0], 7)
+
+        // UPDATE moves indexed values; UPDATE via an index predicate also works.
+        assert t_affected(db.exec("UPDATE items SET name = 'delta', score = 25 WHERE id = 1")?)? == 1
+        let (_, rn3) = t_rows(db.exec("SELECT id FROM items WHERE name = 'alpha'")?)?
+        assert rn3.len() == 3 && t_is_int(rn3[0][0], 3) && t_is_int(rn3[2][0], 7)
+        let (_, rd) = t_rows(db.exec("SELECT id FROM items WHERE name = 'delta'")?)?
+        assert rd.len() == 1 && t_is_int(rd[0][0], 1)
+        let (_, rs10) = t_rows(db.exec("SELECT id FROM items WHERE score = 10")?)?
+        assert rs10.len() == 0
+        let (_, rs25) = t_rows(db.exec("SELECT id FROM items WHERE score = 25")?)?
+        assert rs25.len() == 1 && t_is_int(rs25[0][0], 1)
+        assert t_affected(db.exec("UPDATE items SET score = 40 WHERE name = 'beta'")?)? == 1
+        let (_, rs40) = t_rows(db.exec("SELECT id FROM items WHERE score = 40")?)?
+        assert rs40.len() == 1 && t_is_int(rs40[0][0], 2)
+        let (_, rs20c) = t_rows(db.exec("SELECT id FROM items WHERE score = 20")?)?
+        assert rs20c.len() == 2 && t_is_int(rs20c[0][0], 4) && t_is_int(rs20c[1][0], 7)
+
+        // UPDATE to NULL removes the index entry but keeps the row.
+        assert t_affected(db.exec("UPDATE items SET score = NULL WHERE id = 3")?)? == 1
+        let (_, rsneg2) = t_rows(db.exec("SELECT id FROM items WHERE score = -5")?)?
+        assert rsneg2.len() == 0
+        let (_, rrow3) = t_rows(db.exec("SELECT id FROM items WHERE id = 3")?)?
+        assert rrow3.len() == 1
+
+        // DELETE via an index predicate removes rows and their index entries.
+        assert t_affected(db.exec("DELETE FROM items WHERE score = 20")?)? == 2
+        let (_, r_after_del) = t_rows(db.exec("SELECT id FROM items")?)?
+        assert r_after_del.len() == 5
+        let (_, r_alpha_after) = t_rows(db.exec("SELECT id FROM items WHERE name = 'alpha'")?)?
+        assert r_alpha_after.len() == 2
+        assert t_is_int(r_alpha_after[0][0], 3) && t_is_int(r_alpha_after[1][0], 6)
+        assert t_affected(db.exec("DELETE FROM items WHERE name = 'gamma'")?)? == 1
+        let (_, r_after_del2) = t_rows(db.exec("SELECT id FROM items")?)?
+        assert r_after_del2.len() == 4
+
+        // VACUUM rebuilds table and index B-trees preserving query results.
+        let pages_before = Db.page_count(db)
+        t_changed(db.exec("VACUUM")?)?
+        assert Db.page_count(db) <= pages_before
+        let (_, r_alpha_vac) = t_rows(db.exec("SELECT id FROM items WHERE name = 'alpha'")?)?
+        assert r_alpha_vac.len() == 2
+        assert t_is_int(r_alpha_vac[0][0], 3) && t_is_int(r_alpha_vac[1][0], 6)
+        let (_, r_score_vac) = t_rows(db.exec("SELECT id FROM items WHERE score >= 25 AND score <= 40")?)?
+        assert r_score_vac.len() == 3
+        assert t_is_int(r_score_vac[0][0], 1) && t_is_int(r_score_vac[1][0], 2)
+        assert t_is_int(r_score_vac[2][0], 6)
+        let final_pages = Db.page_count(db)
+        match Db.checkpoint(mut db)? {
+            .Done { pages, .. } => assert pages == final_pages,
+            .Busy => assert false,
+        }
+        Db.close(move db)
+
+        // Reopen: index metadata and rebuilt trees persist.
+        let db2 = Db.open(path)?
+        defer Db.close(move db2)
+        let (_, r_alpha_reopen) = t_rows(db2.exec("SELECT id FROM items WHERE name = 'alpha'")?)?
+        assert r_alpha_reopen.len() == 2 && t_is_int(r_alpha_reopen[1][0], 6)
+        let (_, r_delta_reopen) = t_rows(db2.exec("SELECT id FROM items WHERE name = 'delta'")?)?
+        assert r_delta_reopen.len() == 1 && t_is_int(r_delta_reopen[0][0], 1)
+        t_changed(db2.exec("INSERT INTO items VALUES (8, 'delta', 40)")?)?
+        let (_, r_delta2) = t_rows(db2.exec("SELECT id FROM items WHERE name = 'delta'")?)?
+        assert r_delta2.len() == 2
+        assert t_is_int(r_delta2[0][0], 1) && t_is_int(r_delta2[1][0], 8)
+    }
+}
+
+test "SQL UPDATE of INTEGER PRIMARY KEY moves rows and maintains secondary indexes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-update-pk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("CREATE INDEX idx_v ON kv (v)")?)?
+        t_changed(db.exec("CREATE INDEX idx_id ON kv (id)")?)?
+        t_changed(db.exec("INSERT INTO kv VALUES (1, 'a')")?)?
+        t_changed(db.exec("INSERT INTO kv VALUES (2, 'b')")?)?
+        t_changed(db.exec("INSERT INTO kv VALUES (3, 'c')")?)?
+
+        // Move the row to a new primary key: order follows the new key and the
+        // TEXT index points at the new rowid.
+        assert t_affected(db.exec("UPDATE kv SET id = 20 WHERE id = 2")?)? == 1
+        let (_, r_ids) = t_rows(db.exec("SELECT id FROM kv")?)?
+        assert r_ids.len() == 3
+        assert t_is_int(r_ids[0][0], 1) && t_is_int(r_ids[1][0], 3) && t_is_int(r_ids[2][0], 20)
+        let (_, r_b) = t_rows(db.exec("SELECT v FROM kv WHERE id = 20")?)?
+        assert r_b.len() == 1 && t_is_text(r_b[0][0], "b")
+        let (_, r_old) = t_rows(db.exec("SELECT v FROM kv WHERE id = 2")?)?
+        assert r_old.len() == 0
+        let (_, r_via_index) = t_rows(db.exec("SELECT id FROM kv WHERE v = 'b'")?)?
+        assert r_via_index.len() == 1 && t_is_int(r_via_index[0][0], 20)
+
+        // Primary-key update through an indexed predicate.
+        assert t_affected(db.exec("UPDATE kv SET id = 100 WHERE v = 'b'")?)? == 1
+        let (_, r_via_index2) = t_rows(db.exec("SELECT id FROM kv WHERE v = 'b'")?)?
+        assert r_via_index2.len() == 1 && t_is_int(r_via_index2[0][0], 100)
+        let (_, r_tail) = t_rows(db.exec("SELECT id FROM kv WHERE id >= 100")?)?
+        assert r_tail.len() == 1 && t_is_int(r_tail[0][0], 100)
+
+        // Duplicate target key and NULL key are refused without moving the row.
+        assert t_sql_fails(mut db, "UPDATE kv SET id = 3 WHERE id = 100")?
+        assert t_sql_fails(mut db, "UPDATE kv SET id = NULL WHERE id = 100")?
+        let (_, r_still) = t_rows(db.exec("SELECT id FROM kv WHERE v = 'b'")?)?
+        assert r_still.len() == 1 && t_is_int(r_still[0][0], 100)
+
+        // Assigning the same key to multiple matched rows is rejected up front.
+        assert t_sql_fails(mut db, "UPDATE kv SET id = 50 WHERE id >= 1")?
+        let (_, r_unchanged) = t_rows(db.exec("SELECT id FROM kv")?)?
+        assert r_unchanged.len() == 3
+        assert t_is_int(r_unchanged[0][0], 1) && t_is_int(r_unchanged[1][0], 3)
+        assert t_is_int(r_unchanged[2][0], 100)
+
+        // Duplicate indexed values survive rowid moves, deletes and re-updates.
+        t_changed(db.exec("INSERT INTO kv VALUES (4, 'a')")?)?
+        assert t_affected(db.exec("UPDATE kv SET id = 40 WHERE id = 4")?)? == 1
+        let (_, r_a) = t_rows(db.exec("SELECT id FROM kv WHERE v = 'a'")?)?
+        assert r_a.len() == 2 && t_is_int(r_a[0][0], 1) && t_is_int(r_a[1][0], 40)
+        assert t_affected(db.exec("DELETE FROM kv WHERE id = 1")?)? == 1
+        let (_, r_a2) = t_rows(db.exec("SELECT id FROM kv WHERE v = 'a'")?)?
+        assert r_a2.len() == 1 && t_is_int(r_a2[0][0], 40)
+        assert t_affected(db.exec("UPDATE kv SET id = 400 WHERE id = 40")?)? == 1
+        let (_, r_a3) = t_rows(db.exec("SELECT id FROM kv WHERE v = 'a'")?)?
+        assert r_a3.len() == 1 && t_is_int(r_a3[0][0], 400)
+
+        // Delete the rest via PK range; table/page state and indexes stay valid.
+        assert t_affected(db.exec("DELETE FROM kv WHERE id > 50")?)? == 2
+        let (_, r_final) = t_rows(db.exec("SELECT id FROM kv")?)?
+        assert r_final.len() == 1 && t_is_int(r_final[0][0], 3)
+        let (_, r_final_b) = t_rows(db.exec("SELECT id FROM kv WHERE v = 'b'")?)?
+        assert r_final_b.len() == 0
+    }
+}
+
+test "SQL secondary index B-trees split, merge and compact under bulk writes and VACUUM" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-index-big")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE big (id INTEGER PRIMARY KEY, k INTEGER, t TEXT)")?)?
+        let tx = db.begin_tx(.Snapshot)?
+        let i: u64 = 1
+        while i <= 260 {
+            let kk: i64 = i.to_i64() - 130
+            let val = "v"
+            val.push_i64(kk)
+            let sql: str = "INSERT INTO big VALUES (${i}, ${kk}, '${val}')"
+            t_changed(tx.exec(db, sql)?)?
+            i += 1
+        }
+        let _ = t_committed(db.commit_tx(move tx)?)?
+
+        // CREATE INDEX populates from existing rows; enough entries split leaves.
+        t_changed(db.exec("CREATE INDEX idx_k ON big (k)")?)?
+        t_changed(db.exec("CREATE INDEX idx_t ON big (t)")?)?
+        let pages_full = Db.page_count(db)
+        assert pages_full > 6
+        let (_, r1) = t_rows(db.exec("SELECT id FROM big WHERE k = -129")?)?
+        assert r1.len() == 1 && t_is_int(r1[0][0], 1)
+        let (_, r_range) = t_rows(db.exec("SELECT id FROM big WHERE k >= 0 AND k <= 10")?)?
+        assert r_range.len() == 11
+        assert t_is_int(r_range[0][0], 130) && t_is_int(r_range[10][0], 140)
+        let (_, r_txt) = t_rows(db.exec("SELECT id FROM big WHERE t = 'v0'")?)?
+        assert r_txt.len() == 1 && t_is_int(r_txt[0][0], 130)
+        let (_, r_txt_miss) = t_rows(db.exec("SELECT id FROM big WHERE t = 'nope'")?)?
+        assert r_txt_miss.len() == 0
+
+        // Mass delete shrinks the table tree and both index trees via merges.
+        assert t_affected(db.exec("DELETE FROM big WHERE id > 20")?)? == 240
+        let (_, r_left) = t_rows(db.exec("SELECT id FROM big")?)?
+        assert r_left.len() == 20 && t_is_int(r_left[19][0], 20)
+        let (_, r_k_left) = t_rows(db.exec("SELECT id FROM big WHERE k >= -120 AND k <= -115")?)?
+        assert r_k_left.len() == 6
+        assert t_is_int(r_k_left[0][0], 10) && t_is_int(r_k_left[5][0], 15)
+        let (_, r_t_left) = t_rows(db.exec("SELECT id FROM big WHERE t = 'v-115'")?)?
+        assert r_t_left.len() == 1 && t_is_int(r_t_left[0][0], 15)
+        let (_, r_t_gone) = t_rows(db.exec("SELECT id FROM big WHERE t = 'v0'")?)?
+        assert r_t_gone.len() == 0
+
+        // Reinsertion uses freed pages while updating both indexes.
+        let tx2 = db.begin_tx(.Snapshot)?
+        let j: u64 = 261
+        while j <= 280 {
+            let kk: i64 = j.to_i64() - 130
+            let val = "v"
+            val.push_i64(kk)
+            let sql: str = "INSERT INTO big VALUES (${j}, ${kk}, '${val}')"
+            t_changed(tx2.exec(db, sql)?)?
+            j += 1
+        }
+        let _ = t_committed(db.commit_tx(move tx2)?)?
+        assert Db.page_count(db) <= pages_full
+        let (_, r_k_new) = t_rows(db.exec("SELECT id FROM big WHERE k >= 140 AND k <= 145")?)?
+        assert r_k_new.len() == 6
+        assert t_is_int(r_k_new[0][0], 270) && t_is_int(r_k_new[5][0], 275)
+        let (_, r_t_new) = t_rows(db.exec("SELECT id FROM big WHERE t = 'v145'")?)?
+        assert r_t_new.len() == 1 && t_is_int(r_t_new[0][0], 275)
+
+        // VACUUM rebuilds table + index trees densely and shrinks page count.
+        let pages_before_vac = Db.page_count(db)
+        t_changed(db.exec("VACUUM")?)?
+        let pages_after_vac = Db.page_count(db)
+        assert pages_after_vac < pages_before_vac
+        let (_, r_vac_k) = t_rows(db.exec("SELECT id FROM big WHERE k >= 140 AND k <= 145")?)?
+        assert r_vac_k.len() == 6
+        assert t_is_int(r_vac_k[0][0], 270) && t_is_int(r_vac_k[5][0], 275)
+        let (_, r_vac_t) = t_rows(db.exec("SELECT id FROM big WHERE t = 'v145'")?)?
+        assert r_vac_t.len() == 1 && t_is_int(r_vac_t[0][0], 275)
+        let (_, r_vac_old) = t_rows(db.exec("SELECT id FROM big WHERE t = 'v0'")?)?
+        assert r_vac_old.len() == 0
+        t_changed(db.exec("INSERT INTO big VALUES (281, 151, 'v151')")?)?
+        let (_, r_add) = t_rows(db.exec("SELECT id FROM big WHERE t = 'v151'")?)?
+        assert r_add.len() == 1 && t_is_int(r_add[0][0], 281)
+    }
+}
+
+test "SQL CREATE INDEX backfills duplicates and UPDATE moves duplicate index groups" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-index-dups")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE dup (id INTEGER PRIMARY KEY, g INTEGER, s TEXT)")?)?
+        t_changed(db.exec("INSERT INTO dup VALUES (1, 7, 'x')")?)?
+        t_changed(db.exec("INSERT INTO dup VALUES (2, 7, 'x')")?)?
+        t_changed(db.exec("INSERT INTO dup VALUES (3, NULL, NULL)")?)?
+        t_changed(db.exec("INSERT INTO dup VALUES (4, 7, 'y')")?)?
+        t_changed(db.exec("INSERT INTO dup VALUES (5, 7, 'x')")?)?
+        // Indexes created over existing rows, including duplicate values and NULLs.
+        t_changed(db.exec("CREATE INDEX dup_g ON dup (g)")?)?
+        t_changed(db.exec("CREATE INDEX dup_s ON dup (s)")?)?
+        let (_, rg) = t_rows(db.exec("SELECT id FROM dup WHERE g = 7")?)?
+        assert rg.len() == 4
+        assert t_is_int(rg[0][0], 1) && t_is_int(rg[1][0], 2)
+        assert t_is_int(rg[2][0], 4) && t_is_int(rg[3][0], 5)
+        let (_, rs) = t_rows(db.exec("SELECT id FROM dup WHERE s = 'x'")?)?
+        assert rs.len() == 3
+        assert t_is_int(rs[0][0], 1) && t_is_int(rs[1][0], 2) && t_is_int(rs[2][0], 5)
+
+        // Updating a shared indexed value moves all old list entries to the new key.
+        assert t_affected(db.exec("UPDATE dup SET g = 8 WHERE g = 7")?)? == 4
+        let (_, rg7) = t_rows(db.exec("SELECT id FROM dup WHERE g = 7")?)?
+        assert rg7.len() == 0
+        let (_, rg8) = t_rows(db.exec("SELECT id FROM dup WHERE g = 8")?)?
+        assert rg8.len() == 4 && t_is_int(rg8[0][0], 1) && t_is_int(rg8[3][0], 5)
+        let (_, rsx) = t_rows(db.exec("SELECT id FROM dup WHERE s = 'x'")?)?
+        assert rsx.len() == 3 && t_is_int(rsx[2][0], 5)
+
+        // Deleting most of a duplicate group keeps the index key alive for the rest.
+        assert t_affected(db.exec("DELETE FROM dup WHERE id <= 4")?)? == 4
+        let (_, rg_after) = t_rows(db.exec("SELECT id FROM dup WHERE g = 8")?)?
+        assert rg_after.len() == 1 && t_is_int(rg_after[0][0], 5)
+        let (_, rs_after) = t_rows(db.exec("SELECT id FROM dup WHERE s = 'x'")?)?
+        assert rs_after.len() == 1 && t_is_int(rs_after[0][0], 5)
+        assert t_affected(db.exec("UPDATE dup SET g = 9, s = 'z' WHERE id = 5")?)? == 1
+        let (_, rg_empty) = t_rows(db.exec("SELECT id FROM dup WHERE g = 8")?)?
+        assert rg_empty.len() == 0
+        let (_, rs_empty) = t_rows(db.exec("SELECT id FROM dup WHERE s = 'x'")?)?
+        assert rs_empty.len() == 0
+        let (_, rg9) = t_rows(db.exec("SELECT id FROM dup WHERE g = 9")?)?
+        assert rg9.len() == 1 && t_is_int(rg9[0][0], 5)
+        let (_, rsz) = t_rows(db.exec("SELECT id FROM dup WHERE s = 'z'")?)?
+        assert rsz.len() == 1 && t_is_int(rsz[0][0], 5)
     }
 }

@@ -12,8 +12,8 @@ pub const NO_PK: u64 = 0xffff_ffff_ffff_ffff
 
 const PAGE_HEADER: u64 = 16
 const SLOT_SIZE: u64 = 4
-/// Little-endian u32 for the ASCII bytes `CAT3`.
-priv const CATALOG_MAGIC: u32 = 0x3354_4143
+/// Little-endian u32 for the ASCII bytes `CAT4`.
+priv const CATALOG_MAGIC: u32 = 0x3454_4143
 /// Little-endian u32 for the ASCII bytes `FREE` that starts a free page.
 priv const FREE_MAGIC: u32 = 0x4545_5246
 /// Free-page header: u32 magic, u32 reserved, u64 next free page id.
@@ -60,10 +60,21 @@ pub struct TableInfo {
     pub cols: Vec<Column>
 }
 
-/// Page-0 catalog contents: table metadata plus the freelist head page id
-/// (`NONE_PAGE` when the freelist is empty).
+/// Secondary index metadata: name, owning table name, column ordinal, and
+/// index B+tree root. Non-unique; entries map an indexed column value to a
+/// sorted list of rowid keys (`encode_rowid_list`).
+pub struct IndexInfo {
+    pub name: str
+    pub table: str
+    pub col: u64
+    pub root: u64
+}
+
+/// Page-0 catalog contents: table metadata, secondary indexes and the freelist
+/// head page id (`NONE_PAGE` when the freelist is empty).
 pub struct Catalog {
     pub tables: Vec<TableInfo>
+    pub indexes: Vec<IndexInfo>
     pub free_head: u64
 }
 
@@ -238,8 +249,8 @@ priv fn kind_byte(kind: ColKind) -> u8 {
     if kind is .Int { 1 } else { 2 }
 }
 
-/// Serializes the catalog (CAT3: magic, table count, freelist head, tables);
-/// fails `Error.Sql` when it cannot fit page 0.
+/// Serializes the catalog (CAT4: magic, table count, freelist head, tables,
+/// index count, indexes); fails `Error.Sql` when it cannot fit page 0.
 pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
     let out = std.bytes.Bytes.new()
     out.push_u32_le(CATALOG_MAGIC)
@@ -256,6 +267,15 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
             out.push_str(c.name)
             out.push_byte(kind_byte(c.kind))
         }
+    }
+    out.push_u32_le(catalog.indexes.len().to_u32())
+    for idx in catalog.indexes {
+        out.push_u16_le(idx.name.len().to_u16())
+        out.push_str(idx.name)
+        out.push_u16_le(idx.table.len().to_u16())
+        out.push_str(idx.table)
+        out.push_u64_le(idx.col)
+        out.push_u64_le(idx.root)
     }
     if out.len() > PAGE_SIZE { fail Error.Sql { msg: "catalog page is full" } }
     out.resize(PAGE_SIZE, 0)
@@ -334,5 +354,51 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
         out.push(TableInfo { name: tname, root, pk_col, cols })
         ti += 1
     }
-    Catalog { tables: out, free_head }
+    if pos + 4 > page.len() { fail Error.Corrupt }
+    let index_count = b_u32(page, pos).to_u64()
+    pos += 4
+    let indexes: Vec<IndexInfo> = []
+    let ii: u64 = 0
+    while ii < index_count {
+        let iname_len = take_u16(page, mut pos)?
+        let iname = take_str(page, mut pos, iname_len)?
+        let tname_len = take_u16(page, mut pos)?
+        let itable = take_str(page, mut pos, tname_len)?
+        let col = take_u64(page, mut pos)?
+        let root = take_u64(page, mut pos)?
+        indexes.push(IndexInfo { name: iname, table: itable, col, root })
+        ii += 1
+    }
+    Catalog { tables: out, indexes, free_head }
+}
+
+// ---------------------------------------------------------------------------
+// Secondary index entry payloads: sorted u64 rowid keys, 8 bytes each.
+// ---------------------------------------------------------------------------
+
+pub fn encode_rowid_list(rowids: Vec<u64>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(rowids.len() * 8)
+    for id in rowids {
+        out.push_u64_le(id)
+    }
+    out.into_vec()
+}
+
+pub fn decode_rowid_list(data: Vec<u8>) -> Vec<u64> fails { Error } {
+    if data.len() % 8 != 0 { fail Error.Corrupt }
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let v: u64 = data[i].to_u64()
+            | (data[i + 1].to_u64() << 8)
+            | (data[i + 2].to_u64() << 16)
+            | (data[i + 3].to_u64() << 24)
+            | (data[i + 4].to_u64() << 32)
+            | (data[i + 5].to_u64() << 40)
+            | (data[i + 6].to_u64() << 48)
+            | (data[i + 7].to_u64() << 56)
+        out.push(v)
+        i += 8
+    }
+    out
 }

@@ -226,7 +226,18 @@ priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () nee
 /// (possibly new) root page id. Fails `Error.Sql` on a duplicate key or a value
 /// too large for a leaf page.
 pub fn btree_insert(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
-    let split = insert_rec(e, mut tx, root, key, value)?
+    insert_or_put(e, mut tx, root, key, value, false)?
+}
+
+/// Inserts `key -> value`, or replaces the value when `key` already exists
+/// (used by secondary indexes to extend a rowid list). Answers the possibly new
+/// root page id; fails `Error.Sql` when a value cannot fit a leaf.
+pub fn btree_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    insert_or_put(e, mut tx, root, key, value, true)?
+}
+
+priv fn insert_or_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8], allow_replace: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let split = insert_rec(e, mut tx, root, key, value, allow_replace)?
     match split {
         .None => root,
         .Some(sp) => {
@@ -239,16 +250,22 @@ pub fn btree_insert(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value:
     }
 }
 
-priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, value: [u8]) -> Option<SplitInfo> needs { std.sys.Fs } fails { Error } {
+priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, value: [u8], allow_replace: bool) -> Option<SplitInfo> needs { std.sys.Fs } fails { Error } {
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
         let entries = btree_decode_leaf(page)?
         let pos: u64 = entries.len()
+        let found = false
         let i: u64 = 0
         while i < entries.len() {
-            if entries[i].key == key { fail Error.Sql { msg: "duplicate key in index" } }
+            if entries[i].key == key {
+                if !allow_replace { fail Error.Sql { msg: "duplicate key in index" } }
+                pos = i
+                found = true
+                break
+            }
             if entries[i].key > key {
                 pos = i
                 break
@@ -261,11 +278,13 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
         let idx: u64 = 0
         let placed = false
         for ent in move entries {
-            if !placed && idx == pos {
+            if idx == pos {
                 merged.push(LeafEntry { key, value: copy.clone() })
                 placed = true
             }
-            merged.push(ent)
+            if !(found && idx == pos) {
+                merged.push(ent)
+            }
             idx += 1
         }
         if !placed {
@@ -299,7 +318,7 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
     if kind == NODE_INTERNAL {
         let node = decode_internal(page)?
         let child_id = child_for(node, key)
-        let child_split = insert_rec(e, mut tx, child_id, key, value)?
+        let child_split = insert_rec(e, mut tx, child_id, key, value, allow_replace)?
         match child_split {
             .None => return .None,
             .Some(sp) => {

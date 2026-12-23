@@ -155,7 +155,7 @@ test "btree delete merges leaves and reuses freelist pages" {
         defer Engine.close(move e)
 
         let tx1 = e.begin_write(.Snapshot)?
-        let cat0 = encode_catalog(Catalog { tables: [], free_head: NONE_PAGE })?
+        let cat0 = encode_catalog(Catalog { tables: [], indexes: [], free_head: NONE_PAGE })?
         tx1.write(0, cat0.view_of())?
         let emp = btree_empty_leaf()
         tx1.write(1, emp.view_of())?
@@ -262,7 +262,7 @@ test "btree bulk build packs sequential pages and survives mass delete" {
         defer Engine.close(move e)
 
         let tx = e.begin_write(.Snapshot)?
-        let cat0 = encode_catalog(Catalog { tables: [], free_head: NONE_PAGE })?
+        let cat0 = encode_catalog(Catalog { tables: [], indexes: [], free_head: NONE_PAGE })?
         tx.write(0, cat0.view_of())?
         let entries: Vec<LeafEntry> = []
         let big = bt_val(3, 200)
@@ -317,5 +317,52 @@ test "btree bulk build packs sequential pages and survives mass delete" {
             .Committed { .. } => {},
             .Conflict => assert false,
         }
+    }
+}
+
+test "btree put replaces values and splits when replacement grows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-put")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open(path)?
+        defer Engine.close(move e)
+        let tx = e.begin_write(.Snapshot)?
+        let cat0 = encode_catalog(Catalog { tables: [], indexes: [], free_head: NONE_PAGE })?
+        tx.write(0, cat0.view_of())?
+        let emp = btree_empty_leaf()
+        tx.write(1, emp.view_of())?
+        let root: u64 = 1
+        let small = bt_val(1, 150)
+        let i: u64 = 0
+        while i < 21 {
+            root = btree_insert(e, mut tx, root, i, small.view_of())?
+            i += 1
+        }
+        let big = bt_val(9, 800)
+        // Shrunk/growing replacement within a leaf.
+        root = btree_put(e, mut tx, root, 0, big.view_of())?
+        match btree_get(e, mut tx, root, 0)? {
+            .Some(v) => assert v.len() == 800 && v[0] == 9,
+            .None => assert false,
+        }
+        // Another large replacement overflows the leaf and splits it.
+        root = btree_put(e, mut tx, root, 1, big.view_of())?
+        match btree_get(e, mut tx, root, 1)? {
+            .Some(v) => assert v.len() == 800 && v[0] == 9,
+            .None => assert false,
+        }
+        // Putting a new key inserts it.
+        root = btree_put(e, mut tx, root, 25, small.view_of())?
+        let all = btree_collect(e, mut tx, root)?
+        assert all.len() == 22
+        assert all[0].key == 0 && all[21].key == 25
+        // Plain insert still rejects duplicates.
+        let dup: Option<Error> = try {
+            let _ = btree_insert(e, mut tx, root, 25, small.view_of())?
+            .None
+        } catch { err => .Some(err) }
+        assert bt_is_sql_error(dup)
+        e.rollback(move tx)
     }
 }
