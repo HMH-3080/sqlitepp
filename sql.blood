@@ -83,6 +83,9 @@ pub enum ScalarNode {
     InList { child: u64, values: Vec<Value>, not: bool }
     Between { child: u64, low: u64, high: u64, not: bool }
     Like { child: u64, pattern: Value, not: bool }
+    Subquery { sub: Stmt }
+    InSub { child: u64, sub: Stmt, not: bool }
+    Exists { sub: Stmt }
 }
 
 /// Flat scalar expression tree (indices into `nodes`); supports arithmetic,
@@ -427,8 +430,20 @@ priv fn parse_scalar_primary(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 f
         expect_sym(mut p, ")")?
         return push_scalar(mut nodes, ScalarNode.Cast { child, kind })
     }
+    if tok_is_word(p, "EXISTS") {
+        p.pos += 1
+        expect_sym(mut p, "(")?
+        let sub = parse_select(mut p)?
+        expect_sym(mut p, ")")?
+        return push_scalar(mut nodes, ScalarNode.Exists { sub })
+    }
     if tok_is_sym(p, "(") {
         p.pos += 1
+        if tok_is_word(p, "SELECT") || tok_is_word(p, "WITH") {
+            let sub = parse_select(mut p)?
+            expect_sym(mut p, ")")?
+            return push_scalar(mut nodes, ScalarNode.Subquery { sub })
+        }
         let id = parse_scalar_or(mut p, mut nodes)?
         expect_sym(mut p, ")")?
         return id
@@ -564,8 +579,10 @@ priv fn parse_scalar_predicate_node(mut p: Parser, mut nodes: Vec<ScalarNode>) -
     if tok_is_word(p, "IN") {
         p.pos += 1
         expect_sym(mut p, "(")?
-        if tok_is_word(p, "SELECT") {
-            fail Error.Sql { msg: "IN subquery is only supported on a column" }
+        if tok_is_word(p, "SELECT") || tok_is_word(p, "WITH") {
+            let sub = parse_select(mut p)?
+            expect_sym(mut p, ")")?
+            return push_scalar(mut nodes, ScalarNode.InSub { child: left, sub, not: negated })
         }
         let values: Vec<Value> = []
         let more = true
@@ -857,6 +874,9 @@ priv fn bind_scalar(expr: ScalarExpr, params: Vec<Value>) -> ScalarExpr fails { 
                 nodes.push(ScalarNode.Like { child, pattern: pv, not })
             },
             .InList { child, values, not } => nodes.push(ScalarNode.InList { child, values: bind_values(values, params), not }),
+            .Subquery { sub } => nodes.push(ScalarNode.Subquery { sub: bind_stmt(sub, params)? }),
+            .InSub { child, sub, not } => nodes.push(ScalarNode.InSub { child, sub: bind_stmt(sub, params)?, not }),
+            .Exists { sub } => nodes.push(ScalarNode.Exists { sub: bind_stmt(sub, params)? }),
             other => nodes.push(other),
         }
     }
@@ -991,7 +1011,188 @@ pub fn Prepared.bind(p: Prepared, params: Vec<Value>) -> Stmt fails { Error } {
     bind_stmt(move p.stmt.clone(), params)?
 }
 
+priv struct CteDef {
+    name: str
+    stmt: Stmt
+}
+
+priv fn apply_cte_col_names(move stmt: Stmt, cols: Vec<str>) -> Stmt fails { Error } {
+    if cols.len() == 0 { return stmt }
+    match stmt {
+        .Select { table, joins, cols: sel_cols, distinct, cond, group_by, having, order_by, limit, offset } => {
+            match sel_cols {
+                .All => fail Error.Sql { msg: "CTE column list requires an explicit select list" },
+                .Items(items) => {
+                    if items.len() != cols.len() { fail Error.Sql { msg: "CTE column list length mismatch" } }
+                    let new_items: Vec<SelectItem> = []
+                    let i: u64 = 0
+                    for it in move items {
+                        let cname = cols[i].clone()
+                        match it {
+                            .Column { name, alias: _ } => new_items.push(SelectItem.Column { name, alias: .Some(cname) }),
+                            .Aggregate { call, alias: _ } => new_items.push(SelectItem.Aggregate { call, alias: .Some(cname) }),
+                            .Expr { expr, alias: _ } => new_items.push(SelectItem.Expr { expr, alias: .Some(cname) }),
+                        }
+                        i += 1
+                    }
+                    Stmt.Select { table, joins, cols: SelectList.Items(new_items), distinct, cond, group_by, having, order_by, limit, offset }
+                },
+            }
+        },
+        _ => fail Error.Sql { msg: "CTE body must be SELECT" },
+    }
+}
+
+priv fn subst_where(move cond: Where, ctes: Vec<CteDef>) -> Where fails { Error } {
+    let Where { nodes: old_nodes, root } = cond
+    let nodes: Vec<ExprNode> = []
+    for node in old_nodes {
+        match node {
+            .InSub { col, sub, not } => nodes.push(ExprNode.InSub { col: col.clone(), sub: subst_stmt(sub.clone(), ctes)?, not }),
+            .Exists { sub } => nodes.push(ExprNode.Exists { sub: subst_stmt(sub.clone(), ctes)? }),
+            other => nodes.push(other.clone()),
+        }
+    }
+    Where { nodes, root }
+}
+
+priv fn subst_table_ref(table: TableRef, ctes: Vec<CteDef>) -> TableRef fails { Error } {
+    let TableRef { name, alias, subs } = table
+    if subs.len() > 0 {
+        let new_subs: Vec<Stmt> = []
+        for s in subs { new_subs.push(subst_stmt(s.clone(), ctes)?) }
+        return TableRef { name: name.clone(), alias: alias.clone(), subs: new_subs }
+    }
+    let i: u64 = 0
+    while i < ctes.len() {
+        if ctes[i].name == name {
+            let cte_name = ctes[i].name.clone()
+            let new_alias: str = if alias.len() > 0 { alias.clone() } else { cte_name }
+            let sub = ctes[i].stmt.clone()
+            let new_subs: Vec<Stmt> = [sub]
+            return TableRef { name: "", alias: new_alias, subs: new_subs }
+        }
+        i += 1
+    }
+    TableRef { name: name.clone(), alias: alias.clone(), subs: [] }
+}
+
+priv fn subst_scalar_for_cte(expr: ScalarExpr, ctes: Vec<CteDef>) -> ScalarExpr fails { Error } {
+    let nodes: Vec<ScalarNode> = []
+    let old_nodes: Vec<ScalarNode> = expr.nodes.clone()
+    for node in move old_nodes {
+        match node {
+            .Subquery { sub } => nodes.push(ScalarNode.Subquery { sub: subst_stmt(sub, ctes)? }),
+            .InSub { child, sub, not } => nodes.push(ScalarNode.InSub { child, sub: subst_stmt(sub, ctes)?, not }),
+            .Exists { sub } => nodes.push(ScalarNode.Exists { sub: subst_stmt(sub, ctes)? }),
+            other => nodes.push(other),
+        }
+    }
+    ScalarExpr { nodes, root: expr.root }
+}
+
+priv fn subst_stmt(move stmt: Stmt, ctes: Vec<CteDef>) -> Stmt fails { Error } {
+    match stmt {
+        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => {
+            let new_table = subst_table_ref(table, ctes)?
+            let new_joins: Vec<JoinClause> = []
+            for j in joins {
+                let JoinClause { kind, table: jt, cond: jc, using_cols } = j
+                new_joins.push(JoinClause {
+                    kind,
+                    table: subst_table_ref(jt, ctes)?,
+                    cond: subst_where(jc.clone(), ctes)?,
+                    using_cols: using_cols.clone(),
+                })
+            }
+            let new_cols: SelectList = match cols {
+                .All => SelectList.All,
+                .Items(items) => {
+                    let out_items: Vec<SelectItem> = []
+                    for it in move items {
+                        match it {
+                            .Expr { expr, alias } => out_items.push(SelectItem.Expr { expr: subst_scalar_for_cte(expr, ctes)?, alias }),
+                            other => out_items.push(other),
+                        }
+                    }
+                    SelectList.Items(out_items)
+                },
+            }
+            let new_group: Vec<ScalarExpr> = []
+            for g in group_by { new_group.push(subst_scalar_for_cte(g, ctes)?) }
+            let new_having = subst_where(having, ctes)?
+            let new_order: Vec<OrderTerm> = []
+            for t in order_by {
+                let key = match t.key.clone() {
+                    .Column { name } => OrderKey.Column { name },
+                    .Aggregate { call } => OrderKey.Aggregate { call },
+                    .Expr { expr } => OrderKey.Expr { expr: subst_scalar_for_cte(expr, ctes)? },
+                }
+                new_order.push(OrderTerm { key, desc: t.desc })
+            }
+            Stmt.Select {
+                table: new_table, joins: new_joins, cols: new_cols, distinct,
+                cond: subst_where(cond, ctes)?, group_by: new_group, having: new_having,
+                order_by: new_order, limit, offset,
+            }
+        },
+        .Update { table, sets, cond } => {
+            let new_sets: Vec<Assignment> = []
+            for a in sets {
+                new_sets.push(Assignment { col: a.col.clone(), expr: subst_scalar_for_cte(a.expr, ctes)? })
+            }
+            Stmt.Update { table, sets: new_sets, cond: subst_where(cond, ctes)? }
+        },
+        .Delete { table, cond } => Stmt.Delete { table, cond: subst_where(cond, ctes)? },
+        other => other,
+    }
+}
+
+priv fn parse_with_query(mut p: Parser) -> Stmt fails { Error } {
+    expect_word(mut p, "WITH")?
+    if tok_is_word(p, "RECURSIVE") { fail Error.Sql { msg: "recursive CTE is not supported yet" } }
+    let ctes: Vec<CteDef> = []
+    let more = true
+    while more {
+        let name = take_name(mut p)?
+        let di: u64 = 0
+        while di < ctes.len() {
+            if ctes[di].name == name { fail Error.Sql { msg: "duplicate CTE name: $name" } }
+            di += 1
+        }
+        let col_names: Vec<str> = []
+        if tok_is_sym(p, "(") {
+            p.pos += 1
+            let cmore = true
+            while cmore {
+                col_names.push(take_name(mut p)?)
+                if tok_is_sym(p, ",") {
+                    p.pos += 1
+                } else {
+                    cmore = false
+                }
+            }
+            expect_sym(mut p, ")")?
+        }
+        expect_word(mut p, "AS")?
+        expect_sym(mut p, "(")?
+        let body = parse_select(mut p)?
+        expect_sym(mut p, ")")?
+        let renamed = apply_cte_col_names(move body, col_names)?
+        let resolved = subst_stmt(renamed, ctes)?
+        ctes.push(CteDef { name, stmt: resolved })
+        if tok_is_sym(p, ",") {
+            p.pos += 1
+        } else {
+            more = false
+        }
+    }
+    let main_stmt = parse_stmt(mut p)?
+    subst_stmt(main_stmt, ctes)?
+}
+
 priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
+    if tok_is_word(p, "WITH") { return parse_with_query(mut p)? }
     if tok_is_word(p, "CREATE") { return parse_create(mut p)? }
     if tok_is_word(p, "DROP") { return parse_drop(mut p)? }
     if tok_is_word(p, "ALTER") { return parse_alter(mut p)? }
@@ -1469,6 +1670,7 @@ priv fn parse_table_ref(mut p: Parser) -> TableRef fails { Error } {
 }
 
 priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
+    if tok_is_word(p, "WITH") { return parse_with_query(mut p)? }
     expect_word(mut p, "SELECT")?
     let distinct = false
     if tok_is_word(p, "DISTINCT") {

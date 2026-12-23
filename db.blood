@@ -2001,6 +2001,8 @@ priv enum SubEval {
     None
     Values { values: Vec<Value> }
     Exists { yes: bool }
+    Scalar { value: Value }
+    ScalarSubs { subs: Vec<SubEval> }
 }
 
 priv fn eval_in(cell: Value, values: Vec<Value>, not: bool) -> Tri {
@@ -2070,7 +2072,15 @@ priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Ve
             .Exists { yes } => if yes { .T } else { .F },
             _ => .F,
         },
-        .Scalar { expr } => scalar_truth(eval_scalar(scope, expr, row, expr.root)?),
+        .Scalar { expr } => {
+            let ssubs: Vec<SubEval> = match subs[id] {
+                .ScalarSubs { subs: inner } => inner.clone(),
+                _ => [],
+            }
+            let no_matched: Vec<Vec<Value>> = []
+            let no_group: Vec<u64> = []
+            scalar_truth(eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, ssubs, expr.root)?)
+        },
     }
 }
 
@@ -2144,25 +2154,40 @@ priv fn conjunct_preds(cond: Where) -> Vec<Pred> {
 }
 
 priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, move sub: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    run_subquery_ctx(e, mut tx, catalog, move sub, false, empty_scope(), [])?
+}
+
+priv fn run_subquery_ctx(e: view Engine, mut tx: WriteTx, catalog: Catalog, move sub: Stmt, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match move sub {
-        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
+        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } =>
+            exec_select_ctx(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, has_outer, outer_scope, outer_row)?,
         _ => fail Error.Sql { msg: "only SELECT statements are allowed as subqueries" },
     }
 }
 
-priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Where) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, expr: ScalarExpr, outer_scope: ColumnScope, outer_row: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let out: Vec<SubEval> = []
     let i: u64 = 0
-    while i < cond.nodes.len() {
-        match cond.nodes[i] {
-            .InSub { col: _, sub, not: _ } => {
+    while i < expr.nodes.len() {
+        match expr.nodes[i] {
+            .Subquery { sub } => {
                 let sub_stmt = sub.clone()
-                let res = run_subquery(e, mut tx, catalog, move sub_stmt)?
+                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
                 match res {
                     .Rows { columns, rows } => {
-                        if columns.len() != 1 {
-                            fail Error.Sql { msg: "IN subquery must return exactly one column" }
-                        }
+                        if columns.len() != 1 { fail Error.Sql { msg: "scalar subquery must return exactly one column" } }
+                        let val: Value = if rows.len() > 0 { rows[0][0].clone() } else { Value.Null }
+                        out.push(SubEval.Scalar { value: val })
+                    },
+                    .Changed { .. } => fail Error.Sql { msg: "subquery must be SELECT" },
+                }
+            },
+            .InSub { child: _, sub, not: _ } => {
+                let sub_stmt = sub.clone()
+                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
+                match res {
+                    .Rows { columns, rows } => {
+                        if columns.len() != 1 { fail Error.Sql { msg: "IN subquery must return exactly one column" } }
                         let vals: Vec<Value> = []
                         for row in move rows {
                             if row.len() != 1 { fail Error.Corrupt }
@@ -2175,7 +2200,7 @@ priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Wh
             },
             .Exists { sub } => {
                 let sub_stmt = sub.clone()
-                let res = run_subquery(e, mut tx, catalog, move sub_stmt)?
+                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
                 let yes = match res {
                     .Rows { columns: _, rows } => rows.len() > 0,
                     .Changed { .. } => false,
@@ -2187,6 +2212,67 @@ priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Wh
         i += 1
     }
     out
+}
+
+priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Where, outer_scope: ColumnScope, outer_row: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let out: Vec<SubEval> = []
+    let i: u64 = 0
+    while i < cond.nodes.len() {
+        match cond.nodes[i] {
+            .InSub { col: _, sub, not: _ } => {
+                let sub_stmt = sub.clone()
+                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
+                match res {
+                    .Rows { columns, rows } => {
+                        if columns.len() != 1 { fail Error.Sql { msg: "IN subquery must return exactly one column" } }
+                        let vals: Vec<Value> = []
+                        for row in move rows {
+                            if row.len() != 1 { fail Error.Corrupt }
+                            vals.push(row[0].clone())
+                        }
+                        out.push(SubEval.Values { values: vals })
+                    },
+                    .Changed { .. } => fail Error.Sql { msg: "subquery must be SELECT" },
+                }
+            },
+            .Exists { sub } => {
+                let sub_stmt = sub.clone()
+                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
+                let yes = match res {
+                    .Rows { columns: _, rows } => rows.len() > 0,
+                    .Changed { .. } => false,
+                }
+                out.push(SubEval.Exists { yes })
+            },
+            .Scalar { expr } => {
+                let inner = prepare_scalar_subs(e, mut tx, catalog, expr, outer_scope, outer_row)?
+                out.push(SubEval.ScalarSubs { subs: inner })
+            },
+            _ => out.push(SubEval.None),
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn prepare_projection_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, projections: Vec<ProjItem>, scope: ColumnScope, row: Vec<Value>) -> Vec<Vec<SubEval>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let out: Vec<Vec<SubEval>> = []
+    let j: u64 = 0
+    while j < projections.len() {
+        match projections[j] {
+            .Expr { expr } => out.push(prepare_scalar_subs(e, mut tx, catalog, expr, scope, row)?),
+            _ => out.push([]),
+        }
+        j += 1
+    }
+    out
+}
+
+priv fn prepare_order_key_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, key: OrderKey, scope: ColumnScope, row: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    match key {
+        .Expr { expr } => prepare_scalar_subs(e, mut tx, catalog, expr, scope, row)?,
+        _ => [],
+    }
 }
 
 priv fn reverse_ordering(ord: std.Ordering) -> std.Ordering {
@@ -2484,7 +2570,11 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
         .Scalar { expr } => {
             if group.len() == 0 && scalar_has_column(expr) { return .U }
             let rep: Vec<Value> = if group.len() > 0 { matched[group[0]].clone() } else { [] }
-            let v = eval_scalar_ctx(scope, expr, rep, matched, group, true, expr.root)?
+            let ssubs: Vec<SubEval> = match subs[id] {
+                .ScalarSubs { subs: inner } => inner.clone(),
+                _ => [],
+            }
+            let v = eval_scalar_ctx(scope, expr, rep, matched, group, true, ssubs, expr.root)?
             scalar_truth(v)
         },
     }
@@ -2605,6 +2695,8 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
         joined: false,
         sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
         using_merges: [],
+        outer_cols_len: 0,
+        local_sources_n: 1,
     }
     let set_idx: Vec<u64> = []
     let set_vals: Vec<Value> = []
@@ -2666,7 +2758,6 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
     }
     validate_where_scalars(scope, cond)?
     let col_map = resolve_where_cols(cols, cond)?
-    let sub_map = prepare_subs(e, mut tx, catalog, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
     let old_rows: Vec<PreparedInsert> = []
     for ent in move candidates {
@@ -2674,7 +2765,8 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        if row_matches_where(scope, row, cond, col_map, sub_map)? {
+        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row)?
+        if row_matches_where(scope, row, cond, col_map, row_subs)? {
             old_rows.push(PreparedInsert { key, row })
         }
     }
@@ -2685,12 +2777,15 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
     while i < old_rows.len() {
         let old_row = old_rows[i].row.clone()
         let nr = old_row.clone()
+        let no_m: Vec<Vec<Value>> = []
+        let no_g: Vec<u64> = []
         let si: u64 = 0
         while si < set_idx.len() {
             let raw_val = if all_const {
                 set_vals[si].clone()
             } else {
-                eval_scalar(scope, set_exprs[si], old_row, set_exprs[si].root)?
+                let ex_subs = prepare_scalar_subs(e, mut tx, catalog, set_exprs[si], scope, old_row)?
+                eval_scalar_ctx(scope, set_exprs[si], old_row, no_m, no_g, false, ex_subs, set_exprs[si].root)?
             }
             let ci = set_idx[si]
             nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].name)?
@@ -3118,12 +3213,13 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
         joined: false,
         sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
         using_merges: [],
+        outer_cols_len: 0,
+        local_sources_n: 1,
     }
     let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(cols, preds)?
     validate_where_scalars(scope, cond)?
     let col_map = resolve_where_cols(cols, cond)?
-    let sub_map = prepare_subs(e, mut tx, catalog, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
     let affected: u64 = 0
     let roots_changed = false
@@ -3132,7 +3228,8 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        if row_matches_where(scope, row, cond, col_map, sub_map)? {
+        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row)?
+        if row_matches_where(scope, row, cond, col_map, row_subs)? {
             if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, row)? {
                 roots_changed = true
             }
@@ -3253,6 +3350,87 @@ priv struct ColumnScope {
     joined: bool
     sources: Vec<JoinSource>
     using_merges: Vec<UsingMerge>
+    outer_cols_len: u64
+    local_sources_n: u64
+}
+
+priv fn empty_scope() -> ColumnScope {
+    ColumnScope { cols: [], joined: false, sources: [], using_merges: [], outer_cols_len: 0, local_sources_n: 0 }
+}
+
+priv fn scope_with_outer(local: ColumnScope, outer: ColumnScope) -> ColumnScope {
+    let base = outer.cols.len()
+    let cols: Vec<Column> = []
+    let oi: u64 = 0
+    while oi < outer.cols.len() {
+        cols.push(outer.cols[oi].clone())
+        oi += 1
+    }
+    let li: u64 = 0
+    while li < local.cols.len() {
+        cols.push(local.cols[li].clone())
+        li += 1
+    }
+    let local_n = local.sources.len()
+    let sources: Vec<JoinSource> = []
+    let lsi: u64 = 0
+    while lsi < local.sources.len() {
+        let s = local.sources[lsi]
+        sources.push(JoinSource { qualifier: s.qualifier.clone(), start: s.start + base, ncols: s.ncols })
+        lsi += 1
+    }
+    let osi: u64 = 0
+    while osi < outer.sources.len() {
+        let s = outer.sources[osi]
+        sources.push(JoinSource { qualifier: s.qualifier.clone(), start: s.start, ncols: s.ncols })
+        osi += 1
+    }
+    let merges: Vec<UsingMerge> = []
+    let lmi: u64 = 0
+    while lmi < local.using_merges.len() {
+        let m = local.using_merges[lmi]
+        merges.push(UsingMerge { name: m.name.clone(), left: m.left + base, right: m.right + base, index: m.index + base })
+        lmi += 1
+    }
+    let omi: u64 = 0
+    while omi < outer.using_merges.len() {
+        let m = outer.using_merges[omi]
+        merges.push(UsingMerge { name: m.name.clone(), left: m.left, right: m.right, index: m.index })
+        omi += 1
+    }
+    ColumnScope {
+        cols,
+        joined: local.joined,
+        sources,
+        using_merges: merges,
+        outer_cols_len: base,
+        local_sources_n: local_n,
+    }
+}
+
+priv fn prepend_outer(outer_row: Vec<Value>, local_row: Vec<Value>, outer_len: u64) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let i: u64 = 0
+    while i < outer_len {
+        if i < outer_row.len() { out.push(outer_row[i].clone()) } else { out.push(Value.Null) }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < local_row.len() {
+        out.push(local_row[j].clone())
+        j += 1
+    }
+    out
+}
+
+priv fn null_row(n: u64) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(Value.Null)
+        i += 1
+    }
+    out
 }
 
 priv struct ScopeBuild {
@@ -3411,7 +3589,8 @@ priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: Ta
         }
         uj += 1
     }
-    ScopeBuild { scope: ColumnScope { cols, joined: joins.len() > 0, sources, using_merges }, base_data, join_data }
+    let local_sources_n = sources.len()
+    ScopeBuild { scope: ColumnScope { cols, joined: joins.len() > 0, sources, using_merges, outer_cols_len: 0, local_sources_n }, base_data, join_data }
 }
 
 priv fn using_merge_opt(scope: ColumnScope, name: str) -> Option<u64> {
@@ -3423,51 +3602,89 @@ priv fn using_merge_opt(scope: ColumnScope, name: str) -> Option<u64> {
     .None
 }
 
+priv fn find_source_col(scope: ColumnScope, si: u64, cname: str) -> Option<u64> {
+    let s = scope.sources[si]
+    let j: u64 = 0
+    while j < s.ncols {
+        if scope.cols[s.start + j].name == cname { return .Some(s.start + j) }
+        j += 1
+    }
+    .None
+}
+
 priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
     let parts = name.split(".")
     if parts.len() == 2 {
         let qual = parts[0]
         let cname = parts[1]
         let si: u64 = 0
-        while si < scope.sources.len() {
+        while si < scope.local_sources_n {
             if scope.sources[si].qualifier == qual {
-                let start = scope.sources[si].start
-                let n = scope.sources[si].ncols
-                let j: u64 = 0
-                while j < n {
-                    if scope.cols[start + j].name == cname { return start + j }
-                    j += 1
+                match find_source_col(scope, si, cname) {
+                    .Some(idx) => return idx,
+                    .None => fail Error.Sql { msg: "no such column: $name" },
                 }
-                fail Error.Sql { msg: "no such column: $name" }
             }
             si += 1
         }
+        let matched_outer = false
+        si = scope.local_sources_n
+        while si < scope.sources.len() {
+            if scope.sources[si].qualifier == qual {
+                matched_outer = true
+                match find_source_col(scope, si, cname) {
+                    .Some(idx) => return idx,
+                    .None => fail Error.Sql { msg: "no such column: $name" },
+                }
+            }
+            si += 1
+        }
+        if matched_outer { fail Error.Sql { msg: "no such column: $name" } }
         fail Error.Sql { msg: "no such table name/alias: $qual" }
     }
     if parts.len() != 1 { fail Error.Sql { msg: "invalid column reference: $name" } }
     let cname = parts[0]
-    let found_count: u64 = 0
-    let found_idx: u64 = 0
+    let local_count: u64 = 0
+    let local_idx: u64 = 0
     let si: u64 = 0
-    while si < scope.sources.len() {
-        let start = scope.sources[si].start
-        let n = scope.sources[si].ncols
-        let j: u64 = 0
-        while j < n {
-            if scope.cols[start + j].name == cname {
-                if found_count == 0 { found_idx = start + j }
-                found_count += 1
-            }
-            j += 1
+    while si < scope.local_sources_n {
+        match find_source_col(scope, si, cname) {
+            .Some(idx) => {
+                if local_count == 0 { local_idx = idx }
+                local_count += 1
+            },
+            .None => {},
         }
         si += 1
     }
-    if found_count == 0 { fail Error.Sql { msg: "no such column: $cname" } }
-    if found_count == 1 { return found_idx }
-    match using_merge_opt(scope, cname) {
-        .Some(mi) => mi,
-        .None => fail Error.Sql { msg: "ambiguous column: $cname" },
+    if local_count == 1 { return local_idx }
+    if local_count > 1 {
+        match using_merge_opt(scope, cname) {
+            .Some(mi) => return mi,
+            .None => fail Error.Sql { msg: "ambiguous column: $cname" },
+        }
     }
+    let outer_count: u64 = 0
+    let outer_idx: u64 = 0
+    si = scope.local_sources_n
+    while si < scope.sources.len() {
+        match find_source_col(scope, si, cname) {
+            .Some(idx) => {
+                if outer_count == 0 { outer_idx = idx }
+                outer_count += 1
+            },
+            .None => {},
+        }
+        si += 1
+    }
+    if outer_count == 1 { return outer_idx }
+    if outer_count > 1 {
+        match using_merge_opt(scope, cname) {
+            .Some(mi) => return mi,
+            .None => fail Error.Sql { msg: "ambiguous column: $cname" },
+        }
+    }
+    fail Error.Sql { msg: "no such column: $cname" }
 }
 
 priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
@@ -3476,16 +3693,16 @@ priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
         let qual = parts[0]
         let cname = parts[1]
         let si: u64 = 0
+        while si < scope.local_sources_n {
+            if scope.sources[si].qualifier == qual {
+                return find_source_col(scope, si, cname)
+            }
+            si += 1
+        }
+        si = scope.local_sources_n
         while si < scope.sources.len() {
             if scope.sources[si].qualifier == qual {
-                let start = scope.sources[si].start
-                let n = scope.sources[si].ncols
-                let j: u64 = 0
-                while j < n {
-                    if scope.cols[start + j].name == cname { return .Some(start + j) }
-                    j += 1
-                }
-                return .None
+                return find_source_col(scope, si, cname)
             }
             si += 1
         }
@@ -3493,24 +3710,36 @@ priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
     }
     if parts.len() != 1 { return .None }
     let cname = parts[0]
-    let count: u64 = 0
-    let idx: u64 = 0
+    let local_count: u64 = 0
+    let local_idx: u64 = 0
     let si: u64 = 0
-    while si < scope.sources.len() {
-        let start = scope.sources[si].start
-        let n = scope.sources[si].ncols
-        let j: u64 = 0
-        while j < n {
-            if scope.cols[start + j].name == cname {
-                if count == 0 { idx = start + j }
-                count += 1
-            }
-            j += 1
+    while si < scope.local_sources_n {
+        match find_source_col(scope, si, cname) {
+            .Some(idx) => {
+                if local_count == 0 { local_idx = idx }
+                local_count += 1
+            },
+            .None => {},
         }
         si += 1
     }
-    if count == 1 { return .Some(idx) }
-    if count > 1 { return using_merge_opt(scope, cname) }
+    if local_count == 1 { return .Some(local_idx) }
+    if local_count > 1 { return using_merge_opt(scope, cname) }
+    let outer_count: u64 = 0
+    let outer_idx: u64 = 0
+    si = scope.local_sources_n
+    while si < scope.sources.len() {
+        match find_source_col(scope, si, cname) {
+            .Some(idx) => {
+                if outer_count == 0 { outer_idx = idx }
+                outer_count += 1
+            },
+            .None => {},
+        }
+        si += 1
+    }
+    if outer_count == 1 { return .Some(outer_idx) }
+    if outer_count > 1 { return using_merge_opt(scope, cname) }
     .None
 }
 
@@ -3663,6 +3892,14 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
             s.push(")")
             s
         },
+        .Subquery { sub: _ } => "(subquery)",
+        .InSub { child, sub: _, not } => {
+            let s = "("
+            s.push(scalar_label_rec(expr, child))
+            if not { s.push(" NOT IN (subquery))") } else { s.push(" IN (subquery))") }
+            s
+        },
+        .Exists { sub: _ } => "EXISTS(subquery)",
     }
 }
 
@@ -3866,6 +4103,8 @@ priv fn validate_grouped_scalar(scope: ColumnScope, expr: ScalarExpr, id: u64, g
             validate_grouped_scalar(scope, expr, low, group_by, group_idx)?
             validate_grouped_scalar(scope, expr, high, group_by, group_idx)?
         },
+        .Subquery { sub: _ } | .Exists { sub: _ } => {},
+        .InSub { child, sub: _, not: _ } => validate_grouped_scalar(scope, expr, child, group_by, group_idx)?,
     }
 }
 
@@ -3895,10 +4134,17 @@ priv fn scalar_as_text(v: Value) -> str {
 priv fn eval_scalar(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, id: u64) -> Value fails { Error } {
     let no_matched: Vec<Vec<Value>> = []
     let no_group: Vec<u64> = []
-    eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, id)?
+    let no_subs: Vec<SubEval> = []
+    eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, no_subs, id)?
 }
 
-priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, id: u64) -> Value fails { Error } {
+priv fn eval_scalar_plain(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, subs: Vec<SubEval>) -> Value fails { Error } {
+    let no_matched: Vec<Vec<Value>> = []
+    let no_group: Vec<u64> = []
+    eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, subs, expr.root)?
+}
+
+priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, id: u64) -> Value fails { Error } {
     match expr.nodes[id] {
         .Literal { value } => value.clone(),
         .Column { name } => {
@@ -3922,7 +4168,7 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?
         },
         .Neg { child } => {
-            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, child)?
+            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
             match v {
                 .Null => Value.Null,
                 .Int(n) => Value.Int(0i64.wrapping_sub(n)),
@@ -3931,8 +4177,8 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             }
         },
         .Binary { op, left, right } => {
-            let a = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, left)?
-            let b = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, right)?
+            let a = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left)?
+            let b = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right)?
             match op {
                 .Concat => {
                     if value_is_null(a) || value_is_null(b) { Value.Null }
@@ -3990,9 +4236,9 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
                 },
             }
         },
-        .Func { name, args } => eval_scalar_func(scope, expr, row, matched, grp, allow_agg, name, args)?,
+        .Func { name, args } => eval_scalar_func(scope, expr, row, matched, grp, allow_agg, subs, name, args)?,
         .Cast { child, kind } => {
-            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, child)?
+            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
             scalar_cast(v, kind)
         },
         .Case { operand, whens, else_child } => {
@@ -4000,12 +4246,12 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             let chosen: Option<Value> = .None
             match operand {
                 .Some(opid) => {
-                    let opval = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, opid)?
+                    let opval = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, opid)?
                     while wi < whens.len() {
                         let cw = whens[wi]
-                        let whenv = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, cw.cond)?
+                        let whenv = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.cond)?
                         if pred_tri(opval, .Eq, whenv) is .T {
-                            chosen = .Some(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, cw.then)?)
+                            chosen = .Some(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.then)?)
                             break
                         }
                         wi += 1
@@ -4014,9 +4260,9 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
                 .None => {
                     while wi < whens.len() {
                         let cw = whens[wi]
-                        let cond = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, cw.cond)?
+                        let cond = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.cond)?
                         if scalar_truth(cond) is .T {
-                            chosen = .Some(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, cw.then)?)
+                            chosen = .Some(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.then)?)
                             break
                         }
                         wi += 1
@@ -4026,32 +4272,32 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             match chosen {
                 .Some(v) => v,
                 .None => match else_child {
-                    .Some(e) => eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, e)?,
+                    .Some(e) => eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, e)?,
                     .None => Value.Null,
                 },
             }
         },
         .Cmp { op, left, right } => {
-            let a = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, left)?
-            let b = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, right)?
+            let a = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left)?
+            let b = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right)?
             tri_to_value(pred_tri(a, op, b))
         },
         .And { left, right } => {
-            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, left)?)
-            let b = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, right)?)
+            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left)?)
+            let b = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right)?)
             tri_to_value(tri_and(a, b))
         },
         .Or { left, right } => {
-            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, left)?)
-            let b = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, right)?)
+            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left)?)
+            let b = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right)?)
             tri_to_value(tri_or(a, b))
         },
         .Not { child } => {
-            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, child)?)
+            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?)
             tri_to_value(tri_not(a))
         },
         .IsNull { child, not } => {
-            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, child)?
+            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
             let is = value_is_null(v)
             if not {
                 Value.Int(if is { 0 } else { 1 })
@@ -4060,19 +4306,38 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             }
         },
         .InList { child, values, not } => {
-            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, child)?
+            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
             tri_to_value(eval_in(cell, values, not))
         },
         .Between { child, low, high, not } => {
-            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, child)?
-            let lo = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, low)?
-            let hi = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, high)?
+            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
+            let lo = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, low)?
+            let hi = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, high)?
             let t = tri_and(pred_tri(cell, .Ge, lo), pred_tri(cell, .Le, hi))
             tri_to_value(if not { tri_not(t) } else { t })
         },
         .Like { child, pattern, not } => {
-            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, child)?
+            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
             tri_to_value(eval_like(cell, pattern, not))
+        },
+        .Subquery { sub: _ } => {
+            match subs[id] {
+                .Scalar { value } => value.clone(),
+                _ => Value.Null,
+            }
+        },
+        .InSub { child, sub: _, not } => {
+            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
+            match subs[id] {
+                .Values { values } => tri_to_value(eval_in(cell, values, not)),
+                _ => Value.Null,
+            }
+        },
+        .Exists { sub: _ } => {
+            match subs[id] {
+                .Exists { yes } => Value.Int(if yes { 1 } else { 0 }),
+                _ => Value.Int(0),
+            }
         },
     }
 }
@@ -4118,11 +4383,11 @@ priv fn scalar_cast(v: Value, kind: ColKind) -> Value {
     }
 }
 
-priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, name: str, args: Vec<u64>) -> Value fails { Error } {
+priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, name: str, args: Vec<u64>) -> Value fails { Error } {
     let vals: Vec<Value> = []
     let i: u64 = 0
     while i < args.len() {
-        vals.push(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, args[i])?)
+        vals.push(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, args[i])?)
         i += 1
     }
     if ci_eq(name, "lower") || ci_eq(name, "upper") || ci_eq(name, "trim") || ci_eq(name, "ltrim") || ci_eq(name, "rtrim") ||
@@ -4347,7 +4612,7 @@ priv fn validate_nonagg_order(scope: ColumnScope, projections: Vec<ProjItem>, ou
     }
 }
 
-priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, out_names: Vec<str>, key: OrderKey, row: Vec<Value>) -> Value fails { Error } {
+priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, out_names: Vec<str>, key: OrderKey, row: Vec<Value>, proj_subs: Vec<Vec<SubEval>>, key_subs: Vec<SubEval>) -> Value fails { Error } {
     match key {
         .Column { name } => {
             match scope_col_opt(scope, name) {
@@ -4361,7 +4626,7 @@ priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, o
                             match projections[k] {
                                 .Col { idx } => { val = row[idx].clone(); found = true; break },
                                 .Merge { left, right } => { val = coalesced_value(row, left, right); found = true; break },
-                                .Expr { expr } => { val = eval_scalar(scope, expr, row, expr.root)?; found = true; break },
+                                .Expr { expr } => { val = eval_scalar_plain(scope, expr, row, proj_subs[k])?; found = true; break },
                                 .Agg { call: _, ci: _ } => {},
                             }
                         }
@@ -4372,7 +4637,7 @@ priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, o
                 },
             }
         },
-        .Expr { expr } => eval_scalar(scope, expr, row, expr.root)?,
+        .Expr { expr } => eval_scalar_plain(scope, expr, row, key_subs)?,
         .Aggregate { call: _ } => fail Error.Sql { msg: "aggregate in ORDER BY requires GROUP BY or aggregate query" },
     }
 }
@@ -4404,7 +4669,7 @@ priv fn validate_agg_order(scope: ColumnScope, out_names: Vec<str>, group_by: Ve
     }
 }
 
-priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: Vec<u64>, projections: Vec<ProjItem>, out_names: Vec<str>, out_row: Vec<Value>, key: OrderKey) -> Value fails { Error } {
+priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: Vec<u64>, projections: Vec<ProjItem>, out_names: Vec<str>, out_row: Vec<Value>, key: OrderKey, expr_subs: Vec<SubEval>) -> Value fails { Error } {
     match key {
         .Column { name } => {
             let alias_found = false
@@ -4453,8 +4718,8 @@ priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: V
         },
         .Expr { expr } => {
             if grp.len() == 0 && scalar_has_column(expr) { return Value.Null }
-            let rep: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { [] }
-            eval_scalar_ctx(scope, expr, rep, matched, grp, true, expr.root)?
+            let rep: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
+            eval_scalar_ctx(scope, expr, rep, matched, grp, true, expr_subs, expr.root)?
         },
     }
 }
@@ -4515,8 +4780,18 @@ priv fn using_where(scope: ColumnScope, ji: u64, cols: Vec<str>) -> Where fails 
 }
 
 priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    exec_select_ctx(e, mut tx, table, joins, move sel, distinct, cond, group_by, having, order_by, limit, offset, catalog, false, empty_scope(), [])?
+}
+
+priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let built = build_scope(e, mut tx, catalog, table, joins)?
-    let ScopeBuild { scope, base_data, join_data } = built
+    let ScopeBuild { scope: local_scope, base_data, join_data } = built
+    let scope = if has_outer {
+        scope_with_outer(local_scope, outer_scope)
+    } else {
+        local_scope
+    }
+    let local_start = scope.outer_cols_len
     let all_cols: Vec<Column> = scope.cols.clone()
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let star_select = false
@@ -4583,7 +4858,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
         ujs += 1
     }
     if star_select {
-        let i: u64 = 0
+        let i: u64 = local_start
         while i < all_cols.len() {
             if !skip_using.contains(i) {
                 let mut_merge = false
@@ -4673,7 +4948,6 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
     }
 
     let having_col_map = resolve_where_cols_scope(scope, having)?
-    let having_subs = prepare_subs(e, mut tx, catalog, having)?
     let hi: u64 = 0
     while hi < having.nodes.len() {
         match having.nodes[hi] {
@@ -4717,7 +4991,6 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
 
     validate_where_scalars(scope, cond)?
     let col_map = resolve_where_cols_scope(scope, cond)?
-    let cond_subs = prepare_subs(e, mut tx, catalog, cond)?
     let matched: Vec<Vec<Value>> = []
     let base_is_table = match base_data {
         .Table { ti: _ } => true,
@@ -4728,15 +5001,29 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             .Table { ti } => ti,
             .Derived { rows: _ } => fail Error.Corrupt,
         }
-        let preds = conjunct_preds(cond)
-        let pred_idx = resolve_pred_cols_scope(scope, preds)?
+        let base_ncols = scope.sources[0].ncols
+        let preds_all = conjunct_preds(cond)
+        let pred_idx_all = resolve_pred_cols_scope(scope, preds_all)?
+        let preds: Vec<Pred> = []
+        let pred_idx: Vec<u64> = []
+        let pi: u64 = 0
+        while pi < preds_all.len() {
+            let full_i = pred_idx_all[pi]
+            if full_i >= local_start && full_i < local_start + base_ncols {
+                preds.push(Pred { col: preds_all[pi].col.clone(), op: preds_all[pi].op, value: preds_all[pi].value.clone() })
+                pred_idx.push(full_i - local_start)
+            }
+            pi += 1
+        }
         let candidates = candidate_entries(e, mut tx, catalog, base_ti, preds, pred_idx)?
         for ent in move candidates {
             let cell = std.bytes.Bytes.from_vec(move ent.value)
             let row = decode_row(cell)?
-            if row.len() != all_cols.len() { fail Error.Corrupt }
-            if row_matches_where(scope, row, cond, col_map, cond_subs)? {
-                matched.push(row)
+            if row.len() != base_ncols { fail Error.Corrupt }
+            let full_row = prepend_outer(outer_row, row, local_start)
+            let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, full_row)?
+            if row_matches_where(scope, full_row, cond, col_map, row_subs)? {
+                matched.push(full_row)
             }
         }
     } else {
@@ -4746,7 +5033,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             .Derived { rows } => {
                 for row in move rows {
                     if row.len() != base_ncols { fail Error.Corrupt }
-                    cur_rows.push(row)
+                    cur_rows.push(prepend_outer(outer_row, row, local_start))
                 }
             },
             .Table { ti } => {
@@ -4756,7 +5043,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                     let cell = std.bytes.Bytes.from_vec(move ent.value)
                     let row = decode_row(cell)?
                     if row.len() != base_ncols { fail Error.Corrupt }
-                    cur_rows.push(row)
+                    cur_rows.push(prepend_outer(outer_row, row, local_start))
                 }
             },
         }
@@ -4791,10 +5078,9 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             if where_has_agg(join_cond) { fail Error.Sql { msg: "aggregate functions are not allowed in ON" } }
             validate_where_scalars(scope, join_cond)?
             let join_col_map = resolve_where_cols_scope(scope, join_cond)?
-            let join_subs = prepare_subs(e, mut tx, catalog, join_cond)?
             let next_rows: Vec<Vec<Value>> = []
             let old_rows = cur_rows
-            let left_width = scope.sources[ji + 1].start
+            let local_left_width = scope.sources[ji + 1].start - local_start
             let right_matched: Vec<bool> = []
             let rmi: u64 = 0
             while rmi < jrows.len() {
@@ -4820,7 +5106,8 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                     let ok = if kind is .Cross {
                         true
                     } else {
-                        row_matches_where(scope, ext, join_cond, join_col_map, join_subs)?
+                        let row_subs = prepare_subs(e, mut tx, catalog, join_cond, scope, ext)?
+                        row_matches_where(scope, ext, join_cond, join_col_map, row_subs)?
                     }
                     if ok {
                         any_match = true
@@ -4850,9 +5137,14 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                     if !right_matched[rmi2] {
                         let ext: Vec<Value> = []
                         let a: u64 = 0
-                        while a < left_width {
-                            ext.push(Value.Null)
+                        while a < local_start {
+                            if a < outer_row.len() { ext.push(outer_row[a].clone()) } else { ext.push(Value.Null) }
                             a += 1
+                        }
+                        let la: u64 = 0
+                        while la < local_left_width {
+                            ext.push(Value.Null)
+                            la += 1
                         }
                         let jr = jrows[rmi2]
                         let b: u64 = 0
@@ -4869,7 +5161,8 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             ji += 1
         }
         for row in move cur_rows {
-            if row_matches_where(scope, row, cond, col_map, cond_subs)? {
+            let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row)?
+            if row_matches_where(scope, row, cond, col_map, row_subs)? {
                 matched.push(row)
             }
         }
@@ -4896,9 +5189,11 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             let sort_rows: Vec<SortRow> = []
             for row in move matched {
                 let keys: Vec<Value> = []
+                let proj_subs = prepare_projection_subs(e, mut tx, catalog, projections, scope, row)?
                 let kt: u64 = 0
                 while kt < order_by.len() {
-                    keys.push(nonagg_order_key_value(scope, projections, out_names, order_by[kt].key.clone(), row)?)
+                    let key_subs = prepare_order_key_subs(e, mut tx, catalog, order_by[kt].key, scope, row)?
+                    keys.push(nonagg_order_key_value(scope, projections, out_names, order_by[kt].key, row, proj_subs, key_subs)?)
                     kt += 1
                 }
                 sort_rows.push(SortRow { keys, row })
@@ -4913,13 +5208,14 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
         let rows: Vec<Vec<Value>> = []
         for row in move sorted_rows {
             let out_row: Vec<Value> = []
+            let proj_subs = prepare_projection_subs(e, mut tx, catalog, projections, scope, row)?
             let j: u64 = 0
             while j < projections.len() {
                 match projections[j] {
                     .Col { idx } => out_row.push(row[idx].clone()),
                     .Merge { left, right } => out_row.push(coalesced_value(row, left, right)),
                     .Agg { call: _, ci: _ } => fail Error.Corrupt,
-                    .Expr { expr } => out_row.push(eval_scalar(scope, expr, row, expr.root)?),
+                    .Expr { expr } => out_row.push(eval_scalar_plain(scope, expr, row, proj_subs[j])?),
                 }
                 j += 1
             }
@@ -4945,7 +5241,8 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                 let keyv: Vec<Value> = []
                 let gi: u64 = 0
                 while gi < group_by.len() {
-                    keyv.push(eval_scalar(scope, group_by[gi], matched[ri], group_by[gi].root)?)
+                    let gsubs = prepare_scalar_subs(e, mut tx, catalog, group_by[gi], scope, matched[ri])?
+                    keyv.push(eval_scalar_plain(scope, group_by[gi], matched[ri], gsubs)?)
                     gi += 1
                 }
                 let found = false
@@ -4987,7 +5284,9 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             let keep = true
             match having.root {
                 .Some(hid) => {
-                    match eval_having(scope, matched, grp, having, having_col_map, having_subs, hid)? {
+                    let grp_row: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
+                    let having_subs_g = prepare_subs(e, mut tx, catalog, having, scope, grp_row)?
+                    match eval_having(scope, matched, grp, having, having_col_map, having_subs_g, hid)? {
                         .T => {},
                         _ => { keep = false },
                     }
@@ -4996,6 +5295,8 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             }
             if keep {
                 let out_row: Vec<Value> = []
+                let grp_row: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
+                let proj_subs = prepare_projection_subs(e, mut tx, catalog, projections, scope, grp_row)?
                 let pi: u64 = 0
                 while pi < projections.len() {
                     match projections[pi] {
@@ -5014,8 +5315,8 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                             if grp.len() == 0 && scalar_has_column(expr) {
                                 fail Error.Sql { msg: "non-aggregate column in empty group" }
                             }
-                            let rep: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { [] }
-                            out_row.push(eval_scalar_ctx(scope, expr, rep, matched, grp, true, expr.root)?)
+                            let rep: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
+                            out_row.push(eval_scalar_ctx(scope, expr, rep, matched, grp, true, proj_subs[pi], expr.root)?)
                         },
                     }
                     pi += 1
@@ -5023,7 +5324,8 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                 let keys: Vec<Value> = []
                 let kt: u64 = 0
                 while kt < order_by.len() {
-                    keys.push(agg_order_key_value(scope, matched, grp, projections, out_names, out_row, order_by[kt].key.clone())?)
+                    let key_subs = prepare_order_key_subs(e, mut tx, catalog, order_by[kt].key, scope, grp_row)?
+                    keys.push(agg_order_key_value(scope, matched, grp, projections, out_names, out_row, order_by[kt].key, key_subs)?)
                     kt += 1
                 }
                 sort_result.push(SortRow { keys, row: out_row })

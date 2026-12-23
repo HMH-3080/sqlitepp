@@ -1995,7 +1995,6 @@ test "SQL subqueries in WHERE and derived tables in FROM" {
         assert t_sql_fails(mut db, "SELECT name FROM customers WHERE id IN (SELECT customer_id FROM missing)")?
         assert t_sql_fails(mut db, "SELECT name FROM customers WHERE EXISTS (SELECT nope FROM customers)")?
         assert t_sql_fails(mut db, "SELECT * FROM (SELECT id FROM customers)")?
-        assert t_sql_fails(mut db, "SELECT name FROM customers c WHERE EXISTS (SELECT id FROM orders o WHERE o.customer_id = c.id)")?
     }
 }
 
@@ -2900,5 +2899,128 @@ test "SQL RIGHT/FULL/USING/comma joins" {
         assert t_is_int(ruf[3][0], 4) && t_is_null(ruf[3][1])
         assert t_sql_fails(mut db, "SELECT * FROM ua JOIN ub USING(nope)")?
         assert t_sql_fails(mut db, "SELECT * FROM jl JOIN jr USING(name)")?
+    }
+}
+
+test "SQL CTEs (WITH, multiple, column lists, prepared)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-cte")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE ct (id INTEGER PRIMARY KEY, grp TEXT, val INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO ct VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5), (4, 'b', NULL), (5, 'c', 30)")?)?
+
+        let (_, r1) = t_rows(db.exec("WITH big AS (SELECT id, val FROM ct WHERE val >= 10) SELECT id FROM big ORDER BY id")?)?
+        assert r1.len() == 3 && t_is_int(r1[0][0], 1) && t_is_int(r1[1][0], 2) && t_is_int(r1[2][0], 5)
+        let (_, r2) = t_rows(db.exec("WITH sums AS (SELECT grp, SUM(val) AS total FROM ct GROUP BY grp), big AS (SELECT grp, total FROM sums WHERE total > 10) SELECT grp FROM big ORDER BY grp")?)?
+        assert r2.len() == 2 && t_is_text(r2[0][0], "a") && t_is_text(r2[1][0], "c")
+        let (_, r3) = t_rows(db.exec("WITH renamed(x, y) AS (SELECT id, val FROM ct WHERE id <= 2) SELECT x, y FROM renamed ORDER BY x")?)?
+        assert r3.len() == 2 && t_is_int(r3[0][0], 1) && t_is_int(r3[0][1], 10) && t_is_int(r3[1][1], 20)
+        let (_, r4) = t_rows(db.exec("WITH c AS (SELECT id, val FROM ct) SELECT a.id, b.val FROM c AS a JOIN c AS b ON a.id = b.id WHERE a.id <= 2 ORDER BY a.id")?)?
+        assert r4.len() == 2 && t_is_int(r4[0][0], 1) && t_is_int(r4[0][1], 10) && t_is_int(r4[1][0], 2)
+        let (_, rsub) = t_rows(db.exec("SELECT id FROM ct WHERE id IN (WITH c AS (SELECT id FROM ct WHERE val >= 20) SELECT id FROM c) ORDER BY id")?)?
+        assert rsub.len() == 2 && t_is_int(rsub[0][0], 2) && t_is_int(rsub[1][0], 5)
+
+        let p = prepare_sql("WITH c AS (SELECT id, val FROM ct WHERE val > ?) SELECT id FROM c WHERE id > ? ORDER BY id")?
+        assert Prepared.param_count(p) == 2
+        let (_, rp) = t_rows(db.exec_prepared(p, [Value.Int(10), Value.Int(1)])?)?
+        assert rp.len() == 2 && t_is_int(rp[0][0], 2) && t_is_int(rp[1][0], 5)
+
+        assert t_sql_fails(mut db, "WITH RECURSIVE c AS (SELECT id FROM ct) SELECT id FROM c")?
+        assert t_sql_fails(mut db, "WITH c(x) AS (SELECT id, val FROM ct) SELECT x FROM c")?
+        assert t_sql_fails(mut db, "WITH c AS (SELECT id FROM ct), c AS (SELECT id FROM ct) SELECT id FROM c")?
+    }
+}
+
+test "SQL scalar and correlated subqueries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-subqueries")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE depts (id INTEGER PRIMARY KEY, name TEXT)")?)?
+        t_changed(db.exec("INSERT INTO depts VALUES (1, 'Eng'), (2, 'Sales'), (3, 'Ops'), (4, 'Empty')")?)?
+        t_changed(db.exec("CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER, salary INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO emp VALUES (1, 'Ann', 1, 100), (2, 'Bob', 1, 200), (3, 'Cara', 2, 50), (4, 'Dan', NULL, 10), (5, 'Eve', 3, 300)")?)?
+
+        // Uncorrelated scalar subquery in SELECT.
+        let (_, rmax) = t_rows(db.exec("SELECT id, (SELECT MAX(salary) FROM emp) AS mx FROM depts ORDER BY id")?)?
+        assert rmax.len() == 4
+        assert t_is_int(rmax[0][0], 1) && t_is_int(rmax[0][1], 300)
+        assert t_is_int(rmax[3][0], 4) && t_is_int(rmax[3][1], 300)
+
+        // Correlated scalar subqueries in SELECT (including ORDER/LIMIT and nesting).
+        let (_, rcorr) = t_rows(db.exec("SELECT e.id, (SELECT d.name FROM depts d WHERE d.id = e.dept_id) AS dname FROM emp e ORDER BY e.id")?)?
+        assert rcorr.len() == 5
+        assert t_is_text(rcorr[0][1], "Eng") && t_is_text(rcorr[1][1], "Eng")
+        assert t_is_text(rcorr[2][1], "Sales") && t_is_null(rcorr[3][1]) && t_is_text(rcorr[4][1], "Ops")
+        let (_, rtop) = t_rows(db.exec("SELECT d.id, (SELECT e.name FROM emp e WHERE e.dept_id = d.id ORDER BY e.salary DESC LIMIT 1) AS top FROM depts d ORDER BY d.id")?)?
+        assert rtop.len() == 4
+        assert t_is_text(rtop[0][1], "Bob") && t_is_text(rtop[1][1], "Cara")
+        assert t_is_text(rtop[2][1], "Eve") && t_is_null(rtop[3][1])
+        let (_, rnested) = t_rows(db.exec("SELECT d.id, (SELECT (SELECT e.salary FROM emp e WHERE e.dept_id = d.id ORDER BY e.salary DESC LIMIT 1) FROM depts z WHERE z.id = d.id) AS top FROM depts d ORDER BY d.id")?)?
+        assert rnested.len() == 4
+        assert t_is_int(rnested[0][1], 200) && t_is_int(rnested[1][1], 50)
+        assert t_is_int(rnested[2][1], 300) && t_is_null(rnested[3][1])
+        let (_, rcnt) = t_rows(db.exec("SELECT d.id, (SELECT COUNT(*) FROM emp e WHERE e.dept_id = d.id) AS n FROM depts d ORDER BY d.id")?)?
+        assert rcnt.len() == 4
+        assert t_is_int(rcnt[0][1], 2) && t_is_int(rcnt[1][1], 1) && t_is_int(rcnt[2][1], 1) && t_is_int(rcnt[3][1], 0)
+
+        // Scalar subquery in WHERE / HAVING / ORDER BY / GROUP BY.
+        let (_, rwhere) = t_rows(db.exec("SELECT id FROM emp WHERE salary > (SELECT AVG(salary) FROM emp) ORDER BY id")?)?
+        assert rwhere.len() == 2 && t_is_int(rwhere[0][0], 2) && t_is_int(rwhere[1][0], 5)
+        let (_, rempty) = t_rows(db.exec("SELECT (SELECT salary FROM emp WHERE id = 999) AS n FROM emp WHERE id = 1")?)?
+        assert rempty.len() == 1 && t_is_null(rempty[0][0])
+        let (_, rordsub) = t_rows(db.exec("SELECT id FROM emp ORDER BY (SELECT x.salary FROM emp x WHERE x.id = emp.id) DESC, id")?)?
+        assert rordsub.len() == 5
+        assert t_is_int(rordsub[0][0], 5) && t_is_int(rordsub[1][0], 2) && t_is_int(rordsub[2][0], 1)
+        assert t_is_int(rordsub[3][0], 3) && t_is_int(rordsub[4][0], 4)
+        let (_, rhsub) = t_rows(db.exec("SELECT dept_id, COUNT(*) AS n FROM emp GROUP BY dept_id HAVING COUNT(*) > (SELECT COUNT(*) FROM depts WHERE id = 1) ORDER BY dept_id")?)?
+        assert rhsub.len() == 1 && t_is_int(rhsub[0][0], 1) && t_is_int(rhsub[0][1], 2)
+        let (_, rgupsub) = t_rows(db.exec("SELECT COUNT(*) AS n FROM emp GROUP BY (SELECT d.id FROM depts d WHERE d.id = emp.dept_id) ORDER BY n")?)?
+        assert rgupsub.len() == 4 && t_is_int(rgupsub[0][0], 1) && t_is_int(rgupsub[3][0], 2)
+
+        // Correlated EXISTS / NOT EXISTS / IN, and scalar-left IN subquery.
+        let (_, rex) = t_rows(db.exec("SELECT d.id FROM depts d WHERE EXISTS (SELECT 1 FROM emp e WHERE e.dept_id = d.id) ORDER BY d.id")?)?
+        assert rex.len() == 3 && t_is_int(rex[0][0], 1) && t_is_int(rex[1][0], 2) && t_is_int(rex[2][0], 3)
+        let (_, rnex) = t_rows(db.exec("SELECT d.id FROM depts d WHERE NOT EXISTS (SELECT 1 FROM emp e WHERE e.dept_id = d.id) ORDER BY d.id")?)?
+        assert rnex.len() == 1 && t_is_int(rnex[0][0], 4)
+        let (_, rin) = t_rows(db.exec("SELECT d.id FROM depts d WHERE d.id IN (SELECT e.dept_id FROM emp e WHERE e.salary > d.id * 50) ORDER BY d.id")?)?
+        assert rin.len() == 2 && t_is_int(rin[0][0], 1) && t_is_int(rin[1][0], 3)
+        let (_, rsin) = t_rows(db.exec("SELECT id FROM emp WHERE lower(name) IN (SELECT lower(name) FROM emp WHERE id <= 2) ORDER BY id")?)?
+        assert rsin.len() == 2 && t_is_int(rsin[0][0], 1) && t_is_int(rsin[1][0], 2)
+
+        // Aggregate projection plus scalar subquery.
+        let (_, raggsub) = t_rows(db.exec("SELECT dept_id, SUM(salary) + (SELECT COUNT(*) FROM depts WHERE id = 1) AS total FROM emp GROUP BY dept_id ORDER BY dept_id")?)?
+        assert raggsub.len() == 4
+        assert t_is_null(raggsub[0][0]) && t_is_int(raggsub[0][1], 11)
+        assert t_is_int(raggsub[1][0], 1) && t_is_int(raggsub[1][1], 301)
+
+        // Prepared placeholders inside scalar/correlated subquery.
+        let p = prepare_sql("SELECT d.id, (SELECT e.name FROM emp e WHERE e.dept_id = d.id AND e.salary >= ? ORDER BY e.salary LIMIT 1) AS who FROM depts d WHERE d.id <= ? ORDER BY d.id")?
+        assert Prepared.param_count(p) == 2
+        let (_, rp) = t_rows(db.exec_prepared(p, [Value.Int(150), Value.Int(2)])?)?
+        assert rp.len() == 2 && t_is_int(rp[0][0], 1) && t_is_text(rp[0][1], "Bob") && t_is_int(rp[1][0], 2) && t_is_null(rp[1][1])
+
+        // Correlated scalar subquery in UPDATE SET and correlated IN in WHERE/DELETE.
+        t_changed(db.exec("CREATE TABLE lookup (id INTEGER PRIMARY KEY, val INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO lookup VALUES (10, 100), (20, 200)")?)?
+        t_changed(db.exec("CREATE TABLE upd (id INTEGER PRIMARY KEY, ref INTEGER, v INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO upd VALUES (1, 10, 0), (2, 20, 0), (3, 99, 0)")?)?
+        t_changed(db.exec("UPDATE upd SET v = (SELECT l.val FROM lookup l WHERE l.id = upd.ref) WHERE ref IN (SELECT id FROM lookup)")?)?
+        let (_, rupd) = t_rows(db.exec("SELECT id, v FROM upd ORDER BY id")?)?
+        assert rupd.len() == 3
+        assert t_is_int(rupd[0][1], 100) && t_is_int(rupd[1][1], 200) && t_is_int(rupd[2][1], 0)
+        let delres = db.exec("DELETE FROM upd WHERE v = (SELECT l.val FROM lookup l WHERE l.id = upd.ref)")?
+        assert t_affected(delres)? == 2
+        let (_, rleft) = t_rows(db.exec("SELECT id FROM upd ORDER BY id")?)?
+        assert rleft.len() == 1 && t_is_int(rleft[0][0], 3)
+
+        assert t_sql_fails(mut db, "SELECT (SELECT id, name FROM emp) FROM depts")?
+        assert t_sql_fails(mut db, "SELECT id FROM emp WHERE salary > (SELECT id, salary FROM emp)")?
+        assert t_sql_fails(mut db, "SELECT (SELECT nope FROM emp) FROM depts")?
     }
 }
