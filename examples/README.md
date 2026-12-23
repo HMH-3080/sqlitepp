@@ -132,3 +132,5 @@ cc -Iinclude examples/c_api_example.c + c_api_state_example.c -L. -lsqlpp -Wl,-r
 `sqlpp_query(db_path, sql, out)` returns TSV bytes written (>=0), `-1` on error, or `-(needed+2)` when the output buffer is too small. Observe it is a one-shot embedded call API (no persistent handle yet).
 
 M4zk: SimFs active-write shared-mode crash/EIO fault tests (93 tests passing).
+
+- `web/`: FastAPI + Express samples, k6 load scripts and `loadtest.py` runner (checkpoint during load, balance conservation, backup/restore verification).

@@ -1,0 +1,13 @@
+{
+  "name": "sqlpp-express-sample",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sample Express app backed by Sqlite++",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js"
+  },
+  "dependencies": {
+    "express": "5.3.0"
+  }
+}

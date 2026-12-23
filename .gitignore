@@ -6,3 +6,4 @@ __pycache__/
 
 ROADMAP.md
 node/build/
+node_modules/

@@ -552,6 +552,15 @@ engine, cleans target WAL/idx/alloc, reopens shared/non-shared mode), so an
 invalid restore script leaves the live database untouched; shared reopen also
 rejects checkpointed main-page checksum corruption.
 
+### M6d: web sample + k6 load tests (FastAPI + Express, 2 workers, 16 VUs × 5s, tmpfs)
+
+| sample | req/s | avg latency | p95 latency | failed checks | writes (orders) | checkpoint during load | backup/restore |
+|---|---:|---:|---:|---:|---:|---|---|
+| FastAPI (2 uvicorn workers) | 1,907 | 8.21 ms | 16.05 ms | 0 / 9,600 | 1,922 | 200 `{done:true}` | PASS |
+| Express (2 cluster workers) | 2,674 | 5.71 ms | 13.05 ms | 0 / 13,470 | 2,699 | 200 `{done:true}` | PASS |
+
+Workload: 16 seeded accounts balance 1,000,000; mixed GET account/user, POST order with unique id, POST transfer amount 1; k6 setup/teardown asserts total balance unchanged (16,000,000); loadtest.py also fires `/admin/checkpoint` while k6 is running, then after k6 does checkpoint + binary backup + copy backup main/sum to fresh path + Python-driver restore verification. Both pass via `examples/web/loadtest.py`. Caveats: sync Python/Node drivers, application-level locks per process, two workers, tmpfs, single sample; numbers are app-level HTTP throughput including server overhead.
+
 ### M5c: group-commit-friendly WAL sync + merged-leaf WAL pages (re-benchmark)
 
 Shared WAL durability fsync moved outside the publish lock (after snap release/unlock) so concurrent writers' fsyncs can coalesce/group; Snapshot leaf-merge commits now write final merged leaf pages directly as full WAL `KIND_PAGE` records (covered by one WAL sync) instead of restaging+fsyncing the lane under the lock. Invalidates CRC-verified across WAL/lane versions; merged-leaf SQL test reopens a fresh engine from WAL. Suite 99 tests.
