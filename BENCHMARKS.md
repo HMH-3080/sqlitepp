@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **77 tests passing**. All benchmark databases are temporary and
+findings**, **78 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -40,7 +40,11 @@ removed before/after phases.
 # Disjoint scaling sweep over 1, 2, 4, 8, 16 worker processes (TXNS default 500)
 /tmp/sqlpp --bench-scaling 300
 
-# Compare the same multi-writer phases against SQLite3 WAL
+# Realistic read-modify-write app test (think time inside transaction):
+/tmp/sqlpp --bench-app 8 50 2000
+python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
+
+# Compare the same short multi-writer phases against SQLite3 WAL
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```
 
@@ -246,7 +250,102 @@ Observations:
 - No checkpoint during worker phases; WAL growth/disk usage and fsync cost on a
   physical disk are not measured here.
 
-## 5. SQLite3 WAL comparison
+## 5. Realistic read-modify-write app test (`--bench-app`)
+
+Scripts: built-in `sqlpp --bench-app [WORKERS] [TXNS] [THINK_US]` (defaults 8,
+50, 2000) and `examples/compare_real_app.py`.
+
+### Workload
+
+Schema: one shared table
+`app_accounts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, note TEXT NOT NULL)`
+with one row per worker (`id = worker_id + 1`, initial balance 0).
+
+Each worker process owns one row and runs `txns` transactions:
+1. `BEGIN` / `Db.begin_tx(.Snapshot)`.
+2. `SELECT balance FROM app_accounts WHERE id = ?` (prepared statement).
+3. Sleep `think_us` microseconds to simulate application work **inside the
+   open transaction** (default 2 ms).
+4. `UPDATE app_accounts SET balance = ?, note = ? WHERE id = ?` with
+   `balance = previous + 1` (prepared statement; in-place leaf update).
+5. `COMMIT`.
+
+The worker checks the SELECT balance equals its own committed transaction
+count; any lost update, merge error, or conflict overwrite fails the worker
+immediately. Both sides use constant parameterized SQL; Sqlite++ prepares once
+per worker, Python `sqlite3` uses its connection statement cache.
+
+SQLite3 uses WAL best practices for a write transaction:
+`BEGIN IMMEDIATE`, `busy_timeout=5000`, `synchronous=FULL`,
+`wal_autocheckpoint=0`; workers are forked Python processes. Sqlite++ conflicts
+retry the whole transaction (including think time), counting conflicts.
+
+Why this workload matters: SQLite3's single write lock is acquired at
+`BEGIN IMMEDIATE` (or at the first write) and held through the entire think
+period, so other writers wait for the complete transaction. Sqlite++ executes
+reads and think/SQL work outside the global commit lock; overlapping
+transactions on disjoint rows sharing a leaf commit via Snapshot leaf merge.
+
+### Observed results
+
+Fresh `8 workers × 50 txns × 2000 µs think` (400 committed tx each side, 0
+conflicts/retries, no lost updates):
+
+```text
+bench_app: workers=8 txns=50 think_us=2000 committed=400 conflicts=0 attempts=400 in 110520 us (3619 tx/s, avg_tx_latency=2169 us, max_tx_latency=2903 us)
+real_app_sqlite3(immediate): committed=400 conflicts=0 attempts=400 in 1357620 us (294 tx/s, avg_tx_latency=13888 us, max_tx_latency=1232678 us)
+```
+
+| Metric | Sqlite++ | SQLite3 WAL | Advantage |
+|---|---:|---:|---:|
+| Throughput | 3,619 tx/s | 294 tx/s | 12.31× |
+| Average transaction latency | 2,169 µs | 13,888 µs | 6.40× lower |
+| Max transaction latency | 2,903 µs | 1,232,678 µs | 425× lower |
+| Wall time | 110.5 ms | 1,357.6 ms | 12.3× |
+| Conflicts / retries | 0 | 0 | both complete |
+
+Fresh `16 workers × 100 txns × 1000 µs think` (1,600 tx each side, 0
+conflicts/retries, no lost updates):
+
+```text
+bench_app: workers=16 txns=100 think_us=1000 committed=1600 conflicts=0 attempts=1600 in 125766 us (12722 tx/s, avg_tx_latency=1193 us, max_tx_latency=2427 us)
+real_app_sqlite3(immediate): committed=1600 conflicts=0 attempts=1600 in 2671700 us (598 tx/s, avg_tx_latency=12724 us, max_tx_latency=2532563 us)
+```
+
+| Metric | Sqlite++ | SQLite3 WAL | Advantage |
+|---|---:|---:|---:|
+| Throughput | 12,722 tx/s | 598 tx/s | 21.27× |
+| Average transaction latency | 1,193 µs | 12,724 µs | 10.67× lower |
+| Max transaction latency | 2,427 µs | 2,532,563 µs | ~1043× lower |
+| Wall time | 125.8 ms | 2,671.7 ms | 21.2× |
+
+Interpretation:
+- SQLite3 serializes entire transactions including think time: total wall time
+  is roughly `workers × txns × (think + commit)` (~2.7 s for 1,600 × 1 ms
+  think + overhead). Longer transactions/think time make the single-writer
+  queue worse; max latency approaches the whole run.
+- Sqlite++ overlaps think/SQL work across processes; its short global commit
+  path still serializes WAL append/refresh, so total time is roughly
+  `txns × think + serialized commit overhead` (~126 ms for 100 × 1 ms think +
+  overhead), with much lower tail latency.
+- Both sides committed every transaction and verified exact per-row balance;
+  0 conflicts/retries were needed (Sqlite++ rows are disjoint keys on the same
+  leaf and merged at commit).
+- This test intentionally includes transaction-held think time; if application
+  work is moved outside the SQLite transaction or transactions are extremely
+  short, SQLite's single-writer cost is smaller. The earlier no-think short
+  transaction benchmark still shows SQLite3 ~1.4–1.5× faster and Sqlite++ not
+  yet scaling positively with worker count due its global commit lock.
+- SQLite3 uses `busy_timeout=5000`, so lock waits are hidden inside
+  `BEGIN IMMEDIATE` and reported latency includes queue waiting; Sqlite++
+  workers use optimistic Snapshot transactions and merge/blocks only at commit.
+
+Caveats: synthetic `usleep` think time; tmpfs; 16 workers on 12 cores; single
+sample; SQLite3 `BEGIN IMMEDIATE` best practice vs optimistic snapshot
+transaction; row count per worker=1 with shared leaf; forked Python startup vs
+CLI exec; not measuring RSS or disk I/O.
+
+## 6. SQLite3 WAL comparison
 
 Harness: `examples/compare_sqlite3.py`. Same three phases, table names, seed
 rows and transaction counts against SQLite 3.53.4 via Python stdlib `sqlite3`;
@@ -345,7 +444,7 @@ The latest combined round raised Sqlite++ throughput ~39% on disjoint
 - Not measured: RSS/memory, WAL/main-file size, disk I/O bytes, concurrent
   reads, SQL feature coverage, crash safety during benchmark.
 
-## 6. Reproducing and extending
+## 7. Reproducing and extending
 
 ```sh
 blood check
@@ -358,6 +457,8 @@ blood build sqlpp.main -o /tmp/sqlpp
 /tmp/sqlpp --bench-writers 16 2000
 /tmp/sqlpp --bench-scaling 300
 
+/tmp/sqlpp --bench-app 8 50 2000
+python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```
 

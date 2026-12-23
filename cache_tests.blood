@@ -125,3 +125,32 @@ test "multiwriter worker runs explicit shared transactions and reports raw stats
         }
     }
 }
+
+test "real app worker preserves per-row balance and reports latency stats" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-app-worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "app.db")?
+        let db = Db.open_shared(path)?
+        let setup: Result<(), Error> = try {
+            let _ = db.exec("CREATE TABLE app_accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, note TEXT NOT NULL)")?
+            let _ = db.exec("INSERT INTO app_accounts VALUES (1, 0, 'init')")?
+            .Ok(())
+        } catch { err => .Err(err) }
+        Db.close(move db)
+        match setup { .Ok(_) => {}, .Err(err) => fail err }
+
+        let line = app_worker_main(path, 0, 3, 10)?
+        assert line.contains("3 0 3 ")
+        let check = Db.open_shared(path)?
+        let rows = check.exec("SELECT balance FROM app_accounts WHERE id = 1")?
+        Db.close(move check)
+        match rows {
+            .Rows { columns: _, rows: vals } => {
+                assert vals.len() == 1
+                assert cache_is_int(vals[0][0], 3)
+            },
+            .Changed { .. } => assert false,
+        }
+    }
+}

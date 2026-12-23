@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, per-transaction page cache, prepared statements with `?` bind parameters, header-only incremental WAL refresh, in-place SQL `UPDATE`, Snapshot row-level leaf merge, built-in `sqlpp --bench` single-process benchmark, cross-process `sqlpp --bench-writers [WORKERS] [TXNS]` + `sqlpp --bench-scaling [TXNS]` benchmarks and step-by-step examples, secondary indexes (`CREATE [UNIQUE] INDEX`, TEXT ranges, composite tuple indexes), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... FROM ... [INNER|LEFT|CROSS] JOIN ... ON ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT/OFFSET` with table qualifiers/aliases, derived tables, `IN`/`EXISTS` subqueries, aggregates/`DISTINCT`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. Reliability is exercised with a `pkg/verify` model check of the optimistic commit/snapshot/checkpoint protocol, crash-injection tests over `std.sys.MemFs`, `std.sim.SimFs` IO-fault injection (EIO/ENOSPC/short writes/sub-sector tears/EINTR/read+meta faults), a per-page main-file checksum sidecar, directory fsync on open, a poisoned-handle state after ambiguous IO failures, and stale-snapshot-slot reclamation for crashed processes. No RIGHT/FULL joins, views or correlated subqueries yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap, and [BENCHMARKS.md](BENCHMARKS.md) for full benchmark methodology, raw results and the SQLite3 comparison.
+**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, per-transaction page cache, prepared statements with `?` bind parameters, header-only incremental WAL refresh, in-place SQL `UPDATE`, Snapshot row-level leaf merge, built-in `sqlpp --bench` single-process benchmark, cross-process `sqlpp --bench-writers [WORKERS] [TXNS]` + `sqlpp --bench-scaling [TXNS]` + realistic read-modify-write `sqlpp --bench-app [WORKERS] [TXNS] [THINK_US]` benchmarks and step-by-step examples, secondary indexes (`CREATE [UNIQUE] INDEX`, TEXT ranges, composite tuple indexes), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... FROM ... [INNER|LEFT|CROSS] JOIN ... ON ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT/OFFSET` with table qualifiers/aliases, derived tables, `IN`/`EXISTS` subqueries, aggregates/`DISTINCT`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. Reliability is exercised with a `pkg/verify` model check of the optimistic commit/snapshot/checkpoint protocol, crash-injection tests over `std.sys.MemFs`, `std.sim.SimFs` IO-fault injection (EIO/ENOSPC/short writes/sub-sector tears/EINTR/read+meta faults), a per-page main-file checksum sidecar, directory fsync on open, a poisoned-handle state after ambiguous IO failures, and stale-snapshot-slot reclamation for crashed processes. No RIGHT/FULL joins, views or correlated subqueries yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap, and [BENCHMARKS.md](BENCHMARKS.md) for full benchmark methodology, raw results and the SQLite3 comparison.
 
 ## What works today
 
@@ -67,7 +67,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `sql.blood` | Lexer, parser, `Prepared`/`?` binding and AST for the SQL subset (WHERE expression tree, ORDER BY/LIMIT) |
 | `db.blood` | `Db`, `SqlTx`, `exec_prepared`, execution, WHERE tri-state evaluator, sorting/limit, auto-commit retry, scripts, TSV formatting |
 | `main.blood` | CLI entry (`sqlpp.main`): SQL argument/script mode, interactive REPL with dot commands, `--bench`, TSV rows |
-| `bench.blood` | Single-process benchmark (`benchmark_report`, `run_benchmark`), cross-process multi-writer benchmark (`multiwriter_report`, `bench_worker_main`) and `--bench-scaling` sweep (`scaling_report`, `mw_run_phase`) |
+| `bench.blood` | Single-process benchmark (`benchmark_report`, `run_benchmark`), cross-process multi-writer benchmark (`multiwriter_report`, `bench_worker_main`), `--bench-scaling` sweep (`scaling_report`, `mw_run_phase`) and realistic app benchmark (`app_benchmark_report`, `app_worker_main`) |
 | `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery, explicit page-count shrink |
 | `storage_tests.blood` | Row/page/catalog/free-page codecs |
 | `btree_tests.blood` | B+tree ordering, lookups, duplicates, splits, overflow chains, delete/merge, freelist reuse, bulk build, persistence |
@@ -76,8 +76,8 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `cli_tests.blood` | Dot commands: tables/schema/dump SQL, binary backup and SQL/binary restore, checkpoints, transaction guards |
 | `crash_tests.blood` | MemFs crash injection: WAL append truncation phases, partial checkpoint, stale WAL tail, torn header, main checksum sidecar corruption/torn-sidecar handling |
 | `model_tests.blood` | `pkg/verify` model of optimistic commits/snapshots/checkpoint with mutant proofs |
-| `cache_tests.blood` | WriteTx page cache hits/dirty/eviction tests, small benchmark report test, multiwriter worker loop test |
-| `examples/` | `demo.sql`, `repl_demo.txt`, `compare_sqlite3.py` SQLite3 comparison harness, first experiment README |
+| `cache_tests.blood` | WriteTx page cache hits/dirty/eviction tests, small benchmark report test, multiwriter worker loop test, app worker balance/stat test |
+| `examples/` | `demo.sql`, `repl_demo.txt`, `compare_sqlite3.py` short-tx SQLite3 harness, `compare_real_app.py` realistic RMW SQLite3 harness, first experiment README |
 | `fault_tests.blood` | SimFs fault injection: directory fsync crash seeds, EIO commit/checkpoint sweeps, ENOSPC/short writes, subsector-tear failed-sync seeds, EINTR retry mask, read/meta fault sweeps, poisoned-handle recovery |
 
 ## CLI
@@ -107,6 +107,7 @@ Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): p
 | `--bench` | run the built-in benchmark on a fresh temp DB in `/tmp` and print `stage: ops in us (ops/s)` lines; the temp DB and sidecars are removed afterwards |
 | `--bench-writers` | run cross-process `disjoint`/`ranges`/`hot` phases with explicit transactions, reporting committed/conflicts/attempts/tx/s |
 | `--bench-scaling` | run the `disjoint` phase at 1/2/4/8/16 workers (TXNS default 500) and print throughput + speedup vs 1 worker |
+| `--bench-app` | realistic per-worker read-modify-write app test: each process owns a row, SELECT → think_us sleep → UPDATE → COMMIT with exact lost-update verification |
 
 `--help` prints usage and the dot-command summary.
 
@@ -116,6 +117,8 @@ Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): p
 ./sqlpp --bench-writers            # defaults: 4 worker processes, 50 transactions per worker
 ./sqlpp --bench-writers 8 100      # 8 workers × 100 explicit transactions each
 ./sqlpp --bench-scaling 300        # 1/2/4/8/16-worker disjoint scaling sweep
+./sqlpp --bench-app 8 50 2000      # realistic RMW app test (think time inside tx)
+python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```
 

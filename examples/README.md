@@ -65,3 +65,27 @@ Observed on the current 16×2000 run (tmpfs, 12 cores):
 - `ranges`: SQLite++ 17,846 tx/s (0 conflicts) vs SQLite3 25,848 tx/s.
 - `hot`: SQLite++ 16,830 tx/s (0 conflicts; Snapshot leaf merge handles disjoint rows sharing one leaf) vs SQLite3 24,687 tx/s (580,382 busy retries).
 - SQLite3 is currently ~1.4–1.5× faster on this paired run; Sqlite++ still pays for AST clone/bind per execution, shared flock + WAL header refresh, and serialized WAL append/fsync. Disjoint scaling currently peaks flat/decreases with worker count (see `--bench-scaling` output) until the shared version directory/per-writer WAL lanes work lands.
+
+## 5) Realistic read-modify-write app test vs SQLite3 WAL
+
+```sh
+# 8 worker processes, 50 transactions each, 2 ms think time inside transaction
+/tmp/sqlpp --bench-app 8 50 2000
+python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
+```
+
+Each worker owns one row in `app_accounts`, does SELECT → sleep think time →
+UPDATE balance+1 → COMMIT, and verifies no lost updates. SQLite3 uses WAL best
+practice (`BEGIN IMMEDIATE`, `busy_timeout=5000`, `synchronous=FULL`,
+`wal_autocheckpoint=0`).
+
+Observed `8 × 50 × 2000 µs`:
+- Sqlite++: 400 tx in 110.5 ms, 3,619 tx/s, avg 2,169 µs, max 2,903 µs, 0 conflicts.
+- SQLite3 WAL: 400 tx in 1,357.6 ms, 294 tx/s, avg 13,888 µs, max 1,232,678 µs, 0 busy/conflicts.
+- Sqlite++ ~12.3× throughput and ~6.4× lower average latency; all balances verified exactly.
+
+`16 × 100 × 1000 µs` gives Sqlite++ 12,722 tx/s vs SQLite3 598 tx/s (~21.3×).
+This workload intentionally holds think time inside the transaction: SQLite3's
+single write lock serializes the whole transaction, while Sqlite++ overlaps
+work and merges disjoint rows sharing a leaf. For short no-think transactions,
+see the comparison in `examples/compare_sqlite3.py`.
