@@ -156,6 +156,40 @@ pub fn Db.stats_text(db: Db) -> str {
     out
 }
 
+priv fn verify_index_tree(e: view Engine, mut tx: WriteTx, root: u64, tinfo: TableInfo, iinfo: IndexInfo, depth: u64, path_keys: Vec<u64>) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let count: u64 = 0
+    let entries = btree_collect(e, mut tx, root)?
+    for ent in move entries {
+        let keys: Vec<u64> = path_keys.clone()
+        keys.push(ent.key)
+        if depth + 1 == iinfo.cols.len() {
+            let ids = decode_rowid_list(ent.value)?
+            for rid in move ids {
+                let raw: Option<Vec<u8>> = btree_get(e, mut tx, tinfo.root, rid)?
+                let rv = match raw { .Some(v) => v, .None => fail Error.Corrupt }
+                let cell = std.bytes.Bytes.from_vec(move rv)
+                let row = decode_row(cell)?
+                if row.len() != tinfo.cols.len() { fail Error.Corrupt }
+                let k: u64 = 0
+                while k < iinfo.cols.len() {
+                    let v = row[iinfo.cols[k]].clone()
+                    if value_is_null(v) { fail Error.Corrupt }
+                    match index_key_for(v, tinfo.cols[iinfo.cols[k]].kind) {
+                        .Some(expected) => if expected != keys[k] { fail Error.Corrupt },
+                        .None => fail Error.Corrupt,
+                    }
+                    k += 1
+                }
+                count += 1
+            }
+        } else {
+            let child = index_inner_root(ent.value)?
+            count += verify_index_tree(e, mut tx, child, tinfo, iinfo, depth + 1, keys)?
+        }
+    }
+    count
+}
+
 pub fn Db.integrity_check(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if Db.in_transaction(db) { fail Error.Sql { msg: "integrity_check requires no active transaction" } }
     let wt = Engine.begin_write(mut db.engine, .Snapshot)?
@@ -194,35 +228,8 @@ pub fn Db.integrity_check(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys } fa
             let iinfo = cat.indexes[ii]
             let table_ti = table_index(cat.tables, iinfo.table)?
             let tinfo = cat.tables[table_ti]
-            let entries = btree_collect(db.engine, mut wt, iinfo.root)?
-            for ent in move entries {
-                let ids = decode_rowid_list(ent.value)?
-                let j: u64 = 0
-                while j < ids.len() {
-                    let rid = ids[j]
-                    let raw: Option<Vec<u8>> = btree_get(db.engine, mut wt, tinfo.root, rid)?
-                    let rv = match raw { .Some(v) => v, .None => fail Error.Corrupt }
-                    let cell = std.bytes.Bytes.from_vec(move rv)
-                    let row = decode_row(cell)?
-                    if row.len() != tinfo.cols.len() { fail Error.Corrupt }
-                    let vals: Vec<Value> = []
-                    let k: u64 = 0
-                    let any_null = false
-                    while k < iinfo.cols.len() {
-                        let v = row[iinfo.cols[k]].clone()
-                        if value_is_null(v) { any_null = true }
-                        vals.push(v)
-                        k += 1
-                    }
-                    if any_null { fail Error.Corrupt }
-                    match index_key_values(iinfo.cols, tinfo.cols, vals) {
-                        .Some(expected) => if expected != ent.key { fail Error.Corrupt },
-                        .None => fail Error.Corrupt,
-                    }
-                    index_entries += 1
-                    j += 1
-                }
-            }
+            let empty_keys: Vec<u64> = []
+            index_entries += verify_index_tree(db.engine, mut wt, iinfo.root, tinfo, iinfo, 0, empty_keys)?
             ii += 1
         }
         .Ok((tables, rows_total, indexes, index_entries))
@@ -572,7 +579,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLoc
     let data: Vec<u8> = try {
         std.sys.Fs.read(source)?
     } catch { std.sys.IoError { .. } => fail Error.Io }
-    let is_binary: bool = data.len() >= 4 && data[0] == 0x43 && data[1] == 0x41 && data[2] == 0x54 && data[3] == 0x37
+    let is_binary: bool = data.len() >= 4 && data[0] == 0x43 && data[1] == 0x41 && data[2] == 0x54 && data[3] == 0x38
     let script: str = if is_binary {
         let bdb = Db.open(source)?
         let text = Db.dump_sql(mut bdb)?
@@ -833,15 +840,31 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult n
 /// inside that session transaction when active, else in auto-commit mode
 /// (writes retry up to 16 times on optimistic conflicts; SELECT uses a snapshot).
 pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let stmt = parse_sql(sql)?
-    exec_dispatch(mut db, move stmt)?
+    match split_explain_prefix(sql) {
+        .Some(body) => {
+            let stmt = parse_sql(body)?
+            let catalog = read_catalog_now(mut db)?
+            explain_stmt(catalog, move stmt)?
+        },
+        .None => {
+            let stmt = parse_sql(sql)?
+            exec_dispatch(mut db, move stmt)?
+        },
+    }
 }
 
 /// Executes a prepared statement with bound values (auto-commit/session
-/// semantics identical to `Db.exec`, without re-parsing SQL).
+/// semantics identical to `Db.exec`, without re-parsing SQL). EXPLAIN QUERY
+/// PLAN prepared statements return plan rows without executing the query.
 pub fn Db.exec_prepared(mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let is_explain = Prepared.is_explain(p)
     let stmt = p.bind(params)?
-    exec_dispatch(mut db, move stmt)?
+    if is_explain {
+        let catalog = read_catalog_now(mut db)?
+        explain_stmt(catalog, move stmt)?
+    } else {
+        exec_dispatch(mut db, move stmt)?
+    }
 }
 
 priv fn exec_dispatch(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -1783,41 +1806,208 @@ priv fn index_key_for(v: Value, kind: ColKind) -> Option<u64> {
     }
 }
 
-/// Hash key for a composite index tuple; any NULL component skips the row.
-priv fn composite_key_values(vals: Vec<Value>) -> Option<u64> {
-    let b = std.bytes.Bytes.new()
-    for v in vals {
-        match v {
-            .Null => return .None,
-            .Int(n) => {
-                b.push_byte(1)
-                b.push_u64_le(n.to_u64())
-            },
-            .Text(s) => {
-                b.push_byte(2)
-                b.push_u32_le(s.len().to_u32())
-                b.push_str(s)
-            },
-            .Real(x) => {
-                b.push_byte(3)
-                b.push_u64_le(real_bits_norm(x))
-            },
-            .Blob(bytes) => {
-                b.push_byte(4)
-                b.push_u32_le(bytes.len().to_u32())
-                b.push_bytes(bytes.view_of())
-            },
-            .Param(_) => return .None,
-        }
-    }
-    .Some(std.hash.xxh64(b.view_of(), 0x9e37_79b9_7f4a_7c15))
+/// Ordered composite indexes are stored as nested B-trees, one tree level per
+/// indexed column: at level d the tree maps the ordered key of column d to
+/// either an inner-tree root page id (later columns) or, at the last column, a
+/// sorted rowid list. Prefix equality/range follows outer levels and scans inner
+/// subtrees; full ORDER BY lexicographic order comes from in-order traversal.
+priv fn index_inner_root(value: Vec<u8>) -> u64 fails { Error } {
+    if value.len() != 8 { fail Error.Corrupt }
+    value[0].to_u64()
+        | (value[1].to_u64() << 8)
+        | (value[2].to_u64() << 16)
+        | (value[3].to_u64() << 24)
+        | (value[4].to_u64() << 32)
+        | (value[5].to_u64() << 40)
+        | (value[6].to_u64() << 48)
+        | (value[7].to_u64() << 56)
 }
 
-priv fn index_key_values(ci_list: Vec<u64>, cols: Vec<Column>, vals: Vec<Value>) -> Option<u64> {
-    if ci_list.len() == 1 {
-        return index_key_for(vals[0], cols[ci_list[0]].kind)
+priv fn index_root_value(root: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(8)
+    b.put_u64_le(0, root)
+    b.into_vec()
+}
+
+priv fn index_new_empty_tree(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let root = btree_alloc_page(e, mut tx)?
+    let emp = btree_empty_leaf()
+    tx.write(root, emp.view_of())?
+    root
+}
+
+priv fn index_insert_tree(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, depth: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let key = match index_key_for(vals[depth], cols[ci_list[depth]].kind) {
+        .Some(k) => k,
+        .None => return root,
     }
-    composite_key_values(vals)
+    if depth + 1 == ci_list.len() {
+        let ids: Vec<u64> = []
+        match btree_get(e, mut tx, root, key)? {
+            .Some(v) => {
+                let decoded = decode_rowid_list(v)?
+                for id in move decoded {
+                    if id != rowid_key { ids.push(id) }
+                }
+            },
+            .None => {},
+        }
+        ids.push(rowid_key)
+        ids.sort()
+        let bytes = encode_rowid_list(ids)
+        return btree_put(e, mut tx, root, key, bytes.view_of())?
+    }
+    let child_root: u64 = 0
+    let existed = false
+    match btree_get(e, mut tx, root, key)? {
+        .Some(v) => {
+            child_root = index_inner_root(v)?
+            existed = true
+        },
+        .None => { child_root = index_new_empty_tree(e, mut tx)? },
+    }
+    let new_child = index_insert_tree(e, mut tx, child_root, cols, ci_list, vals, depth + 1, rowid_key)?
+    if existed && new_child == child_root { return root }
+    let rv = index_root_value(new_child)
+    btree_put(e, mut tx, root, key, rv.view_of())?
+}
+
+priv fn index_remove_tree(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, depth: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let key = match index_key_for(vals[depth], cols[ci_list[depth]].kind) {
+        .Some(k) => k,
+        .None => return root,
+    }
+    if depth + 1 == ci_list.len() {
+        match btree_get(e, mut tx, root, key)? {
+            .None => fail Error.Corrupt,
+            .Some(v) => {
+                let decoded = decode_rowid_list(v)?
+                let remaining: Vec<u64> = []
+                let found = false
+                for id in move decoded {
+                    if id == rowid_key { found = true } else { remaining.push(id) }
+                }
+                if !found { fail Error.Corrupt }
+                if remaining.len() == 0 {
+                    let del = btree_delete(e, mut tx, root, key)?
+                    if !del.removed { fail Error.Corrupt }
+                    return del.root
+                }
+                let bytes = encode_rowid_list(remaining)
+                return btree_put(e, mut tx, root, key, bytes.view_of())?
+            },
+        }
+    }
+    let child_root = match btree_get(e, mut tx, root, key)? {
+        .Some(v) => index_inner_root(v)?,
+        .None => fail Error.Corrupt,
+    }
+    let new_child = index_remove_tree(e, mut tx, child_root, cols, ci_list, vals, depth + 1, rowid_key)?
+    match btree_max_key(e, mut tx, new_child)? {
+        .None => {
+            btree_free_tree(e, mut tx, new_child)?
+            let del = btree_delete(e, mut tx, root, key)?
+            if !del.removed { fail Error.Corrupt }
+            del.root
+        },
+        .Some(_) => {
+            if new_child != child_root {
+                let rv = index_root_value(new_child)
+                btree_put(e, mut tx, root, key, rv.view_of())?
+            } else {
+                root
+            }
+        },
+    }
+}
+
+priv fn index_lookup_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>) -> Vec<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let cur = root
+    let depth: u64 = 0
+    while depth < ci_list.len() {
+        let key = match index_key_for(vals[depth], cols[ci_list[depth]].kind) {
+            .Some(k) => k,
+            .None => return [],
+        }
+        match btree_get(e, mut tx, cur, key)? {
+            .None => return [],
+            .Some(v) => {
+                if depth + 1 == ci_list.len() {
+                    return decode_rowid_list(v)?
+                }
+                cur = index_inner_root(v)?
+            },
+        }
+        depth += 1
+    }
+    []
+}
+
+/// Collects all rowids in a nested index subtree matching the leading index
+/// predicates at `depth` (range/equality keys at that level, then recurses).
+/// Returns a superset of matching rows; full WHERE rechecking resolves prefix
+/// collisions and unsupported predicate shapes.
+priv fn index_collect_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, preds: Vec<Pred>, pred_idx: Vec<u64>, depth: u64) -> Vec<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let ids: Vec<u64> = []
+    let ci = ci_list[depth]
+    let kind = cols[ci].kind
+    let narrowed = !(kind is .Real) && !(kind is .Blob)
+    let rk = if narrowed {
+        if kind is .Int { key_range(ci, preds, pred_idx) } else { text_key_range(ci, preds, pred_idx) }
+    } else {
+        KeyRange { has_lo: false, lo: 0, has_hi: false, hi: 0, empty: false, narrowed: false }
+    }
+    if rk.empty { return ids }
+    let entries: Vec<LeafEntry> = if rk.narrowed {
+        if rk.has_lo && rk.has_hi && rk.lo == rk.hi {
+            match btree_get(e, mut tx, root, rk.lo)? {
+                .Some(v) => [LeafEntry { key: rk.lo, value: v }],
+                .None => [],
+            }
+        } else {
+            btree_scan_range(e, mut tx, root, KeyBounds { has_lo: rk.has_lo, lo: rk.lo, has_hi: rk.has_hi, hi: rk.hi })?
+        }
+    } else {
+        btree_collect(e, mut tx, root)?
+    }
+    for ent in move entries {
+        if depth + 1 == ci_list.len() {
+            let rowids = decode_rowid_list(ent.value)?
+            for rid in move rowids { ids.push(rid) }
+        } else {
+            let child = index_inner_root(ent.value)?
+            let sub = index_collect_rowids(e, mut tx, child, cols, ci_list, preds, pred_idx, depth + 1)?
+            for rid in move sub { ids.push(rid) }
+        }
+    }
+    ids
+}
+
+priv fn index_free_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if depth + 1 < ci_list.len() {
+        let entries = btree_collect(e, mut tx, root)?
+        for ent in move entries {
+            let child = index_inner_root(ent.value)?
+            index_free_tree(e, mut tx, child, ci_list, depth + 1)?
+        }
+    }
+    btree_free_tree(e, mut tx, root)?
+}
+
+priv fn index_collect_subtree_rowids(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64) -> Vec<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let ids: Vec<u64> = []
+    let entries = btree_collect(e, mut tx, root)?
+    for ent in move entries {
+        if depth + 1 == ci_list.len() {
+            let rowids = decode_rowid_list(ent.value)?
+            for rid in move rowids { ids.push(rid) }
+        } else {
+            let child = index_inner_root(ent.value)?
+            let sub = index_collect_subtree_rowids(e, mut tx, child, ci_list, depth + 1)?
+            for rid in move sub { ids.push(rid) }
+        }
+    }
+    ids
 }
 
 priv fn same_index_tuple(a: Vec<Value>, b: Vec<Value>) -> bool {
@@ -1830,52 +2020,17 @@ priv fn same_index_tuple(a: Vec<Value>, b: Vec<Value>) -> bool {
     true
 }
 
-/// Adds `rowid_key` to the sorted rowid list stored at `key`, creating the key
-/// when absent, and answers the possibly new index root.
-priv fn index_add(e: view Engine, mut tx: WriteTx, root: u64, key: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let ids: Vec<u64> = []
-    match btree_get(e, mut tx, root, key)? {
-        .Some(v) => {
-            let decoded = decode_rowid_list(v)?
-            for id in move decoded {
-                if id != rowid_key { ids.push(id) }
-            }
-        },
-        .None => {},
-    }
-    ids.push(rowid_key)
-    ids.sort()
-    let bytes = encode_rowid_list(ids)
-    btree_put(e, mut tx, root, key, bytes.view_of())?
+/// Adds an index entry; single-column indexes are one B-tree level, composite
+/// indexes nest one B-tree level per indexed column.
+priv fn index_add(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if ci_list.len() == 0 { return root }
+    index_insert_tree(e, mut tx, root, cols, ci_list, vals, 0, rowid_key)?
 }
 
-/// Removes `rowid_key` from the index key `key`, deleting the key entry when it
-/// was the last rowid, and answers the possibly new index root.
-priv fn index_remove(e: view Engine, mut tx: WriteTx, root: u64, key: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    match btree_get(e, mut tx, root, key)? {
-        .Some(v) => {
-            let decoded = decode_rowid_list(v)?
-            let ids: Vec<u64> = []
-            let found = false
-            for id in move decoded {
-                if id == rowid_key {
-                    found = true
-                } else {
-                    ids.push(id)
-                }
-            }
-            if !found { fail Error.Corrupt }
-            if ids.len() == 0 {
-                let del = btree_delete(e, mut tx, root, key)?
-                if !del.removed { fail Error.Corrupt }
-                del.root
-            } else {
-                let bytes = encode_rowid_list(ids)
-                btree_put(e, mut tx, root, key, bytes.view_of())?
-            }
-        },
-        .None => fail Error.Corrupt,
-    }
+/// Removes an index entry from a nested single/composite index tree.
+priv fn index_remove(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if ci_list.len() == 0 { return root }
+    index_remove_tree(e, mut tx, root, cols, ci_list, vals, 0, rowid_key)?
 }
 
 priv fn value_is_null(v: Value) -> bool {
@@ -1927,40 +2082,30 @@ priv fn same_col_value(a: Value, b: Value) -> bool {
 /// reject distinct tuples.
 priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: IndexInfo, cols: Vec<Column>, new_vals: Vec<Value>, old_ids: Set<u64>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ci_list = idx.cols
-    match index_key_values(ci_list, cols, new_vals) {
-        .None => false,
-        .Some(key) => {
-            match btree_get(e, mut tx, idx.root, key)? {
-                .None => false,
-                .Some(list) => {
-                    let ids = decode_rowid_list(list)?
-                    for rid in move ids {
-                        if !old_ids.contains(rid) {
-                            match btree_get(e, mut tx, table_root, rid)? {
-                                .Some(rb) => {
-                                    let row = decode_row(std.bytes.Bytes.from_vec(move rb))?
-                                    let all = true
-                                    let i: u64 = 0
-                                    while i < ci_list.len() {
-                                        let ci = ci_list[i]
-                                        if ci >= row.len() { fail Error.Corrupt }
-                                        if !same_col_value(row[ci], new_vals[i]) {
-                                            all = false
-                                            break
-                                        }
-                                        i += 1
-                                    }
-                                    if all { return true }
-                                },
-                                .None => fail Error.Corrupt,
-                            }
+    let ids = index_lookup_rowids(e, mut tx, idx.root, cols, ci_list, new_vals)?
+    for rid in move ids {
+        if !old_ids.contains(rid) {
+            match btree_get(e, mut tx, table_root, rid)? {
+                .Some(rb) => {
+                    let row = decode_row(std.bytes.Bytes.from_vec(move rb))?
+                    let all = true
+                    let i: u64 = 0
+                    while i < ci_list.len() {
+                        let ci = ci_list[i]
+                        if ci >= row.len() { fail Error.Corrupt }
+                        if !same_col_value(row[ci], new_vals[i]) {
+                            all = false
+                            break
                         }
+                        i += 1
                     }
-                    false
+                    if all { return true }
                 },
+                .None => fail Error.Corrupt,
             }
-        },
+        }
     }
+    false
 }
 
 /// Inserts index entries for `row` into every index of `table_name`, updating
@@ -1984,22 +2129,17 @@ priv fn add_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, t
                 k += 1
             }
             if !any_null {
-                match index_key_values(ci_list, cols, vals) {
-                    .Some(key) => {
-                        if catalog.indexes[i].unique {
-                            let no_old: Set<u64> = Set.new()
-                            if index_conflicts(e, mut tx, table_root, catalog.indexes[i], cols, vals, no_old)? {
-                                fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci_list[0]].name}" }
-                            }
-                        }
-                        let old_root = catalog.indexes[i].root
-                        let new_root = index_add(e, mut tx, old_root, key, rowid_key)?
-                        if new_root != old_root {
-                            catalog.indexes[i].root = new_root
-                            changed = true
-                        }
-                    },
-                    .None => {},
+                if catalog.indexes[i].unique {
+                    let no_old: Set<u64> = Set.new()
+                    if index_conflicts(e, mut tx, table_root, catalog.indexes[i], cols, vals, no_old)? {
+                        fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci_list[0]].name}" }
+                    }
+                }
+                let old_root = catalog.indexes[i].root
+                let new_root = index_add(e, mut tx, old_root, cols, ci_list, vals, rowid_key)?
+                if new_root != old_root {
+                    catalog.indexes[i].root = new_root
+                    changed = true
                 }
             }
         }
@@ -2025,16 +2165,11 @@ priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
                 k += 1
             }
             if !any_null {
-                match index_key_values(ci_list, cols, vals) {
-                    .Some(key) => {
-                        let old_root = catalog.indexes[i].root
-                        let new_root = index_remove(e, mut tx, old_root, key, rowid_key)?
-                        if new_root != old_root {
-                            catalog.indexes[i].root = new_root
-                            changed = true
-                        }
-                    },
-                    .None => {},
+                let old_root = catalog.indexes[i].root
+                let new_root = index_remove(e, mut tx, old_root, cols, ci_list, vals, rowid_key)?
+                if new_root != old_root {
+                    catalog.indexes[i].root = new_root
+                    changed = true
                 }
             }
         }
@@ -2111,10 +2246,7 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
             k += 1
         }
         if !any_null {
-            match index_key_values(ci_list, cols, vals) {
-                .Some(key) => { idx_root = index_add(e, mut tx, idx_root, key, rowid_key)? },
-                .None => {},
-            }
+            idx_root = index_add(e, mut tx, idx_root, cols, ci_list, vals, rowid_key)?
         }
     }
     let idx_meta = btree_alloc_page(e, mut tx)?
@@ -2146,7 +2278,7 @@ priv fn exec_drop_index(e: view Engine, mut tx: WriteTx, name: str, if_exists: b
     }
     if catalog.indexes[i].auto { fail Error.Sql { msg: "cannot drop auto index: $name" } }
     let idx_meta = catalog.indexes[i].meta
-    btree_free_tree(e, mut tx, catalog.indexes[i].root)?
+    index_free_tree(e, mut tx, catalog.indexes[i].root, catalog.indexes[i].cols, 0)?
     if idx_meta != 0 { btree_free_page(e, mut tx, idx_meta)? }
     let fresh = load_catalog(e, mut tx)?
     let j: u64 = 0
@@ -2180,7 +2312,7 @@ priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, if_exists: 
     while k < catalog.indexes.len() {
         if catalog.indexes[k].table == table {
             let im = catalog.indexes[k].meta
-            btree_free_tree(e, mut tx, catalog.indexes[k].root)?
+            index_free_tree(e, mut tx, catalog.indexes[k].root, catalog.indexes[k].cols, 0)?
             if im != 0 { btree_free_page(e, mut tx, im)? }
         }
         k += 1
@@ -2475,28 +2607,18 @@ priv fn find_conflict_upsert(e: view Engine, mut tx: WriteTx, catalog: Catalog, 
                     k += 1
                 }
                 if !has_null {
-                    match index_key_values(ci_list, cols_meta, vals) {
-                        .Some(ik) => {
-                            match btree_get(e, mut tx, idx_root, ik)? {
-                                .Some(v) => {
-                                    let ids = decode_rowid_list(v)?
-                                    if ids.len() > 0 {
-                                        let ridkey = ids[0]
-                                        match btree_get(e, mut tx, table_root, ridkey)? {
-                                            .Some(rv) => {
-                                                let cell = std.bytes.Bytes.from_vec(move rv)
-                                                let erow = decode_row(cell)?
-                                                if erow.len() != cols_meta.len() { fail Error.Corrupt }
-                                                return .Some(PreparedInsert { key: ridkey, row: erow })
-                                            },
-                                            .None => {},
-                                        }
-                                    }
-                                },
-                                .None => {},
-                            }
-                        },
-                        .None => {},
+                    let rids = index_lookup_rowids(e, mut tx, idx_root, cols_meta, ci_list, vals)?
+                    if rids.len() > 0 {
+                        let ridkey = rids[0]
+                        match btree_get(e, mut tx, table_root, ridkey)? {
+                            .Some(rv) => {
+                                let cell = std.bytes.Bytes.from_vec(move rv)
+                                let erow = decode_row(cell)?
+                                if erow.len() != cols_meta.len() { fail Error.Corrupt }
+                                return .Some(PreparedInsert { key: ridkey, row: erow })
+                            },
+                            .None => {},
+                        }
                     }
                 }
             }
@@ -4189,6 +4311,32 @@ priv fn fetch_rows_by_ids(e: view Engine, mut tx: WriteTx, table_root: u64, mut 
     out
 }
 
+/// Composite index buckets omit rows with any NULL indexed component. The
+/// index can only be used when every indexed column is NOT NULL or has a simple
+/// predicate that excludes NULLs.
+priv fn comp_index_null_safe(ci_list: Vec<u64>, cols: Vec<Column>, pk_col: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> bool {
+    let k: u64 = 0
+    while k < ci_list.len() {
+        let ci = ci_list[k]
+        if !cols[ci].not_null && ci != pk_col {
+            let has = false
+            let pi: u64 = 0
+            while pi < preds.len() {
+                if pred_idx[pi] == ci {
+                    match preds[pi].value {
+                        .Null | .Param(_) => {},
+                        _ => has = true,
+                    }
+                }
+                pi += 1
+            }
+            if !has { return false }
+        }
+        k += 1
+    }
+    true
+}
+
 priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let table_root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
@@ -4205,122 +4353,28 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
     if rk.narrowed {
         return btree_scan_range(e, mut tx, table_root, KeyBounds { has_lo: rk.has_lo, lo: rk.lo, has_hi: rk.has_hi, hi: rk.hi })?
     }
-    // Try a secondary index with a usable predicate on its column(s).
+    // Try an ordered single/composite index with a usable leading predicate.
     let ii: u64 = 0
     while ii < catalog.indexes.len() {
         if catalog.indexes[ii].table == catalog.tables[ti].name {
             let ci_list = catalog.indexes[ii].cols
-            let idx_root = catalog.indexes[ii].root
-            if ci_list.len() == 1 {
-                let ci = ci_list[0]
-                let kind = catalog.tables[ti].cols[ci].kind
-                if kind is .Real || kind is .Blob {
-                    ii += 1
-                    continue
-                }
-                let irk = if kind is .Int {
-                    key_range(ci, preds, pred_idx)
-                } else {
-                    text_key_range(ci, preds, pred_idx)
-                }
-                if irk.empty { return [] }
-                if irk.narrowed {
-                    let ids: Vec<u64> = []
-                    if irk.has_lo && irk.has_hi && irk.lo == irk.hi {
-                        match btree_get(e, mut tx, idx_root, irk.lo)? {
-                            .Some(val) => {
-                                let rowids = decode_rowid_list(val)?
-                                for rid in move rowids { ids.push(rid) }
-                            },
-                            .None => {},
+            if ci_list.len() > 0 {
+                let cols = catalog.tables[ti].cols
+                let pk = catalog.tables[ti].pk_col
+                if comp_index_null_safe(ci_list, cols, pk, preds, pred_idx) {
+                    let first_ci = ci_list[0]
+                    let first_kind = cols[first_ci].kind
+                    if !(first_kind is .Real) && !(first_kind is .Blob) {
+                        let rk = if first_kind is .Int {
+                            key_range(first_ci, preds, pred_idx)
+                        } else {
+                            text_key_range(first_ci, preds, pred_idx)
                         }
-                    } else {
-                        let ies = btree_scan_range(e, mut tx, idx_root, KeyBounds { has_lo: irk.has_lo, lo: irk.lo, has_hi: irk.has_hi, hi: irk.hi })?
-                        for ent in move ies {
-                            let rowids = decode_rowid_list(ent.value)?
-                            for rid in move rowids { ids.push(rid) }
-                        }
-                    }
-                    return fetch_rows_by_ids(e, mut tx, table_root, mut ids)?
-                }
-            } else {
-                // Composite indexes support exact equality on every indexed column.
-                let vals: Vec<Value> = []
-                let usable = true
-                let skip_composite = false
-                let sc: u64 = 0
-                while sc < ci_list.len() {
-                    let kd = catalog.tables[ti].cols[ci_list[sc]].kind
-                    if kd is .Real || kd is .Blob { skip_composite = true; break }
-                    sc += 1
-                }
-                if skip_composite {
-                    ii += 1
-                    continue
-                }
-                let k: u64 = 0
-                while k < ci_list.len() {
-                    let ci = ci_list[k]
-                    let kind = catalog.tables[ti].cols[ci].kind
-                    let found = false
-                    let chosen: Value = .Null
-                    let pi: u64 = 0
-                    while pi < preds.len() {
-                        if pred_idx[pi] == ci && preds[pi].op is .Eq {
-                            let lit = preds[pi].value.clone()
-                            match lit {
-                                .Null => return [],
-                                .Int(n) => {
-                                    if !(kind is .Int) { return [] }
-                                    if found {
-                                        match chosen {
-                                            .Int(prev) => { if prev != n { return [] } },
-                                            _ => return [],
-                                        }
-                                    } else {
-                                        chosen = Value.Int(n)
-                                        found = true
-                                    }
-                                },
-                                .Text(t) => {
-                                    if !(kind is .Text) { return [] }
-                                    if found {
-                                        match chosen {
-                                            .Text(prev) => { if !(prev == t) { return [] } },
-                                            _ => return [],
-                                        }
-                                    } else {
-                                        chosen = Value.Text(t)
-                                        found = true
-                                    }
-                                },
-                                .Real(_) | .Blob(_) | .Param(_) => return [],
-                            }
-                        }
-                        pi += 1
-                    }
-                    if found {
-                        vals.push(chosen)
-                    } else {
-                        usable = false
-                        break
-                    }
-                    k += 1
-                }
-                if usable {
-                    match index_key_values(ci_list, catalog.tables[ti].cols, vals) {
-                        .Some(key) => {
-                            let ids: Vec<u64> = []
-                            match btree_get(e, mut tx, idx_root, key)? {
-                                .Some(val) => {
-                                    let rowids = decode_rowid_list(val)?
-                                    for rid in move rowids { ids.push(rid) }
-                                },
-                                .None => {},
-                            }
+                        if rk.empty { return [] }
+                        if rk.narrowed {
+                            let ids = index_collect_rowids(e, mut tx, catalog.indexes[ii].root, cols, ci_list, preds, pred_idx, 0)?
                             return fetch_rows_by_ids(e, mut tx, table_root, mut ids)?
-                        },
-                        .None => return [],
+                        }
                     }
                 }
             }
@@ -4377,6 +4431,72 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
     .Changed { affected }
 }
 
+priv struct IndexVacEntry {
+    priv vals: Vec<Value>
+    priv rowid: u64
+}
+
+priv struct VacKeyedEntry {
+    priv key: u64
+    priv rowid: u64
+    priv vals: Vec<Value>
+}
+
+priv fn bulk_build_index_level(e: view Engine, mut tx: WriteTx, entries: Vec<IndexVacEntry>, cols: Vec<Column>, ci_list: Vec<u64>, depth: u64, start_page: u64) -> BulkBuildResult fails { Error } {
+    if entries.len() == 0 {
+        let emp = btree_empty_leaf()
+        tx.write(start_page, emp.view_of())?
+        return BulkBuildResult { root: start_page, next_page: start_page + 1 }
+    }
+    let keyed: Vec<VacKeyedEntry> = []
+    let ei: u64 = 0
+    while ei < entries.len() {
+        match index_key_for(entries[ei].vals[depth].clone(), cols[ci_list[depth]].kind) {
+            .Some(k) => keyed.push(VacKeyedEntry { key: k, rowid: entries[ei].rowid, vals: entries[ei].vals.clone() }),
+            .None => {},
+        }
+        ei += 1
+    }
+    if keyed.len() == 0 {
+        let emp = btree_empty_leaf()
+        tx.write(start_page, emp.view_of())?
+        return BulkBuildResult { root: start_page, next_page: start_page + 1 }
+    }
+    keyed.sort_by(|a: VacKeyedEntry, b: VacKeyedEntry| -> std.Ordering {
+        if a.key < b.key { .Less } else if a.key > b.key { .Greater } else if a.rowid < b.rowid { .Less } else if a.rowid > b.rowid { .Greater } else { .Equal }
+    })
+    if depth + 1 == ci_list.len() {
+        let leaf_entries: Vec<LeafEntry> = []
+        let i: u64 = 0
+        while i < keyed.len() {
+            let key = keyed[i].key
+            let rowids: Vec<u64> = []
+            while i < keyed.len() && keyed[i].key == key {
+                rowids.push(keyed[i].rowid)
+                i += 1
+            }
+            rowids.sort()
+            leaf_entries.push(LeafEntry { key, value: encode_rowid_list(rowids) })
+        }
+        return btree_bulk_build(e, mut tx, move leaf_entries, start_page)?
+    }
+    let outer_entries: Vec<LeafEntry> = []
+    let next_id = start_page
+    let i: u64 = 0
+    while i < keyed.len() {
+        let key = keyed[i].key
+        let group: Vec<IndexVacEntry> = []
+        while i < keyed.len() && keyed[i].key == key {
+            group.push(IndexVacEntry { vals: keyed[i].vals.clone(), rowid: keyed[i].rowid })
+            i += 1
+        }
+        let built = bulk_build_index_level(e, mut tx, group, cols, ci_list, depth + 1, next_id)?
+        next_id = built.next_page
+        outer_entries.push(LeafEntry { key, value: index_root_value(built.root) })
+    }
+    btree_bulk_build(e, mut tx, move outer_entries, next_id)?
+}
+
 /// Compacts every table and secondary index B+tree into sequential page ids
 /// starting at 1, clears the freelist, marks old tail pages dirty for conflict
 /// validation, rewrites the catalog and shrinks the committed page count.
@@ -4397,10 +4517,33 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
         i += 1
     }
     let nidx = catalog.indexes.len()
-    let ientries: Vec<Vec<LeafEntry>> = []
+    let ientries: Vec<Vec<IndexVacEntry>> = []
     let j: u64 = 0
     while j < nidx {
-        let es = btree_collect(e, mut tx, catalog.indexes[j].root)?
+        let info = catalog.indexes[j]
+        let idx_ti = table_index(catalog.tables, info.table)?
+        let tcols = catalog.tables[idx_ti].cols
+        let es: Vec<IndexVacEntry> = []
+        let trows = tentries[idx_ti]
+        let r: u64 = 0
+        while r < trows.len() {
+            let cell = std.bytes.Bytes.from_vec(trows[r].value.clone())
+            let row = decode_row(cell)?
+            if row.len() != tcols.len() { fail Error.Corrupt }
+            let vals: Vec<Value> = []
+            let any_null = false
+            let k: u64 = 0
+            while k < info.cols.len() {
+                let v = row[info.cols[k]].clone()
+                if value_is_null(v) { any_null = true }
+                vals.push(v)
+                k += 1
+            }
+            if !any_null {
+                es.push(IndexVacEntry { vals, rowid: trows[r].key })
+            }
+            r += 1
+        }
         ientries.push(es)
         j += 1
     }
@@ -4437,7 +4580,10 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
     let k: u64 = 0
     for ies in move ientries {
         let info = catalog.indexes[k]
-        let built = btree_bulk_build(e, mut tx, move ies, next_id)?
+        let idx_ti = table_index(catalog.tables, info.table)?
+        let icols = catalog.tables[idx_ti].cols.clone()
+        let icols_list = info.cols.clone()
+        let built = bulk_build_index_level(e, mut tx, ies, icols, icols_list, 0, next_id)?
         let meta_id = built.next_page
         write_meta_root(mut tx, meta_id, built.root)?
         new_indexes.push(IndexInfo {
@@ -6281,8 +6427,456 @@ priv fn where_from_preds(preds: Vec<Pred>) -> Where {
     Where { nodes, root }
 }
 
+priv fn explain_table_ti(catalog: Catalog, tr: TableRef) -> Option<u64> {
+    if tr.subs.len() > 0 { return .None }
+    table_index_opt(catalog.tables, tr.name)
+}
+
+priv fn explain_scope(catalog: Catalog, table: TableRef, joins: Vec<JoinClause>) -> Option<ColumnScope> {
+    let ti0 = match explain_table_ti(catalog, table) { .Some(t) => t, .None => return .None }
+    let cols: Vec<Column> = []
+    let sources: Vec<JoinSource> = []
+    let qual0: str = if table.alias.len() > 0 { table.alias.clone() } else { catalog.tables[ti0].name.clone() }
+    let bi: u64 = 0
+    while bi < catalog.tables[ti0].cols.len() {
+        cols.push(catalog.tables[ti0].cols[bi].clone())
+        bi += 1
+    }
+    sources.push(JoinSource { qualifier: qual0, start: 0, ncols: catalog.tables[ti0].cols.len() })
+    let ji: u64 = 0
+    while ji < joins.len() {
+        let ti = match explain_table_ti(catalog, joins[ji].table) { .Some(t) => t, .None => return .None }
+        let start = cols.len()
+        let ncols = catalog.tables[ti].cols.len()
+        let ci: u64 = 0
+        while ci < ncols {
+            cols.push(catalog.tables[ti].cols[ci].clone())
+            ci += 1
+        }
+        let qual: str = if joins[ji].table.alias.len() > 0 { joins[ji].table.alias.clone() } else { catalog.tables[ti].name.clone() }
+        sources.push(JoinSource { qualifier: qual, start, ncols })
+        ji += 1
+    }
+    let local_n = sources.len()
+    .Some(ColumnScope { cols, joined: joins.len() > 0, sources, using_merges: [], outer_cols_len: 0, local_sources_n: local_n })
+}
+
+priv fn explain_range_op(rk: KeyRange) -> str {
+    if rk.has_lo && rk.has_hi && rk.lo == rk.hi { "=?" } else if rk.has_lo && rk.has_hi { " range" } else if rk.has_lo { ">=?" } else { "<=?" }
+}
+
+priv fn explain_base_access(catalog: Catalog, ti: u64, label: str, scope: ColumnScope, cond: Where) -> str {
+    let cols = catalog.tables[ti].cols
+    let bs = scope.sources[0].start
+    let base_ncols = cols.len()
+    let preds_all = conjunct_preds(cond)
+    let got: Result<Vec<u64>, Error> = try {
+        .Ok(resolve_pred_cols_scope(scope, preds_all)?)
+    } catch { err => .Err(err) }
+    let idxs = match got { .Ok(v) => v, .Err(_) => return "SCAN ${label}" }
+    let preds: Vec<Pred> = []
+    let pred_idx: Vec<u64> = []
+    let pi: u64 = 0
+    while pi < preds_all.len() {
+        let fi = idxs[pi]
+        if fi >= bs && fi < bs + base_ncols {
+            preds.push(preds_all[pi].clone())
+            pred_idx.push(fi - bs)
+        }
+        pi += 1
+    }
+    let pk = catalog.tables[ti].pk_col
+    if pk != NO_PK {
+        let rk = key_range(pk, preds, pred_idx)
+        if rk.empty { return "SEARCH ${label} USING INTEGER PRIMARY KEY (empty)" }
+        if rk.narrowed { return "SEARCH ${label} USING INTEGER PRIMARY KEY (rowid${explain_range_op(rk)})" }
+    }
+    let ii: u64 = 0
+    while ii < catalog.indexes.len() {
+        if catalog.indexes[ii].table == catalog.tables[ti].name {
+            let ci_list = catalog.indexes[ii].cols
+            let iname = catalog.indexes[ii].name.clone()
+            if ci_list.len() == 1 {
+                let ci0 = ci_list[0]
+                let kind = cols[ci0].kind
+                if !(kind is .Real) && !(kind is .Blob) {
+                    let irk = if kind is .Int { key_range(ci0, preds, pred_idx) } else { text_key_range(ci0, preds, pred_idx) }
+                    if irk.empty { return "SEARCH ${label} USING INDEX ${iname} (${cols[ci0].name} empty)" }
+                    if irk.narrowed { return "SEARCH ${label} USING INDEX ${iname} (${cols[ci0].name}${explain_range_op(irk)})" }
+                }
+            } else if ci_list.len() > 0 {
+                if comp_index_null_safe(ci_list, cols, pk, preds, pred_idx) {
+                    let ci0 = ci_list[0]
+                    let kind = cols[ci0].kind
+                    if !(kind is .Real) && !(kind is .Blob) {
+                        let irk = if kind is .Int { key_range(ci0, preds, pred_idx) } else { text_key_range(ci0, preds, pred_idx) }
+                        if irk.empty { return "SEARCH ${label} USING INDEX ${iname} (${cols[ci0].name} empty)" }
+                        if irk.narrowed { return "SEARCH ${label} USING INDEX ${iname} (${cols[ci0].name}${explain_range_op(irk)})" }
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+    "SCAN ${label}"
+}
+
+priv fn explain_select_details(catalog: Catalog, table: TableRef, joins: Vec<JoinClause>, cond: Where, group_by: Vec<ScalarExpr>, order_by: Vec<OrderTerm>, distinct: bool) -> Vec<str> fails { Error } {
+    let details: Vec<str> = []
+    let base_label: str = if table.alias.len() > 0 { table.alias.clone() } else { table.name.clone() }
+    let base_ti_opt = explain_table_ti(catalog, table)
+    let scope_opt = explain_scope(catalog, table, joins)
+    match scope_opt {
+        .None => {
+            details.push("SCAN (subquery/view) ${base_label}")
+            let ji: u64 = 0
+            while ji < joins.len() {
+                let q: str = if joins[ji].table.alias.len() > 0 { joins[ji].table.alias.clone() } else { joins[ji].table.name.clone() }
+                details.push("SCAN ${q}")
+                ji += 1
+            }
+        },
+        .Some(scope) => {
+            let base_ti = match base_ti_opt { .Some(t) => t, .None => fail Error.Sql { msg: "no such table: ${table.name}" } }
+            details.push(explain_base_access(catalog, base_ti, base_label, scope, cond))
+            let ji: u64 = 0
+            while ji < joins.len() {
+                let jt = match explain_table_ti(catalog, joins[ji].table) { .Some(t) => t, .None => fail Error.Corrupt }
+                let label: str = if joins[ji].table.alias.len() > 0 { joins[ji].table.alias.clone() } else { catalog.tables[jt].name.clone() }
+                let join_cond: Where = if joins[ji].using_cols.len() > 0 {
+                    using_where(scope, ji, joins[ji].using_cols.clone())?
+                } else {
+                    joins[ji].cond.clone()
+                }
+                let kind = joins[ji].kind
+                let use_pk = if kind is .Inner || kind is .Left {
+                    match join_pk_left_index(scope, ji, join_cond, jt, catalog) {
+                        .Some(_) => true,
+                        .None => false,
+                    }
+                } else { false }
+                if use_pk {
+                    details.push("SEARCH ${label} USING INTEGER PRIMARY KEY (rowid=?)")
+                } else {
+                    details.push("SCAN ${label}")
+                }
+                ji += 1
+            }
+            if order_by.len() > 0 {
+                match order_index_plan_for(scope, base_ti, catalog, cond, order_by) {
+                    .Some(plan) => details.push("USE INDEX ${plan.idx_name} FOR ORDER BY"),
+                    .None => details.push("USE TEMP B-TREE FOR ORDER BY"),
+                }
+            }
+            if group_by.len() > 0 { details.push("USE TEMP B-TREE FOR GROUP BY") }
+            if distinct { details.push("USE TEMP B-TREE FOR DISTINCT") }
+        },
+    }
+    details
+}
+
+priv fn explain_stmt_details(catalog: Catalog, move stmt: Stmt) -> Vec<str> fails { Error } {
+    match move stmt {
+        .Select { table, joins, cols: _, distinct, cond, group_by, having: _, order_by, limit: _, offset: _ } => {
+            explain_select_details(catalog, table, joins, cond, group_by, order_by, distinct)?
+        },
+        .SetOp { op, all, left, right, order_by, limit: _, offset: _ } => {
+            let details: Vec<str> = []
+            let opname: str = match op {
+                .Union => "UNION",
+                .Intersect => "INTERSECT",
+                .Except => "EXCEPT",
+            }
+            let all_txt: str = if all { " ALL" } else { "" }
+            details.push("COMPOUND ${opname}${all_txt}")
+            let li: u64 = 0
+            while li < left.len() {
+                let sub = left[li].clone()
+                let sd = explain_stmt_details(catalog, move sub)?
+                for d in move sd { details.push(d) }
+                li += 1
+            }
+            let ri: u64 = 0
+            while ri < right.len() {
+                let sub = right[ri].clone()
+                let sd = explain_stmt_details(catalog, move sub)?
+                for d in move sd { details.push(d) }
+                ri += 1
+            }
+            if order_by.len() > 0 { details.push("USE TEMP B-TREE FOR ORDER BY") }
+            details
+        },
+        .Update { table, sets: _, cond } => {
+            let details: Vec<str> = []
+            details.push("UPDATE ${table}")
+            let tr = TableRef { name: table.clone(), alias: "", subs: [] }
+            match explain_scope(catalog, tr, []) {
+                .Some(scope) => match explain_table_ti(catalog, TableRef { name: table.clone(), alias: "", subs: [] }) {
+                    .Some(ti) => details.push(explain_base_access(catalog, ti, table, scope, cond)),
+                    .None => details.push("SCAN ${table}"),
+                },
+                .None => details.push("SCAN ${table}"),
+            }
+            details
+        },
+        .Delete { table, cond } => {
+            let details: Vec<str> = []
+            details.push("DELETE ${table}")
+            let tr = TableRef { name: table.clone(), alias: "", subs: [] }
+            match explain_scope(catalog, tr, []) {
+                .Some(scope) => match explain_table_ti(catalog, TableRef { name: table.clone(), alias: "", subs: [] }) {
+                    .Some(ti) => details.push(explain_base_access(catalog, ti, table, scope, cond)),
+                    .None => details.push("SCAN ${table}"),
+                },
+                .None => details.push("SCAN ${table}"),
+            }
+            details
+        },
+        .Insert { table, cols: _, rows: _, on_conflict: _ } => {
+            let details: Vec<str> = ["INSERT INTO ${table}"]
+            details
+        },
+        .Create { table, .. } => {
+            let details: Vec<str> = ["CREATE TABLE ${table}"]
+            details
+        },
+        .CreateIndex { name, table, .. } => {
+            let details: Vec<str> = ["CREATE INDEX ${name} ON ${table}"]
+            details
+        },
+        .DropTable { table, .. } => {
+            let details: Vec<str> = ["DROP TABLE ${table}"]
+            details
+        },
+        .DropIndex { name, .. } => {
+            let details: Vec<str> = ["DROP INDEX ${name}"]
+            details
+        },
+        .DropView { name, .. } => {
+            let details: Vec<str> = ["DROP VIEW ${name}"]
+            details
+        },
+        .CreateView { name, .. } => {
+            let details: Vec<str> = ["CREATE VIEW ${name}"]
+            details
+        },
+        .AlterRename { table, .. } => {
+            let details: Vec<str> = ["ALTER TABLE ${table}"]
+            details
+        },
+        .AlterRenameColumn { table, .. } => {
+            let details: Vec<str> = ["ALTER TABLE ${table}"]
+            details
+        },
+        .AlterAddColumn { table, .. } => {
+            let details: Vec<str> = ["ALTER TABLE ${table}"]
+            details
+        },
+        .Vacuum => ["VACUUM"],
+        .Begin => ["BEGIN"],
+        .Commit => ["COMMIT"],
+        .Rollback => ["ROLLBACK"],
+    }
+}
+
+priv fn explain_stmt(catalog: Catalog, move stmt: Stmt) -> ExecResult fails { Error } {
+    let details = explain_stmt_details(catalog, move stmt)?
+    let rows: Vec<Vec<Value>> = []
+    let i: u64 = 0
+    while i < details.len() {
+        rows.push([
+            Value.Int((i + 1).to_i64()),
+            Value.Int(0),
+            Value.Int(0),
+            Value.Text(details[i].clone()),
+        ])
+        i += 1
+    }
+    .Rows { columns: ["id", "parent", "notused", "detail"], rows }
+}
+
 priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     exec_select_ctx(e, mut tx, table, joins, move sel, distinct, cond, group_by, having, order_by, limit, offset, catalog, false, empty_scope(), [])?
+}
+
+priv struct OrderByIndexPlan {
+    priv idx_root: u64
+    priv idx_name: str
+    priv ci_list: Vec<u64>
+    priv prefix_vals: Vec<Value>
+    priv prefix_len: u64
+    priv desc: bool
+}
+
+/// Finds an index that can deliver ORDER BY order directly (and avoid sorting):
+/// single-column ordered INT index, or a composite index whose leading columns
+/// are fixed by equality predicates and whose remaining columns match ORDER BY
+/// (same direction). Requires all indexed columns NOT NULL so NULL rows are not
+/// omitted from the scan.
+priv fn order_terms_match_index(scope: ColumnScope, bs: u64, base_ncols: u64, ci_list: Vec<u64>, order_by: Vec<OrderTerm>, start_k: u64) -> bool {
+    let ot: u64 = 0
+    while ot < order_by.len() {
+        let need = start_k + ot
+        if need >= ci_list.len() { return false }
+        match order_by[ot].key {
+            .Column { name } => {
+                match scope_col_index_opt(scope, name) {
+                    .Some(full) => {
+                        if full < bs || full >= bs + base_ncols || (full - bs) != ci_list[need] {
+                            return false
+                        }
+                    },
+                    .None => { return false },
+                }
+            },
+            _ => { return false },
+        }
+        ot += 1
+    }
+    true
+}
+
+/// Walks a nested ordered index tree in key order (or reverse) and emits table
+/// rows that pass WHERE, stopping once the LIMIT+OFFSET cap is reached.
+priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64, desc: bool, table_root: u64, outer_row: Vec<Value>, local_start: u64, cond: Where, scope: ColumnScope, col_map: Vec<ResolvedCols>, catalog: Catalog, cap_opt: Option<u64>, mut matched: Vec<Vec<Value>>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    match cap_opt {
+        .Some(0) => return true,
+        _ => {},
+    }
+    let entries = btree_collect(e, mut tx, root)?
+    let idxn: u64 = 0
+    while idxn < entries.len() {
+        let ei: u64 = if desc { entries.len() - 1 - idxn } else { idxn }
+        let value = entries[ei].value.clone()
+        if depth + 1 == ci_list.len() {
+            let rowids = decode_rowid_list(value)?
+            let ri: u64 = 0
+            while ri < rowids.len() {
+                let rid = rowids[ri]
+                match btree_get(e, mut tx, table_root, rid)? {
+                    .Some(cell_v) => {
+                        let cell = std.bytes.Bytes.from_vec(move cell_v)
+                        let row = decode_row(cell)?
+                        let full_row = prepend_outer(outer_row, row, local_start)
+                        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, full_row)?
+                        if row_matches_where(scope, full_row, cond, col_map, row_subs)? {
+                            matched.push(full_row)
+                            match cap_opt {
+                                .Some(cap) => if matched.len() >= cap { return true },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                ri += 1
+            }
+        } else {
+            let child = index_inner_root(value)?
+            if order_scan_index_tree(e, mut tx, child, ci_list, depth + 1, desc, table_root, outer_row, local_start, cond, scope, col_map, catalog, cap_opt, mut matched)? {
+                return true
+            }
+        }
+        idxn += 1
+    }
+    false
+}
+
+priv fn order_index_plan_for(scope: ColumnScope, base_ti: u64, catalog: Catalog, cond: Where, order_by: Vec<OrderTerm>) -> Option<OrderByIndexPlan> {
+    if order_by.len() == 0 { return .None }
+    let cols = catalog.tables[base_ti].cols
+    let base_ncols = cols.len()
+    let bs = scope.sources[0].start
+    if scope.joined { return .None }
+    let preds_all = conjunct_preds(cond)
+    let got: Result<Vec<u64>, Error> = try {
+        .Ok(resolve_pred_cols_scope(scope, preds_all)?)
+    } catch { err => .Err(err) }
+    let idxs = match got { .Ok(v) => v, .Err(_) => return .None }
+    let base_preds: Vec<Pred> = []
+    let base_pred_idx: Vec<u64> = []
+    let pi: u64 = 0
+    while pi < preds_all.len() {
+        let fi = idxs[pi]
+        if fi >= bs && fi < bs + base_ncols {
+            base_preds.push(preds_all[pi].clone())
+            base_pred_idx.push(fi - bs)
+        }
+        pi += 1
+    }
+    let desc0 = order_by[0].desc
+    let oi: u64 = 0
+    while oi < order_by.len() {
+        if order_by[oi].desc != desc0 { return .None }
+        oi += 1
+    }
+    let ii: u64 = 0
+    while ii < catalog.indexes.len() {
+        if catalog.indexes[ii].table == catalog.tables[base_ti].name {
+            let ci_list = catalog.indexes[ii].cols.clone()
+            if ci_list.len() > 0 {
+                let first_kind = cols[ci_list[0]].kind
+                if first_kind is .Int {
+                    // All indexed columns must be NOT NULL to include NULL table rows.
+                    let safe = true
+                    let sk: u64 = 0
+                    while sk < ci_list.len() {
+                        let sci = ci_list[sk]
+                        if !(cols[sci].kind is .Int) || (!cols[sci].not_null && sci != catalog.tables[base_ti].pk_col) {
+                            safe = false
+                            break
+                        }
+                        sk += 1
+                    }
+                    if safe {
+                        // Equality prefix values for leading indexed columns.
+                        let prefix_vals: Vec<Value> = []
+                        let k: u64 = 0
+                        while k < ci_list.len() {
+                            let ci = ci_list[k]
+                            let found = false
+                            let chosen: Value = .Null
+                            let usable = true
+                            let bp: u64 = 0
+                            while bp < base_preds.len() {
+                                if base_pred_idx[bp] == ci && base_preds[bp].op is .Eq {
+                                    let lit = base_preds[bp].value.clone()
+                                    match lit {
+                                        .Null | .Param(_) => { usable = false },
+                                        .Int(_) | .Text(_) | .Real(_) | .Blob(_) => {
+                                            if found {
+                                                if !same_col_value(chosen, lit) { usable = false }
+                                            } else {
+                                                chosen = lit
+                                                found = true
+                                            }
+                                        },
+                                    }
+                                }
+                                bp += 1
+                            }
+                            if found && usable {
+                                prefix_vals.push(chosen)
+                                k += 1
+                            } else {
+                                break
+                            }
+                        }
+                        let klen = prefix_vals.len()
+                        if order_terms_match_index(scope, bs, base_ncols, ci_list, order_by, klen) {
+                            return .Some(OrderByIndexPlan { idx_root: catalog.indexes[ii].root, idx_name: catalog.indexes[ii].name.clone(), ci_list, prefix_vals, prefix_len: klen, desc: desc0 })
+                        }
+                        if klen > 0 && order_terms_match_index(scope, bs, base_ncols, ci_list, order_by, 0) {
+                            let empty_vals: Vec<Value> = []
+                            return .Some(OrderByIndexPlan { idx_root: catalog.indexes[ii].root, idx_name: catalog.indexes[ii].name.clone(), ci_list, prefix_vals: empty_vals, prefix_len: 0, desc: desc0 })
+                        }
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+    .None
 }
 
 priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -6494,6 +7088,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
     validate_where_scalars(scope, cond)?
     let col_map = resolve_where_cols_scope(scope, cond)?
     let matched: Vec<Vec<Value>> = []
+    let used_order_index = false
     let base_is_table = match base_data {
         .Table { ti: _ } => true,
         .Derived { rows: _ } => false,
@@ -6504,6 +7099,51 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             .Derived { rows: _ } => fail Error.Corrupt,
         }
         let base_ncols = scope.sources[0].ncols
+        let plan_opt: Option<OrderByIndexPlan> = if aggregate_query || distinct || has_outer || order_by.len() == 0 {
+            .None
+        } else {
+            order_index_plan_for(scope, base_ti, catalog, cond, order_by)
+        }
+        let plan_used = match plan_opt { .Some(_) => true, .None => false }
+        if plan_used {
+            used_order_index = true
+            let plan = match plan_opt { .Some(p) => p, .None => fail Error.Corrupt }
+            let table_root = catalog.tables[base_ti].root
+            let cap_opt: Option<u64> = match limit {
+                .Some(lv) => match resolve_limit(lv)? {
+                    .Some(l) => {
+                        let off: u64 = match offset {
+                            .Some(ov) => match resolve_limit(ov)? { .Some(o) => o, .None => 0 },
+                            .None => 0,
+                        }
+                        .Some(off + l)
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let cur_root = plan.idx_root
+            let found_prefix = true
+            let d: u64 = 0
+            let base_cols_all = catalog.tables[base_ti].cols.clone()
+            while d < plan.prefix_len {
+                let kind = base_cols_all[plan.ci_list[d]].kind
+                match index_key_for(plan.prefix_vals[d], kind) {
+                    .Some(k) => {
+                        match btree_get(e, mut tx, cur_root, k)? {
+                            .Some(v) => { cur_root = index_inner_root(v)? },
+                            .None => { found_prefix = false; break },
+                        }
+                    },
+                    .None => { found_prefix = false; break },
+                }
+                d += 1
+            }
+            if found_prefix {
+                let stop = order_scan_index_tree(e, mut tx, cur_root, plan.ci_list, plan.prefix_len, plan.desc, table_root, outer_row, local_start, cond, scope, col_map, catalog, cap_opt, mut matched)?
+                let _ = stop
+            }
+        } else {
         let preds_all = conjunct_preds(cond)
         let pred_idx_all = resolve_pred_cols_scope(scope, preds_all)?
         let preds: Vec<Pred> = []
@@ -6527,6 +7167,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             if row_matches_where(scope, full_row, cond, col_map, row_subs)? {
                 matched.push(full_row)
             }
+        }
         }
     } else {
         let base_ncols = scope.sources[0].ncols
@@ -6781,7 +7422,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             od += 1
         }
         let sorted_rows: Vec<Vec<Value>> = []
-        if order_by.len() == 0 {
+        if order_by.len() == 0 || used_order_index {
             for row in move matched {
                 sorted_rows.push(row)
             }

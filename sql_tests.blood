@@ -3397,3 +3397,55 @@ test "Snapshot leaf merge conflicts when both writers change the same key to the
         assert rows.len() == 1 && t_is_int(rows[0][0], 99)
     }
 }
+
+test "ordered composite index prefix/range, ORDER BY index and EXPLAIN QUERY PLAN" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-ordered-comp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE oc (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL, v TEXT NOT NULL)")?)?
+        // Unique b within each a so ORDER BY b has no tie ambiguity.
+        t_changed(db.exec("INSERT INTO oc VALUES (1, 1, 30, 'a'), (2, 1, 10, 'b'), (3, 1, 20, 'c'), (4, 2, 25, 'd'), (5, 2, 5, 'e'), (6, 3, 7, 'f'), (7, 2, 40, 'g')")?)?
+        t_changed(db.exec("CREATE INDEX oc_ab ON oc (a, b)")?)?
+
+        // EXPLAIN QUERY PLAN: composite prefix equality + index-ordered ORDER BY.
+        let (c0, p0) = t_rows(db.exec("EXPLAIN QUERY PLAN SELECT id, b FROM oc WHERE a = 1 ORDER BY b DESC LIMIT 2")?)?
+        assert c0 == ["id", "parent", "notused", "detail"]
+        assert p0.len() == 2
+        assert t_is_text(p0[0][3], "SEARCH oc USING INDEX oc_ab (a=?)")
+        assert t_is_text(p0[1][3], "USE INDEX oc_ab FOR ORDER BY")
+        // Prepared EXPLAIN with a bound parameter also sees the planned index.
+        let pexp = prepare_sql("EXPLAIN QUERY PLAN SELECT id FROM oc WHERE a = ? ORDER BY b DESC")?
+        let (_, p1) = t_rows(db.exec_prepared(pexp, [Value.Int(2)])?)?
+        assert p1.len() == 2 && t_is_text(p1[0][3], "SEARCH oc USING INDEX oc_ab (a=?)") && t_is_text(p1[1][3], "USE INDEX oc_ab FOR ORDER BY")
+
+        // Actual index-ordered execution matches DESC order + LIMIT.
+        let (_, r0) = t_rows(db.exec("SELECT id, b FROM oc WHERE a = 1 ORDER BY b DESC LIMIT 2")?)?
+        assert r0.len() == 2 && t_is_int(r0[0][0], 1) && t_is_int(r0[0][1], 30)
+        assert t_is_int(r0[1][0], 3) && t_is_int(r0[1][1], 20)
+
+        // Leading-column range uses the composite index (prefix key range).
+        let (_, pr) = t_rows(db.exec("EXPLAIN QUERY PLAN SELECT id FROM oc WHERE a >= 1 AND a <= 2 ORDER BY id")?)?
+        assert pr.len() == 2 && t_is_text(pr[0][3], "SEARCH oc USING INDEX oc_ab (a range)") && t_is_text(pr[1][3], "USE TEMP B-TREE FOR ORDER BY")
+        let (_, rr) = t_rows(db.exec("SELECT id FROM oc WHERE a >= 1 AND a <= 2 ORDER BY id")?)?
+        assert rr.len() == 6 && t_is_int(rr[0][0], 1) && t_is_int(rr[4][0], 5) && t_is_int(rr[5][0], 7)
+
+        // Full composite equality still resolves correctly through the bucket.
+        let (_, rf) = t_rows(db.exec("SELECT id FROM oc WHERE a = 2 AND b = 25")?)?
+        assert rf.len() == 1 && t_is_int(rf[0][0], 4)
+
+        // ORDER BY all index columns DESC uses the index ordering directly.
+        let (_, pf) = t_rows(db.exec("EXPLAIN QUERY PLAN SELECT id FROM oc ORDER BY a DESC, b DESC LIMIT 4")?)?
+        assert pf.len() == 2 && t_is_text(pf[0][3], "SCAN oc") && t_is_text(pf[1][3], "USE INDEX oc_ab FOR ORDER BY")
+        let (_, ro) = t_rows(db.exec("SELECT id FROM oc ORDER BY a DESC, b DESC LIMIT 4")?)?
+        assert ro.len() == 4 && t_is_int(ro[0][0], 6) && t_is_int(ro[1][0], 7) && t_is_int(ro[2][0], 4) && t_is_int(ro[3][0], 5)
+
+        // Mixed-direction ORDER BY falls back to sort and stays correct.
+        let (_, pm) = t_rows(db.exec("EXPLAIN QUERY PLAN SELECT id FROM oc ORDER BY a ASC, b DESC")?)?
+        assert pm.len() == 2 && t_is_text(pm[1][3], "USE TEMP B-TREE FOR ORDER BY")
+        let (_, rm) = t_rows(db.exec("SELECT id FROM oc ORDER BY a ASC, b DESC LIMIT 2")?)?
+        assert rm.len() == 2 && t_is_int(rm[0][0], 1) && t_is_int(rm[1][0], 3)
+    }
+}

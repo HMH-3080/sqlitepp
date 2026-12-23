@@ -114,6 +114,12 @@ def main():
         setup += "CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT UNIQUE, n INTEGER DEFAULT 5);\n"
         setup += "INSERT INTO u (id, v) VALUES (1, 'a'), (2, 'b');\n"
         setup += "CREATE VIEW tv AS SELECT id, val FROM t WHERE val IS NOT NULL;\n"
+        setup += "CREATE TABLE items (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL, c TEXT NOT NULL);\n"
+        item_ins = []
+        for i in range(1, 41):
+            item_ins.append(f"INSERT INTO items VALUES ({i}, {(i - 1) % 4 + 1}, {i * 7}, 'k{i % 5}')")
+        setup += ";\n".join(item_ins) + ";\n"
+        setup += "CREATE INDEX ix_items_ab ON items (a, b);\n"
 
         p = subprocess.run([args.sqlpp, sp_db, setup], text=True, capture_output=True)
         if p.returncode != 0:
@@ -147,6 +153,17 @@ def main():
             "INSERT INTO u (id, v, n) VALUES (4, 'c', 20) ON CONFLICT(v) DO UPDATE SET n = excluded.n",
             "INSERT INTO u (id, v, n) VALUES (2, 'b', 99) ON CONFLICT DO NOTHING",
             "SELECT id, v, n FROM u ORDER BY id",
+            "SELECT id, b FROM items WHERE a = 2 ORDER BY b DESC LIMIT 5",
+            "SELECT id, b FROM items WHERE a = 2 ORDER BY b DESC LIMIT 5 OFFSET 2",
+            "SELECT id FROM items WHERE a >= 1 AND a <= 3 ORDER BY id",
+            "SELECT id FROM items WHERE a = 2 AND b >= 30 AND b <= 70 ORDER BY id",
+            "SELECT id, a, b FROM items ORDER BY a DESC, b DESC LIMIT 8",
+            "SELECT id, b FROM items WHERE a >= 2 AND a < 4 ORDER BY b LIMIT 4",
+            "SELECT id FROM items WHERE a = 1 AND b BETWEEN 10 AND 80 ORDER BY id DESC",
+            "UPDATE items SET a = 3, b = 999 WHERE id = 1",
+            "SELECT id, a, b FROM items WHERE a = 3 ORDER BY b DESC, id",
+            "DELETE FROM items WHERE a = 4 AND b > 200",
+            "SELECT id, a, b FROM items ORDER BY a, b, id",
         ]
         for _ in range(30):
             queries.append(f"SELECT id, grp, name, val FROM t WHERE {build_expr(rng, 2)} ORDER BY id")

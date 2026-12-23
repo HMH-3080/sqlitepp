@@ -466,21 +466,6 @@ pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move lat
     let bentries = decode_leaf_stored(bp)?
     let dentries = decode_leaf_stored(dp)?
     let lentries = decode_leaf_stored(lp)?
-    let bi: u64 = 0
-    while bi < bentries.len() {
-        if (bentries[bi].raw_len & OVERFLOW_BIT) != 0 { return .None }
-        bi += 1
-    }
-    let di: u64 = 0
-    while di < dentries.len() {
-        if (dentries[di].raw_len & OVERFLOW_BIT) != 0 { return .None }
-        di += 1
-    }
-    let li: u64 = 0
-    while li < lentries.len() {
-        if (lentries[li].raw_len & OVERFLOW_BIT) != 0 { return .None }
-        li += 1
-    }
     let merged: Vec<StoredEntry> = []
     let ib: u64 = 0
     let id: u64 = 0

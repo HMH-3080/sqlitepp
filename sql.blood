@@ -856,6 +856,56 @@ priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
     fail Error.Sql { msg: "expected a literal value" }
 }
 
+priv fn explain_skip_ws(sql: str, i: u64, n: u64) -> u64 {
+    let p = i
+    while p < n {
+        let c = sql.byte(p)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p += 1
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn explain_match_kw(sql: str, start: u64, kw: str, n: u64) -> Option<u64> {
+    let klen = kw.len
+    if start + klen > n { return .None }
+    let j: u64 = 0
+    while j < klen {
+        let c0 = sql.byte(start + j)
+        let c: u8 = if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 }
+        let d0 = kw.byte(j)
+        let d: u8 = if d0 >= 65 && d0 <= 90 { d0 + 32 } else { d0 }
+        if c != d { return .None }
+        j += 1
+    }
+    if start + klen < n {
+        let next = sql.byte(start + klen)
+        if !(next == 32 || next == 9 || next == 10 || next == 13) { return .None }
+    }
+    .Some(start + klen)
+}
+
+/// Recognizes a leading `EXPLAIN QUERY PLAN` (case-insensitive, whitespace
+/// tolerant) and returns the underlying SQL text. Returns `.None` for ordinary
+/// SQL.
+pub fn split_explain_prefix(sql: str) -> Option<str> {
+    let n = sql.len()
+    let i0 = explain_skip_ws(sql, 0, n)
+    let i1 = match explain_match_kw(sql, i0, "EXPLAIN", n) { .Some(v) => v, .None => return .None }
+    let i2s = explain_skip_ws(sql, i1, n)
+    if i2s == i1 { return .None }
+    let i2 = match explain_match_kw(sql, i2s, "QUERY", n) { .Some(v) => v, .None => return .None }
+    let i3s = explain_skip_ws(sql, i2, n)
+    if i3s == i2 { return .None }
+    let i3 = match explain_match_kw(sql, i3s, "PLAN", n) { .Some(v) => v, .None => return .None }
+    let i4 = explain_skip_ws(sql, i3, n)
+    if i4 == i3 { return .None }
+    .Some(sql[i4..n].clone())
+}
+
 pub fn parse_sql(sql: str) -> Stmt fails { Error } {
     let toks = lex_sql(sql)?
     let p = Parser { toks, pos: 0, params: 0, sql: sql.clone() }
@@ -880,19 +930,29 @@ pub fn parse_expr_sql(sql: str) -> ScalarExpr fails { Error } {
 pub struct Prepared {
     priv stmt: Stmt
     priv param_count: u64
+    priv explain: bool = false
 }
 
 pub fn Prepared.param_count(p: Prepared) -> u64 {
     p.param_count
 }
 
+pub fn Prepared.is_explain(p: Prepared) -> bool {
+    p.explain
+}
+
 /// Parses `sql` once, allowing `?` placeholders in literal positions.
+/// `EXPLAIN QUERY PLAN <query>` is also accepted; the underlying query is
+/// parsed/prepared and execution returns plan rows instead of running it.
 pub fn prepare_sql(sql: str) -> Prepared fails { Error } {
-    let toks = lex_sql(sql)?
-    let p = Parser { toks, pos: 0, params: 0, sql: sql.clone() }
+    let split = split_explain_prefix(sql)
+    let is_explain: bool = match split { .Some(_) => true, .None => false }
+    let body_sql: str = match split { .Some(b) => b, .None => sql.clone() }
+    let toks = lex_sql(body_sql)?
+    let p = Parser { toks, pos: 0, params: 0, sql: body_sql.clone() }
     let stmt = parse_stmt(mut p)?
     if !at_end(p) { fail Error.Sql { msg: "unexpected trailing tokens" } }
-    Prepared { stmt, param_count: p.params }
+    Prepared { stmt, param_count: p.params, explain: is_explain }
 }
 
 priv fn bind_value(v: Value, params: Vec<Value>) -> Value {

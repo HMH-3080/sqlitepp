@@ -12,8 +12,8 @@ pub const NO_PK: u64 = 0xffff_ffff_ffff_ffff
 
 const PAGE_HEADER: u64 = 16
 const SLOT_SIZE: u64 = 4
-/// Little-endian u32 for the ASCII bytes `CAT7`.
-priv const CATALOG_MAGIC: u32 = 0x3754_4143
+/// Little-endian u32 for the ASCII bytes `CAT8`.
+priv const CATALOG_MAGIC: u32 = 0x3854_4143
 /// Little-endian u32 for the ASCII bytes `FREE` that starts a free page.
 priv const FREE_MAGIC: u32 = 0x4545_5246
 /// Free-page header: u32 magic, u32 reserved, u64 next free page id.
@@ -376,7 +376,7 @@ priv fn kind_byte(kind: ColKind) -> u8 {
     }
 }
 
-/// Serializes the catalog (CAT7: magic, table count, freelist head, tables with defaults/checks/FKs, views and
+/// Serializes the catalog (CAT8: magic, table count, freelist head, tables with defaults/checks/FKs, views and
 /// column constraint flags, index count, indexes with column tuples and
 /// unique/auto flags); fails `Error.Sql` when it cannot fit page 0.
 pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {

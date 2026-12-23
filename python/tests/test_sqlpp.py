@@ -280,5 +280,23 @@ class SqlppDBAPITest(unittest.TestCase):
             sqlpp.connect(self.db).set_sync_mode(99)
 
 
+    def test_explain_query_plan_and_prepared(self):
+        with sqlpp.connect(self.db, shared=True) as conn:
+            conn.execute("CREATE TABLE ep (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL)")
+            conn.execute("INSERT INTO ep VALUES (1, 1, 30), (2, 1, 10), (3, 2, 20)")
+            conn.execute("CREATE INDEX ep_ab ON ep (a, b)")
+            cur = conn.execute("EXPLAIN QUERY PLAN SELECT id FROM ep WHERE a = ? ORDER BY b DESC LIMIT 2", (1,))
+            self.assertEqual([d[0] for d in cur.description], ["id", "parent", "notused", "detail"])
+            rows = cur.fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertIn("SEARCH ep USING INDEX ep_ab", rows[0][3])
+            self.assertIn("USE INDEX ep_ab FOR ORDER BY", rows[1][3])
+            got = conn.execute("SELECT id FROM ep WHERE a = ? ORDER BY b DESC LIMIT 2", (1,)).fetchall()
+            self.assertEqual(got, [(1,), (2,)])
+            # Prepared statement cache + explain reuse across execute calls.
+            again = conn.execute("EXPLAIN QUERY PLAN SELECT id FROM ep WHERE a = ? ORDER BY b DESC", (2,)).fetchall()
+            self.assertIn("USE INDEX ep_ab FOR ORDER BY", again[1][3])
+
+
 if __name__ == "__main__":
     unittest.main()

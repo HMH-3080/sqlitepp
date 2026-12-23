@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -319,5 +320,41 @@ func TestConcurrentConnectionsDisjointTables(t *testing.T) {
 	}
 	if n, _, _ := c.QueryInt64("SELECT COUNT(*) FROM t2"); n != 1 {
 		t.Fatalf("t2 count=%d", n)
+	}
+}
+
+func TestExplainQueryPlanAndCompositeOrder(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE ep (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL); INSERT INTO ep VALUES (1,1,30),(2,1,10),(3,2,20); CREATE INDEX ep_ab ON ep (a,b);"); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := c.Query("EXPLAIN QUERY PLAN SELECT id FROM ep WHERE a = ? ORDER BY b DESC LIMIT 2", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+	if len(plan.Columns) != 4 || plan.Columns[3] != "detail" || len(plan.Data) < 2 {
+		t.Fatalf("plan columns/data: %v %v", plan.Columns, plan.Data)
+	}
+	d0, _ := plan.Data[0][3].(string)
+	d1, _ := plan.Data[1][3].(string)
+	if !strings.Contains(d0, "SEARCH ep USING INDEX ep_ab") || !strings.Contains(d1, "USE INDEX ep_ab FOR ORDER BY") {
+		t.Fatalf("plan details: %q %q", d0, d1)
+	}
+	rows, err := c.Query("SELECT id FROM ep WHERE a = ? ORDER BY b DESC LIMIT 2", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if len(rows.Data) != 2 {
+		t.Fatalf("rows=%v", rows.Data)
+	}
+	id0, _ := rows.Data[0][0].(int64)
+	id1, _ := rows.Data[1][0].(int64)
+	if id0 != 1 || id1 != 2 {
+		t.Fatalf("ordered rows=%v", rows.Data)
 	}
 }
