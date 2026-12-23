@@ -5,4 +5,5 @@ Package {
     caps: [.Fs, .Env, .Stdio, .Clock, .Process]
     test_caps: [.Env, .Fs, .Clock]
     test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi { symbols: ["sqlpp_query"] }
 }

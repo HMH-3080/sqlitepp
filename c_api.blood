@@ -1,0 +1,48 @@
+/// Minimal C ABI over the embedded engine for external drivers.
+/// Build with:
+///   blood build sqlpp --emit cdylib --emit-header sqlpp.h -o libsqlpp.so
+namespace sqlpp
+
+@export("sqlpp_query")
+pub fn sqlpp_query(db_path: [u8], sql: [u8], mut out: [u8]) -> i64 {
+    let path: str = try {
+        std.bytes.to_str(db_path)?
+    } catch { std.Malformed { .. } => return -1 }
+    let query: str = try {
+        std.bytes.to_str(sql)?
+    } catch { std.Malformed { .. } => return -1 }
+    provide { std.sys.SystemFs } {
+        let opened: Result<Db, Error> = try {
+            .Ok(Db.open_shared(path)?)
+        } catch { err => .Err(err) }
+        let db = match opened {
+            .Ok(d) => d,
+            .Err(_) => return -1,
+        }
+        let run: Result<Vec<ExecResult>, Error> = try {
+            .Ok(db.exec_script(query)?)
+        } catch { err => .Err(err) }
+        Db.close(move db)
+        let results = match run {
+            .Ok(rs) => rs,
+            .Err(_) => return -1,
+        }
+        let text: str = ""
+        let i: u64 = 0
+        while i < results.len() {
+            text.push(format_result(results[i]).clone())
+            i += 1
+        }
+        let need = text.len()
+        if need > out.len {
+            if need > 9_000_000_000i64.to_u64() { return -1 }
+            return -(need.to_i64() + 2)
+        }
+        let j: u64 = 0
+        while j < need {
+            out[j] = text.byte(j)
+            j += 1
+        }
+        need.to_i64()
+    }
+}

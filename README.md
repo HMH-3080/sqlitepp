@@ -81,13 +81,18 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `crash_tests.blood` | MemFs crash injection: WAL append truncation phases, partial checkpoint, stale WAL tail, torn header, main checksum sidecar corruption/torn-sidecar handling |
 | `model_tests.blood` | `pkg/verify` model of optimistic commits/snapshots/checkpoint with mutant proofs |
 | `cache_tests.blood` | WriteTx page cache hits/dirty/eviction tests, small benchmark report test, multiwriter/profile/app/heavy worker tests |
-| `examples/` | `demo.sql`, `repl_demo.txt`, `compare_sqlite3.py` short-tx harness, `compare_real_app.py` realistic RMW harness, `compare_heavy.py` heavy batched-write harness, `differential_test.py` randomized SQLite3 differential harness, first experiment README |
+| `examples/` | `demo.sql`, `repl_demo.txt`, compare harnesses, `differential_test.py`, `c_api_example.c`, first experiment README |
+| `c_api.blood` / `include/sqlpp.h` | Minimal C ABI cdylib (`sqlpp_query`) and generated header for external drivers |
 | `fault_tests.blood` | SimFs fault injection: directory fsync crash seeds, EIO commit/checkpoint sweeps, ENOSPC/short writes, subsector-tear failed-sync seeds, EINTR retry mask, read/meta fault sweeps, poisoned-handle recovery |
 
-## CLI
+## CLI and C API
 
 ```sh
 blood build sqlpp.main -o sqlpp
+# Optional minimal C driver:
+blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o libsqlpp.so
+cc -Iinclude examples/c_api_example.c -L. -lsqlpp -Wl,-rpath,. -o c_api_example
+./c_api_example
 ./sqlpp app.db "CREATE TABLE users (id INTEGER, name TEXT); INSERT INTO users VALUES (1, 'Alice'); SELECT * FROM users;"
 printf 'SELECT name FROM users WHERE id = 1;' | ./sqlpp app.db
 ./sqlpp app.db              # interactive shell when stdin is a terminal

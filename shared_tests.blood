@@ -510,3 +510,67 @@ test "shared engines: index root splits also use per-index meta pages without co
         Db.close(move db2)
     }
 }
+
+test "shared engines: torn WAL tail and torn WAL header recover from main and continue commits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-torn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let wal_path = "$path-wal"
+        let p1 = t_page(111)
+        let p2 = t_page(112)
+        let p3 = t_page(113)
+        let p4 = t_page(114)
+
+        let e = Engine.open_shared(path)?
+        let tx = e.begin_write(.Snapshot)?
+        tx.write(1, p1.view_of())?
+        tx.write(2, p2.view_of())?
+        let c = e.commit(move tx)?
+        assert c is .Committed
+        Engine.close(move e)
+
+        // Append a torn partial record to the WAL; recovery must cut it.
+        let full = std.sys.Fs.read(wal_path)?
+        let extra = std.bytes.Bytes.zeroed(24)
+        let w = std.bytes.Bytes.with_capacity(full.len() + 24)
+        w.push_bytes(full.view_of())
+        w.push_bytes(extra.view_of())
+        std.sys.Fs.write(wal_path, w.into_vec())?
+
+        let e2 = Engine.open_shared(path)?
+        let r = e2.begin_read()?
+        assert r.read(e2, 1)? == p1 && r.read(e2, 2)? == p2
+        e2.end_read(move r)
+        let tx2 = e2.begin_write(.Snapshot)?
+        tx2.write(3, p3.view_of())?
+        let c2 = e2.commit(move tx2)?
+        assert c2 is .Committed
+        match e2.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+        Engine.close(move e2)
+
+        // Torn 40-byte WAL header after checkpoint: recover from materialized main.
+        let hdr = std.bytes.Bytes.with_capacity(40)
+        let wal_now = std.bytes.Bytes.from_vec(std.sys.Fs.read(wal_path)?)
+        hdr.push_bytes(wal_now.view_range(0, 40))
+        std.sys.Fs.write(wal_path, hdr.into_vec())?
+        let e3 = Engine.open_shared(path)?
+        let r3 = e3.begin_read()?
+        assert r3.read(e3, 1)? == p1 && r3.read(e3, 2)? == p2 && r3.read(e3, 3)? == p3
+        e3.end_read(move r3)
+        let tx3 = e3.begin_write(.Snapshot)?
+        tx3.write(4, p4.view_of())?
+        let c3 = e3.commit(move tx3)?
+        assert c3 is .Committed
+        Engine.close(move e3)
+
+        let e4 = Engine.open_shared(path)?
+        let r4 = e4.begin_read()?
+        assert r4.read(e4, 1)? == p1 && r4.read(e4, 2)? == p2 && r4.read(e4, 3)? == p3 && r4.read(e4, 4)? == p4
+        e4.end_read(move r4)
+        Engine.close(move e4)
+    }
+}

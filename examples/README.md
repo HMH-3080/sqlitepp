@@ -120,3 +120,13 @@ python3 examples/differential_test.py --seed 42 --sqlpp /tmp/sqlpp
 Generates deterministic random rows/WHERE expressions and compares 44 SQL statements against SQLite3 (observed seeds 1/42/7 matched; AVG integer-division difference is documented and excluded). `.restore` builds into a temporary DB first, so failed restores do not drop existing tables.
 
 M4zi: table and secondary-index roots both use per-object `TMET` metadata pages; concurrent inserts causing root splits on separate tables/indexes commit with 0 conflicts (91 tests passing).
+
+## 8) Minimal C API
+
+```sh
+blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o libsqlpp.so
+cc -Iinclude examples/c_api_example.c -L. -lsqlpp -Wl,-rpath,. -o c_api_example
+./c_api_example
+```
+
+`sqlpp_query(db_path, sql, out)` returns TSV bytes written (>=0), `-1` on error, or `-(needed+2)` when the output buffer is too small. Observe it is a one-shot embedded call API (no persistent handle yet).
