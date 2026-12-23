@@ -45,7 +45,9 @@ class Warning(Exception):
 
 
 class Error(Exception):
-    pass
+    def __init__(self, message: str = "", code: int = 0) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class InterfaceError(Error):
@@ -85,19 +87,19 @@ def _exception_for(code: int, message: str) -> Error:
     low = msg.lower()
     if code == SQLPP_SQL:
         if any(k in low for k in ("unique", "not null", "duplicate", "constraint")):
-            return IntegrityError(msg)
+            return IntegrityError(msg, code)
         if any(k in low for k in ("no such", "syntax", "unexpected", "expected ", "unknown", "trailing")):
-            return ProgrammingError(msg)
-        return DatabaseError(msg)
+            return ProgrammingError(msg, code)
+        return DatabaseError(msg, code)
     if code in (SQLPP_BUSY, SQLPP_CONFLICT, SQLPP_IO, SQLPP_NOTFOUND, SQLPP_STALE):
-        return OperationalError(msg)
+        return OperationalError(msg, code)
     if code in (SQLPP_CORRUPT, SQLPP_BADPAGE):
-        return DatabaseError(msg)
+        return DatabaseError(msg, code)
     if code in (SQLPP_MISUSE, SQLPP_RANGE):
-        return InterfaceError(msg)
+        return InterfaceError(msg, code)
     if code == SQLPP_UNSUPPORTED:
-        return NotSupportedError(msg)
-    return DatabaseError(msg)
+        return NotSupportedError(msg, code)
+    return DatabaseError(msg, code)
 
 
 _LIB: Optional[ctypes.CDLL] = None

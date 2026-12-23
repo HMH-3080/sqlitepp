@@ -323,7 +323,14 @@ pub fn Db.backup_to(mut db: Db, dest: str) -> () needs { std.sys.Fs, ShmLockSys 
     let src = db.path.clone()
     if dest == src { fail Error.Sql { msg: "backup destination is the open database file" } }
     match Db.checkpoint(mut db)? {
-        .Done { .. } => {},
+        .Done { txid, pages } => {
+            // Online checkpoint may only advance main to the oldest active
+            // snapshot horizon; a binary backup of main is complete only when
+            // that horizon is the latest committed state.
+            if txid != Engine.latest_txid(db.engine) || pages != Engine.committed_pages(db.engine) {
+                fail Error.Sql { msg: "cannot backup: active transactions" }
+            }
+        },
         .Busy => fail Error.Sql { msg: "cannot backup: active transactions" },
     }
     try {

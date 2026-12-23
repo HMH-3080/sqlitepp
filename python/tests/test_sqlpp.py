@@ -98,8 +98,9 @@ class SqlppDBAPITest(unittest.TestCase):
             self.assertGreater(len(str(cm.exception)), 0)
             conn.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE)")
             conn.execute("INSERT INTO u VALUES (1, 'a@x')")
-            with self.assertRaises(sqlpp.IntegrityError):
+            with self.assertRaises(sqlpp.IntegrityError) as im:
                 conn.execute("INSERT INTO u VALUES (1, 'b@x')")
+            self.assertEqual(im.exception.code, sqlpp.SQLPP_SQL)
             with self.assertRaises(sqlpp.IntegrityError):
                 conn.execute("INSERT INTO u VALUES (2, 'a@x')")
 
@@ -120,6 +121,53 @@ class SqlppDBAPITest(unittest.TestCase):
                 self.assertEqual(bc.execute("SELECT COUNT(*) FROM s").fetchone(), (2,))
         finally:
             conn.close()
+
+
+    def test_checkpoint_during_concurrent_commits_keeps_database_valid(self):
+        # Regression: a commit that staged lane pages before another connection
+        # checked in a new epoch must not publish references to the old lane
+        # offsets/epoch (force_wal_pages fallback).
+        import sqlpp as _sqlpp
+        setup = sqlpp.connect(self.db, shared=True)
+        setup.execute("CREATE TABLE race (id INTEGER PRIMARY KEY, v TEXT)")
+        setup.close()
+        writer = sqlpp.connect(self.db, shared=True)
+        ckpt = sqlpp.connect(self.db, shared=True)
+        stop = False
+        errors = []
+
+        def checkpoint_loop():
+            try:
+                while not stop:
+                    ckpt.checkpoint()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t = threading.Thread(target=checkpoint_loop)
+        t.start()
+        try:
+            for batch in range(25):
+                params = [(batch * 50 + i, "x" * 100) for i in range(1, 51)]
+                writer.begin()
+                writer.executemany("INSERT INTO race VALUES (?, ?)", params)
+                writer.commit()
+        except Exception:
+            stop = True
+            t.join()
+            raise
+        finally:
+            stop = True
+            t.join()
+            writer.close()
+            ckpt.close()
+        self.assertEqual(errors, [])
+        check = sqlpp.connect(self.db, shared=True)
+        try:
+            self.assertEqual(check.execute("SELECT COUNT(*) FROM race").fetchone(), (25 * 50,))
+            self.assertEqual(check.execute("SELECT COUNT(*) FROM race WHERE id = 1").fetchone(), (1,))
+            self.assertTrue(check.checkpoint())
+        finally:
+            check.close()
 
     def test_closed_handles_and_context_manager(self):
         conn = sqlpp.connect(self.db)

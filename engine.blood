@@ -1986,11 +1986,11 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
 /// synced to this engine's lane slot. The WAL gets compact kind-3 references
 /// and the commit record only, shrinking the globally serialized critical
 /// section to metadata. Caller holds `<path>-lock` and refreshed `e`.
-priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64, force_wal_pages: bool) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
     if resolved is .Conflict { return .Conflict }
     let final_crcs: Vec<u32> = []
-    let use_wal_pages = resolved is .Merged && dirty_pages.len() > 0
+    let use_wal_pages = force_wal_pages || (resolved is .Merged && dirty_pages.len() > 0)
     if use_wal_pages {
         // Merged leaf pages changed after lane staging. Write their final bytes
         // directly into the WAL as full page records (covered by the single WAL
@@ -2061,6 +2061,9 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     e.last_txid = txid
     e.page_count = new_pages
     e.wal_end = start + batch.len()
+    if !use_wal_pages && dirty_pages.len() > 0 {
+        e.lane_cursor = offsets[0] + dirty_pages.len() * PAGE_SIZE
+    }
     .Committed { txid }
 }
 
@@ -2140,6 +2143,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         // Stage page payloads outside the global lock in this engine's own lane
         // slot (parallel with other writers), sync them, then take the lock only
         // for conflict validation, compact WAL references, and index publish.
+        let epoch_before = e.epoch
         let dirty_pages: Vec<u64> = tx.dirty.keys()
         let page_bytes: u64 = dirty_pages.len() * PAGE_SIZE
         let lane_start = e.lane_cursor
@@ -2192,18 +2196,15 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             .Some(n) => n,
             .None => if tx.max_page > e.page_count { tx.max_page } else { e.page_count },
         }
+        let force_wal_pages = e.epoch != epoch_before
         let outcome_res: Result<CommitOutcome, Error> = try {
-            .Ok(publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, crcs, new_pages)?)
+            .Ok(publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, crcs, new_pages, force_wal_pages)?)
         } catch { err => {
             let _ = snap_release(e, slot, token)
             shared_unlock(e)
             fail err
         } }
         let outcome: CommitOutcome = match outcome_res { .Ok(o) => o, .Err(err) => fail err }
-        match outcome {
-            .Committed { .. } => { e.lane_cursor = lane_start + page_bytes },
-            .Conflict => {},
-        }
         let _ = snap_release(e, slot, token)
         maybe_gc_lanes(e)
         shared_unlock(e)
