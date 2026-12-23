@@ -186,14 +186,16 @@ CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
   --seed 42 --dir /path/on/NVMe
 ```
 
-Recorded NVMe median of 3: Sqlite++ **911 req/s**, p95 4.86 s, max 5.74 s vs
-SQLite3 Go 429 req/s, p95 8.33 s, max 8.96 s (2.12× / 1.56× lower max); all
-invariants OK, 0 failures, temp files cleaned up. With 300 clients instead of
-3,000, Sqlite++ max latency drops to **1.04 s** (p95 470 ms) and SQLite3 Go to
-3.94 s (p95 2.11 s) — showing the high tail is connection-pool queueing at 3,000
-clients, not writer-lock serialization. On tmpfs small CRUD SQLite3 Go wins
-(13,733 vs 1,089 req/s at 4×20) because fsync is free. Details/caveats:
-[go_stress_bench/README.md](go_stress_bench/README.md).
+Recorded NVMe median of 3 **after the performance pass**: Sqlite++ **2,284 req/s**,
+p50 1.17 s, p95 1.43 s, max 3.51 s, retries 274 vs SQLite3 Go 436 req/s,
+p50 4.08 s, p95 8.05 s, max 8.88 s (5.23× throughput / 5.63× lower p95); all
+invariants OK, 0 failures, temp files cleaned up. Before the pass the same
+harness gave 911 req/s / p95 4.86 s. With 300 clients post-pass median of 3:
+Sqlite++ **2,332 req/s**, p95 **146 ms**, max 2.13 s vs SQLite3 Go 326 req/s,
+p95 1.73 s, max 3.54 s (7.16× / 11.87× lower p95). On tmpfs small CRUD SQLite3
+Go still wins (14,019 vs 5,896 req/s at 4×20; gap narrowed from ~12.6× to ~2.4×)
+because fsync is free and SQLite's native C path is still cheaper per statement.
+Details/caveats: [go_stress_bench/README.md](go_stress_bench/README.md).
 
 ## 8) Differential SQL check
 

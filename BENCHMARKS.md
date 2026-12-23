@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **115 tests passing**. All benchmark databases are temporary and
+findings**, **117 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -740,6 +740,68 @@ but does not remove connection-pool queueing. On tmpfs (cheap fsync) Go SQLite3
 wins small CRUD (4 writers × 20 clients: 13,733 vs 1,089 req/s) because the
 Sqlite++ SQL/cgo path costs more per statement; on NVMe FULL sync SQLite's
 single-writer commit fsync dominates. Single-host noisy-disk caveats apply.
+
+### Performance pass 1: caches, join pushdown/PK join, insert leaf merge
+
+Three engine/driver optimizations, measured on the same Go direct stress harness
+(16 writers × 3,000 client goroutines, NVMe, median of 3, seed 42) and Python
+real-workload harness:
+
+1. **Catalog/session caches + Go prepared-statement reuse** — `Db` validates a
+   cached decoded catalog by page version keys for page 0 and meta pages (stable
+   across checkpoints via base txid); SQL sessions reuse the session catalog
+   cache; Go `Conn.Run/Query` caches up to 64 prepared statements.
+2. **Join planner pushdown** — base-table WHERE predicates are pushed into the
+   base scan/early filter before joins; single-column equality joins against an
+   INTEGER PRIMARY KEY use point lookups instead of materializing the full right
+   table and nested-looping every pair. Auto-commit micro on 3k accounts / 200
+   products / 500 orders: the join read dropped **16.64 ms → 151 µs (~110×)**;
+   correlated read 213 µs, SKU point read 24 µs, grouped scan 536 µs.
+3. **Three-way leaf merge for additions** — `btree_merge_leaf_values` now merges
+   disjoint value updates plus new keys added to the same leaf (including index
+   buckets), rejecting duplicate new keys/deletions. Conflict retries collapsed:
+   NVMe Go stress 953 → 274 (for ~3,623 writes), tmpfs 4×20 1,221 → 58.
+   (`btree_merge_leaf_values` requires inline entries; structural/split pages
+   still conflict.)
+
+**Go direct stress — 16 writers × 3,000 client goroutines (NVMe, 2 s window):**
+
+| metric | before pass | after pass | SQLite3 Go (after) |
+|---|---:|---:|---:|
+| req/s (median of 3) | 911 | **2,284** | 436 |
+| p50 | 2.31 s | 1.17 s | 4.08 s |
+| p95 | 4.86 s | **1.43 s** | 8.05 s |
+| p99 | 5.60 s | 2.40 s | 8.49 s |
+| max | 5.74 s | 3.51 s | 8.88 s |
+| reads/writes | 2,916 / 2,375 | 4,330 / 3,623 | 2,136 / 1,757 |
+| retries | 953 | 274 | 3 |
+| temp peak | ~67 MiB | ~103 MiB | <1 MiB after close |
+| ratio vs SQLite | 2.12× | **5.23×** | — |
+
+All runs: 0 failures, invariants OK (orders/new count/balance/stock exact).
+Control 300 clients post-pass median of 3: Sqlite++ 2,332 req/s, p95 146 ms,
+max 2.13 s (single hot-key retry tail) vs SQLite3 Go 326 req/s, p95 1.73 s,
+max 3.54 s. Retry count after pass is 274 (per-repeat 273/274/278).
+
+**Python mixed OLTP + analytics (`examples/real_workload_bench.py`, NVMe 8×150,
+median of 3):** Sqlite++ **921 req/s** (921/919/1003), p50 1.72 ms, p95 10.93 ms,
+max 632 ms, retries 14 vs SQLite3 WAL 408 req/s (408/439/401), p50 0.31 ms,
+p95 5.23 ms, max 2,141 ms; ratio **2.26×** (before pass 771 vs 418 = 1.84×).
+Cross-engine final tables identical, invariants OK, 0 failures, 0 leftovers.
+
+**tmpfs 4 writers × 20 clients (0.5 s, median of 2):** Sqlite++ 5,896 req/s
+(p50 3.41 ms, p95 6.23 ms, p99 9.88 ms, max 15.04 ms, retries 58) vs SQLite3 Go
+14,019 req/s (p50 0.34 ms, p95 3.34 ms, max 329 ms); before pass Sqlite++ 1,089
+req/s (p95 48.11 ms, retries ~22). Native SQLite still wins cheap-fsync small
+CRUD; NVMe FULL-sync commit grouping remains Sqlite++'s edge.
+
+**Remaining bottleneck / next plan:** on NVMe, writes are now near the raw
+WAL-direct group-commit ceiling (~1,080 commits/s at 16 writers), so next work
+is WAL/checkpoint/write amplification (fewer dirty pages per tx, commit batching
+tuning, quota/checkpoint behavior) and retry fairness/backoff; CPU next targets
+are persistent shared page cache across auto-commit snapshots, ordered composite
+index prefixes (`(account_id, id)` WHERE account_id), parsed CHECK caching, and
+`EXPLAIN QUERY PLAN`. Full plan tracked in local `ROADMAP.md`.
 
 ### Differential and portability checks
 

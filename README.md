@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-115%20Blood%20%2B%2027%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-117%20Blood%20%2B%2027%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="Status" src="https://img.shields.io/badge/status-prototype%20%E2%86%92%20v1.0-orange">
 </p>
@@ -82,7 +82,7 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 
 Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host. Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3: Sqlite++ **911 req/s** (p95 4.86 s, max 5.74 s, 0 failures, invariants OK) vs SQLite3 Go 429 req/s (p95 8.33 s, max 8.96 s) = **2.12×** throughput / **1.56× lower max**. Max tail is connection-pool queueing at 3,000 clients; with 300 clients Sqlite++ max drops to 1.04 s (p95 470 ms). See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md).
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. **After the performance pass** (catalog/session caches, join predicate pushdown + PK lookup join, insertion leaf merge): Sqlite++ **2,284 req/s** (p95 1.43 s, max 3.51 s, 0 failures, invariants OK) vs SQLite3 Go 436 req/s (p95 8.05 s, max 8.88 s) = **5.23×** throughput / **5.63× lower p95**. Before the pass the same harness measured 911 req/s / p95 4.86 s (2.12× vs SQLite). With 300 clients Sqlite++ p95 is 146 ms (2332 req/s) vs SQLite3 1.73 s. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Realistic mixed OLTP + analytics workload — local NVMe
 
@@ -90,9 +90,9 @@ Balance conserved, checkpoint during load and backup/restore PASS for all four r
 
 | engine | req/s (median of 3) | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **771** (771/744/861) | 659 | 541 | 85 | 7.02 ms | 18.99 ms | 275.46 ms | OK |
-| SQLite3 WAL | 418 (418/369/439) | 659 | 541 | 0 | 0.31 ms | 5.14 ms | 2,140.59 ms | OK |
-| ratio | **1.84×** | | | | | | | |
+| Sqlite++ | **921** (921/919/1003) | 659 | 541 | 14 | 1.72 ms | 10.93 ms | 632.23 ms | OK |
+| SQLite3 WAL | 408 (408/439/401) | 659 | 541 | 0 | 0.31 ms | 5.23 ms | 2,141.30 ms | OK |
+| ratio | **2.26×** | | | | | | | |
 
 Cross-engine final tables identical on every repeat.
 
