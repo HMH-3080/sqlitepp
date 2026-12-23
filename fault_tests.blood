@@ -630,3 +630,115 @@ test "SimFs metadata EIO during open fails cleanly and leaves database usable" {
     }
     assert hits >= 1
 }
+
+test "SimFs shared mode: crash seeds and commit EIO recover through WAL and sidecars" {
+    let p1 = ft_page(131)
+    let p2 = ft_page(132)
+    let p3 = ft_page(133)
+    // Crash seeds after a shared commit must keep the committed page durable.
+    let seed: u64 = 0
+    while seed < 8 {
+        let ok = provide { std.sim.SimDisk } {
+            let wrote = provide { std.sys.SimFs } {
+                try {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    let e = Engine.open_shared("/shared-durable.db")?
+                    let tx = e.begin_write(.Snapshot)?
+                    tx.write(1, p1.view_of())?
+                    match e.commit(move tx)? {
+                        .Committed { .. } => {},
+                        .Conflict => fail Error.Sql { msg: "unexpected shared conflict" },
+                    }
+                    Engine.close(move e)
+                    true
+                } catch { err => fail err }
+            }
+            std.sim.Disk.crash(seed)
+            let recovered = provide { std.sys.SimFs } {
+                try {
+                    let e2 = Engine.open_shared("/shared-durable.db")?
+                    let r = e2.begin_read()?
+                    let got = r.read(e2, 1)?
+                    e2.end_read(move r)
+                    let good = got == p1
+                    Engine.close(move e2)
+                    good
+                } catch { err => fail err }
+            }
+            wrote && recovered
+        };
+        assert ok
+        seed += 1
+    }
+
+    // EIO during a shared commit must poison the handle and recover atomically.
+    let failures: u64 = 0
+    let k: u64 = 1
+    while k <= 24 {
+        let hit = provide { std.sim.SimDisk } {
+            let faulted = provide { std.sys.SimFs } {
+                try {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    let e = Engine.open_shared("/shared-fault.db")?
+                    let t1 = e.begin_write(.Snapshot)?
+                    t1.write(1, p1.view_of())?
+                    match e.commit(move t1)? {
+                        .Committed { txid } => assert txid == 1,
+                        .Conflict => assert false,
+                    }
+                    let t2 = e.begin_write(.Snapshot)?
+                    t2.write(2, p2.view_of())?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: k, space: 0, drop_dirty_on_sync_eio: true })
+                    let res: Result<CommitOutcome, Error> = try {
+                        .Ok(e.commit(move t2)?)
+                    } catch { err => .Err(err) }
+                    match res {
+                        .Ok(outcome) => {
+                            match outcome {
+                                .Committed { txid } => assert txid == 2,
+                                .Conflict => assert false,
+                            }
+                            Engine.close(move e)
+                            false
+                        },
+                        .Err(err) => {
+                            match err { Error.Io => {}, _ => fail Error.Sql { msg: "expected Error.Io" } }
+                            assert e.is_poisoned()
+                            let pr: bool = try {
+                                let _ = e.begin_read()?
+                                false
+                            } catch { Error.Io => true, err => fail err }
+                            assert pr
+                            Engine.close(move e)
+                            true
+                        },
+                    }
+                } catch { err => fail err }
+            };
+            if faulted {
+                std.sim.Disk.crash(k % 16)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                let recovered = provide { std.sys.SimFs } {
+                    try {
+                        let e2 = Engine.open_shared("/shared-fault.db")?
+                        let r = e2.begin_read()?
+                        let g1 = r.read(e2, 1)?
+                        let g2: Vec<u8> = try { r.read(e2, 2)? } catch { Error.NotFound => Vec.new(), _ => ? }
+                        let pages = Engine.snapshot_pages(e2, r.snapshot())
+                        e2.end_read(move r)
+                        let txid = e2.latest_txid()
+                        let good = g1 == p1 && ((txid == 1 && pages == 2) || (txid == 2 && pages == 3 && g2 == p2))
+                        Engine.close(move e2)
+                        good
+                    } catch { err => fail err }
+                }
+                assert recovered
+            }
+            faulted
+        };
+        if hit { failures += 1 }
+        k += 1
+    }
+    assert failures >= 1
+    let _ = p3
+}

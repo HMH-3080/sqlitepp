@@ -447,6 +447,7 @@ priv fn validate_main_checksum(e: view Engine, require_wal_base: bool) needs { s
 /// Used to discard snapshot slots left behind by crashed processes.
 priv fn pid_alive(pid: u32) -> bool needs { std.sys.Fs } {
     if pid == 0 { return false }
+    if pid == std.os.current_pid() { return true }
     let path: str = "/proc/${pid}"
     try {
         std.sys.Fs.exists(path)?
@@ -1417,8 +1418,17 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
     }
 
     if e.shared {
-        idx_append_tx(e, txid, dirty_pages, offsets, new_pages)?
-        e.idx_end += (dirty_pages.len() + 1) * WAL_IDX_ENTRY
+        let idx_res: Result<(), Error> = try {
+            idx_append_tx(e, txid, dirty_pages, offsets, new_pages)?
+            .Ok(())
+        } catch { err => .Err(err) }
+        match idx_res {
+            .Ok(_) => { e.idx_end += (dirty_pages.len() + 1) * WAL_IDX_ENTRY },
+            .Err(err) => {
+                e.poisoned = true
+                fail err
+            },
+        }
     }
     for i in 0..dirty_pages.len() {
         add_version(mut e.versions, dirty_pages[i], Version { txid, offset: offsets[i] })

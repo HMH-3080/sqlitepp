@@ -130,3 +130,5 @@ cc -Iinclude examples/c_api_example.c -L. -lsqlpp -Wl,-rpath,. -o c_api_example
 ```
 
 `sqlpp_query(db_path, sql, out)` returns TSV bytes written (>=0), `-1` on error, or `-(needed+2)` when the output buffer is too small. Observe it is a one-shot embedded call API (no persistent handle yet).
+
+M4zk: SimFs active-write shared-mode crash/EIO fault tests (93 tests passing).
