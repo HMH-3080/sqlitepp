@@ -222,3 +222,54 @@ test "shared Db handles run SQL transactions across engines" {
         assert t_is_int(rows_final[2][0], 3)
     }
 }
+
+test "shared mode: stale snapshot slots from dead processes are reclaimed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-stale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let snaps_path = "$path-snaps"
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+
+        let seed = t_page(1)
+        let t0 = e.begin_write(.Snapshot)?
+        t0.write(1, seed.view_of())?
+        match e.commit(move t0)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+
+        // Write a fake active slot owned by a nonexistent PID at offset 0.
+        let fd = std.sys.Fs.open(snaps_path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        let fake = std.bytes.Bytes.zeroed(24)
+        fake.put_u32_le(0, 1)
+        fake.put_u32_le(4, 999999u32)
+        fake.put_u64_le(8, 1)
+        fake.put_u64_le(16, 777)
+        let _ = std.sys.Fs.write_at(fd, 0, fake.view_of())?
+
+        // Checkpoint would be Busy while any slot is active, but the dead owner
+        // is reclaimed during the scan so the checkpoint succeeds.
+        match e.checkpoint()? {
+            .Done { txid, pages } => {
+                assert txid == 1
+                assert pages == 2
+            },
+            .Busy => assert false,
+        }
+
+        // A live snapshot slot still blocks checkpoint until released.
+        let live = e.begin_read()?
+        match e.checkpoint()? {
+            .Busy => {},
+            .Done { .. } => assert false,
+        }
+        e.end_read(move live)
+        match e.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+    }
+}

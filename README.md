@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, secondary indexes (`CREATE [UNIQUE] INDEX`), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... FROM ... [INNER] JOIN ... ON ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT/OFFSET` with table qualifiers/aliases, aggregates/`DISTINCT`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. No LEFT/CROSS joins or subqueries yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
+**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, secondary indexes (`CREATE [UNIQUE] INDEX`), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... FROM ... [INNER] JOIN ... ON ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT/OFFSET` with table qualifiers/aliases, aggregates/`DISTINCT`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. Reliability is exercised with a `pkg/verify` model check of the optimistic commit/snapshot/checkpoint protocol, crash-injection tests over `std.sys.MemFs`, and stale-snapshot-slot reclamation for crashed processes. No LEFT/CROSS joins or subqueries yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
 
 ## What works today
 
@@ -12,7 +12,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
   - Writers start from a snapshot and buffer dirty pages in memory.
   - `Engine.commit` validates the write set (and, for `.Serializable`, the read set) against commits after the snapshot.
   - Disjoint-page writers both commit; a writer touching a page committed after its snapshot gets `.Conflict` and retries. First committer wins per page.
-- Crash-safe WAL: per-record CRC-32, a commit record as the commit point, recovery cuts torn headers/payloads, uncommitted frames and trailing garbage.
+- Crash-safe WAL: per-record CRC-32, a commit record as the commit point, recovery cuts torn headers/payloads, uncommitted frames and trailing garbage. Records with `txid <= base_txid` found after a checkpoint header rewrite are treated as a stale tail and cut; a torn/invalid WAL header (crash during checkpoint reset) falls back to the checkpointed main file and rewrites an empty WAL header.
 - `Engine.checkpoint` materializes the latest state into the main file and resets the WAL when no active snapshot is older than the latest commit (`.Busy` otherwise).
 
 ### Cross-process shared mode (M3)
@@ -20,6 +20,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 - `Engine.open_shared(path)` / `Db.open_shared(path)` open the same database from several processes. Sidecars: `<path>-lock` (short exclusive `flock` around refresh/commit/checkpoint) and `<path>-snaps` (1536-byte file registry of active snapshot slots).
 - Every `begin_read`/`begin_write`/`commit` refreshes the in-memory index from the WAL under the lock: new records appended by other processes are scanned and applied; a changed WAL header (`salt`/`base_txid`) means another process checkpointed, so the index is rebuilt from the new base and the main file.
 - Commits validate against the refreshed index: writers in different processes on disjoint pages both commit; a conflicting writer gets `.Conflict`. If an active transaction in any process blocks a checkpoint, `Engine.checkpoint` returns `.Busy` (shared mode uses a conservative quiescent checkpoint).
+- Snapshot slots store the owner PID (offset 4); when scanning/registering slots, `Engine` checks `/proc/<pid>` and clears slots left behind by dead processes, so a crashed process no longer blocks checkpoints forever.
 - The CLI uses `Db.open_shared`, so two `sqlpp` processes can write to the same file concurrently (auto-commit retries conflicts).
 
 ### SQL layer
@@ -64,8 +65,10 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `storage_tests.blood` | Row/page/catalog/free-page codecs |
 | `btree_tests.blood` | B+tree ordering, lookups, duplicates, splits, overflow chains, delete/merge, freelist reuse, bulk build, persistence |
 | `sql_tests.blood` | SQL end-to-end, INNER JOIN/aliases/qualified columns, WHERE expressions, aggregates/GROUP BY/HAVING/DISTINCT, ORDER BY/LIMIT/OFFSET, explicit/SQL session transactions, multi-row INSERT, constraints/unique indexes, DDL (DROP/ALTER), conflicts, rollback, B-tree tables, secondary indexes, UPDATE of IPK, large rows/index lists, freelist reuse, `VACUUM` |
-| `shared_tests.blood` | Cross-engine shared mode: disjoint commits, conflicts, snapshots, checkpoint, SQL |
+| `shared_tests.blood` | Cross-engine shared mode: disjoint commits, conflicts, snapshots, checkpoint, SQL, stale snapshot-slot cleanup |
 | `cli_tests.blood` | Dot commands: tables/schema/dump SQL, binary backup and SQL/binary restore, checkpoints, transaction guards |
+| `crash_tests.blood` | MemFs crash injection: WAL append truncation phases, partial checkpoint, stale WAL tail, torn header |
+| `model_tests.blood` | `pkg/verify` model of optimistic commits/snapshots/checkpoint with mutant proofs |
 
 ## CLI
 

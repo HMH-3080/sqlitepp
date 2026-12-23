@@ -1,0 +1,357 @@
+/// Model checking for the Sqlite++ optimistic commit / snapshot / checkpoint
+/// protocol using pkg/verify. Abstract state tracks two data pages, two
+/// optimistic writers, one snapshot reader, page versions and checkpoint base.
+namespace sqlpp
+
+priv const CP_MAX_TX: u8 = 3
+priv const CP_BUG_BAD_CKPT: u8 = 1
+priv const CP_BUG_BAD_CONFLICT: u8 = 2
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct CommitProtocolState {
+    txid: u8
+    base_txid: u8
+    p1: u8
+    p2: u8
+    p1_ver: u8
+    p2_ver: u8
+    last_commit_snap: u8
+    last_commit_prev_ver: u8
+    w0_active: bool
+    w0_snap: u8
+    w0_p1: bool
+    w0_p2: bool
+    w1_active: bool
+    w1_snap: u8
+    w1_p1: bool
+    w1_p2: bool
+    r0_active: bool
+    r0_snap: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum CommitAct {
+    BeginR0
+    EndR0
+    BeginW0
+    StageW0P1
+    StageW0P2
+    RollbackW0
+    CommitW0
+    BeginW1
+    StageW1P1
+    StageW1P2
+    RollbackW1
+    CommitW1
+    Checkpoint
+    Crash
+}
+
+@derive(Copy)
+priv struct CommitProtocolModel {
+    priv bug: u8
+}
+
+priv fn cp_init() -> CommitProtocolState {
+    CommitProtocolState {
+        txid: 0, base_txid: 0, p1: 0, p2: 0,
+        p1_ver: 0, p2_ver: 0,
+        last_commit_snap: 0, last_commit_prev_ver: 0,
+        w0_active: false, w0_snap: 0, w0_p1: false, w0_p2: false,
+        w1_active: false, w1_snap: 0, w1_p1: false, w1_p2: false,
+        r0_active: false, r0_snap: 0,
+    }
+}
+
+/// Whether any active writer/reader is pinned before the latest commit (blocks
+/// a quiescent checkpoint until released or crashed).
+priv fn cp_has_old_active(s: CommitProtocolState) -> bool {
+    (s.r0_active && s.r0_snap < s.txid)
+        || (s.w0_active && s.w0_snap < s.txid)
+        || (s.w1_active && s.w1_snap < s.txid)
+}
+
+/// Whether an active snapshot is older than the checkpointed base (must never
+/// happen in a sound protocol).
+priv fn cp_stale_after_ckpt(s: CommitProtocolState) -> bool {
+    (s.r0_active && s.r0_snap < s.base_txid)
+        || (s.w0_active && s.w0_snap < s.base_txid)
+        || (s.w1_active && s.w1_snap < s.base_txid)
+}
+
+priv fn cp_any_active(s: CommitProtocolState) -> bool {
+    s.r0_active || s.w0_active || s.w1_active
+}
+
+priv fn cp_clear_w0(move ns: CommitProtocolState) -> CommitProtocolState {
+    ns.w0_active = false
+    ns.w0_snap = 0
+    ns.w0_p1 = false
+    ns.w0_p2 = false
+    ns
+}
+
+priv fn cp_clear_w1(move ns: CommitProtocolState) -> CommitProtocolState {
+    ns.w1_active = false
+    ns.w1_snap = 0
+    ns.w1_p1 = false
+    ns.w1_p2 = false
+    ns
+}
+
+priv fn cp_actions(m: CommitProtocolModel, s: CommitProtocolState, mut out: Vec<CommitAct>) {
+    if !s.r0_active { out.push(CommitAct.BeginR0) } else { out.push(CommitAct.EndR0) }
+    if !s.w0_active {
+        out.push(CommitAct.BeginW0)
+    } else {
+        if !s.w0_p1 { out.push(CommitAct.StageW0P1) }
+        if !s.w0_p2 { out.push(CommitAct.StageW0P2) }
+        out.push(CommitAct.RollbackW0)
+        if s.txid < CP_MAX_TX { out.push(CommitAct.CommitW0) }
+    }
+    if !s.w1_active {
+        out.push(CommitAct.BeginW1)
+    } else {
+        if !s.w1_p1 { out.push(CommitAct.StageW1P1) }
+        if !s.w1_p2 { out.push(CommitAct.StageW1P2) }
+        out.push(CommitAct.RollbackW1)
+        if s.txid < CP_MAX_TX { out.push(CommitAct.CommitW1) }
+    }
+    if s.base_txid < s.txid {
+        if m.bug == CP_BUG_BAD_CKPT {
+            out.push(CommitAct.Checkpoint)
+        } else if !cp_has_old_active(s) {
+            out.push(CommitAct.Checkpoint)
+        }
+    }
+    if cp_any_active(s) { out.push(CommitAct.Crash) }
+}
+
+priv fn cp_step_w0(m: CommitProtocolModel, s: CommitProtocolState, a: CommitAct) -> Option<CommitProtocolState> {
+    if a is CommitAct.BeginW0 {
+        if s.w0_active { return .None }
+        let ns = s
+        ns.w0_active = true
+        ns.w0_snap = s.txid
+        ns.w0_p1 = false
+        ns.w0_p2 = false
+        return .Some(ns)
+    }
+    if !s.w0_active { return .None }
+    if a is CommitAct.StageW0P1 {
+        if s.w0_p1 { return .None }
+        let ns = s
+        ns.w0_p1 = true
+        return .Some(ns)
+    }
+    if a is CommitAct.StageW0P2 {
+        if s.w0_p2 { return .None }
+        let ns = s
+        ns.w0_p2 = true
+        return .Some(ns)
+    }
+    if a is CommitAct.RollbackW0 {
+        return .Some(cp_clear_w0(move s))
+    }
+    if a is CommitAct.CommitW0 {
+        if s.txid >= CP_MAX_TX { return .None }
+        let conflict = (s.w0_p1 && s.p1_ver > s.w0_snap)
+            || (s.w0_p2 && s.p2_ver > s.w0_snap)
+        if conflict && m.bug != CP_BUG_BAD_CONFLICT {
+            return .Some(cp_clear_w0(move s))
+        }
+        let next_tx = s.txid + 1
+        let ns = cp_clear_w0(move s)
+        let prev: u8 = 0
+        if s.w0_p1 && s.p1_ver > prev { prev = s.p1_ver }
+        if s.w0_p2 && s.p2_ver > prev { prev = s.p2_ver }
+        ns.last_commit_snap = s.w0_snap
+        ns.last_commit_prev_ver = prev
+        if s.w0_p1 {
+            ns.p1 = 1
+            ns.p1_ver = next_tx
+        }
+        if s.w0_p2 {
+            ns.p2 = 1
+            ns.p2_ver = next_tx
+        }
+        ns.txid = next_tx
+        return .Some(ns)
+    }
+    .None
+}
+
+priv fn cp_step_w1(m: CommitProtocolModel, s: CommitProtocolState, a: CommitAct) -> Option<CommitProtocolState> {
+    if a is CommitAct.BeginW1 {
+        if s.w1_active { return .None }
+        let ns = s
+        ns.w1_active = true
+        ns.w1_snap = s.txid
+        ns.w1_p1 = false
+        ns.w1_p2 = false
+        return .Some(ns)
+    }
+    if !s.w1_active { return .None }
+    if a is CommitAct.StageW1P1 {
+        if s.w1_p1 { return .None }
+        let ns = s
+        ns.w1_p1 = true
+        return .Some(ns)
+    }
+    if a is CommitAct.StageW1P2 {
+        if s.w1_p2 { return .None }
+        let ns = s
+        ns.w1_p2 = true
+        return .Some(ns)
+    }
+    if a is CommitAct.RollbackW1 {
+        return .Some(cp_clear_w1(move s))
+    }
+    if a is CommitAct.CommitW1 {
+        if s.txid >= CP_MAX_TX { return .None }
+        let conflict = (s.w1_p1 && s.p1_ver > s.w1_snap)
+            || (s.w1_p2 && s.p2_ver > s.w1_snap)
+        if conflict && m.bug != CP_BUG_BAD_CONFLICT {
+            return .Some(cp_clear_w1(move s))
+        }
+        let next_tx = s.txid + 1
+        let ns = cp_clear_w1(move s)
+        let prev: u8 = 0
+        if s.w1_p1 && s.p1_ver > prev { prev = s.p1_ver }
+        if s.w1_p2 && s.p2_ver > prev { prev = s.p2_ver }
+        ns.last_commit_snap = s.w1_snap
+        ns.last_commit_prev_ver = prev
+        if s.w1_p1 {
+            ns.p1 = 2
+            ns.p1_ver = next_tx
+        }
+        if s.w1_p2 {
+            ns.p2 = 2
+            ns.p2_ver = next_tx
+        }
+        ns.txid = next_tx
+        return .Some(ns)
+    }
+    .None
+}
+
+priv fn cp_step(m: CommitProtocolModel, s: CommitProtocolState, a: CommitAct) -> Option<CommitProtocolState> {
+    if a is CommitAct.BeginR0 {
+        if s.r0_active { return .None }
+        let ns = s
+        ns.r0_active = true
+        ns.r0_snap = s.txid
+        return .Some(ns)
+    }
+    if a is CommitAct.EndR0 {
+        if !s.r0_active { return .None }
+        let ns = s
+        ns.r0_active = false
+        ns.r0_snap = 0
+        return .Some(ns)
+    }
+    if a is CommitAct.Checkpoint {
+        if s.base_txid >= s.txid { return .None }
+        if m.bug != CP_BUG_BAD_CKPT && cp_has_old_active(s) { return .None }
+        let ns = s
+        ns.base_txid = s.txid
+        return .Some(ns)
+    }
+    if a is CommitAct.Crash {
+        if !cp_any_active(s) { return .None }
+        let ns = s
+        ns.r0_active = false
+        ns.r0_snap = 0
+        ns.w0_active = false
+        ns.w0_snap = 0
+        ns.w0_p1 = false
+        ns.w0_p2 = false
+        ns.w1_active = false
+        ns.w1_snap = 0
+        ns.w1_p1 = false
+        ns.w1_p2 = false
+        return .Some(ns)
+    }
+    match a {
+        CommitAct.BeginW0 | CommitAct.StageW0P1 | CommitAct.StageW0P2 | CommitAct.RollbackW0 | CommitAct.CommitW0 => cp_step_w0(m, s, a),
+        CommitAct.BeginW1 | CommitAct.StageW1P1 | CommitAct.StageW1P2 | CommitAct.RollbackW1 | CommitAct.CommitW1 => cp_step_w1(m, s, a),
+        _ => .None,
+    }
+}
+
+priv fn cp_check(s: CommitProtocolState, mut broken: Vec<verify.FailureId>) {
+    if s.base_txid > s.txid {
+        broken.push(verify.FailureId.invariant("tx", verify.FailureKind.Custom("checkpoint-base-after-txid")))
+    }
+    if cp_stale_after_ckpt(s) {
+        broken.push(verify.FailureId.invariant("snapshot", verify.FailureKind.Custom("stale-snapshot-after-checkpoint")))
+    }
+    if s.p1_ver > s.txid || s.p2_ver > s.txid {
+        broken.push(verify.FailureId.invariant("page", verify.FailureKind.Custom("page-version-ahead")))
+    }
+    if s.last_commit_prev_ver > s.last_commit_snap {
+        broken.push(verify.FailureId.invariant("conflict", verify.FailureKind.Custom("conflict-overwrite")))
+    }
+}
+
+impl verify.Model<CommitProtocolState, CommitAct> for CommitProtocolModel {
+    fn init(_m: Self, mut out: Vec<CommitProtocolState>) {
+        out.push(cp_init())
+    }
+    fn actions(m: Self, s: CommitProtocolState, mut out: Vec<CommitAct>) {
+        cp_actions(m, s, mut out)
+    }
+    fn step(m: Self, s: CommitProtocolState, a: CommitAct) -> Option<CommitProtocolState> {
+        cp_step(m, s, a)
+    }
+    fn check(_m: Self, s: CommitProtocolState, mut broken: Vec<verify.FailureId>) {
+        cp_check(s, mut broken)
+    }
+}
+
+impl verify.Named<CommitAct> for CommitProtocolModel {
+    fn action_name(_m: Self, a: CommitAct) -> str {
+        match a {
+            CommitAct.BeginR0 => "begin-r0",
+            CommitAct.EndR0 => "end-r0",
+            CommitAct.BeginW0 => "begin-w0",
+            CommitAct.StageW0P1 => "stage-w0-p1",
+            CommitAct.StageW0P2 => "stage-w0-p2",
+            CommitAct.RollbackW0 => "rollback-w0",
+            CommitAct.CommitW0 => "commit-w0",
+            CommitAct.BeginW1 => "begin-w1",
+            CommitAct.StageW1P1 => "stage-w1-p1",
+            CommitAct.StageW1P2 => "stage-w1-p2",
+            CommitAct.RollbackW1 => "rollback-w1",
+            CommitAct.CommitW1 => "commit-w1",
+            CommitAct.Checkpoint => "checkpoint",
+            CommitAct.Crash => "crash",
+        }
+    }
+}
+
+test "verify: optimistic commit/snapshot/checkpoint model safety and mutants" {
+    let opts = verify.ExploreOptions { name: "sqlpp_commit_protocol", max_states: .Some(400000), deadlock: false }
+    let sound = verify.spec<CommitProtocolModel, CommitProtocolState, CommitAct>(CommitProtocolModel { bug: 0 })
+    let space = sound.explore(opts)
+    assert space.is_exhausted()
+    assert space.states_len() > 10
+
+    let ck_opts = verify.ExploreOptions { name: "sqlpp_commit_protocol_bad_ckpt", max_states: .Some(400000), deadlock: false }
+    let bad_ckpt = verify.spec<CommitProtocolModel, CommitProtocolState, CommitAct>(CommitProtocolModel { bug: CP_BUG_BAD_CKPT }).try_explore(ck_opts).verdict
+    match bad_ckpt {
+        verify.Proof.Violated { id, .. } => {
+            assert id.kind == verify.FailureKind.Custom("stale-snapshot-after-checkpoint")
+        },
+        _ => assert false,
+    }
+
+    let conf_opts = verify.ExploreOptions { name: "sqlpp_commit_protocol_bad_conflict", max_states: .Some(400000), deadlock: false }
+    let bad_conflict = verify.spec<CommitProtocolModel, CommitProtocolState, CommitAct>(CommitProtocolModel { bug: CP_BUG_BAD_CONFLICT }).try_explore(conf_opts).verdict
+    match bad_conflict {
+        verify.Proof.Violated { id, .. } => {
+            assert id.kind == verify.FailureKind.Custom("conflict-overwrite")
+        },
+        _ => assert false,
+    }
+}

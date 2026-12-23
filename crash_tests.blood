@@ -1,0 +1,199 @@
+/// Crash-injection tests over std.sys.MemFs: WAL append truncation, partial
+/// checkpoint, stale WAL tails after header reset, and torn WAL headers.
+namespace sqlpp
+
+priv fn cr_page(tag: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    b.set(0, tag)
+    b.set(PAGE_SIZE - 1, tag)
+    b.into_vec()
+}
+
+/// Main file bytes for 3 pages (page 0 zero, pages 1 and 2 given).
+priv fn cr_main(p1: Vec<u8>, p2: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(3 * PAGE_SIZE)
+    let i: u64 = 0
+    while i < PAGE_SIZE {
+        b.set(PAGE_SIZE + i, p1[i])
+        b.set(2 * PAGE_SIZE + i, p2[i])
+        i += 1
+    }
+    b.into_vec()
+}
+
+test "crash injection over MemFs: WAL append truncation at every record phase" {
+    provide { std.sys.MemFs } {
+        let path = "/crash-append.db"
+        let wal_path = "$path-wal"
+        let p1a = cr_page(11)
+        let p2a = cr_page(12)
+        let p1b = cr_page(21)
+        let p2b = cr_page(22)
+
+        let e = Engine.open(path)?
+        let tx1 = e.begin_write(.Snapshot)?
+        tx1.write(1, p1a.view_of())?
+        tx1.write(2, p2a.view_of())?
+        match e.commit(move tx1)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        let base_wal = std.sys.Fs.read(wal_path)?
+        let base_len = base_wal.len()
+        let tx2 = e.begin_write(.Snapshot)?
+        tx2.write(1, p1b.view_of())?
+        tx2.write(2, p2b.view_of())?
+        match e.commit(move tx2)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        let full_wal = std.sys.Fs.read(wal_path)?
+        let full_len = full_wal.len()
+        Engine.close(move e)
+
+        let tail_len = full_len - base_len
+        // Two 4096-byte page records with 32-byte headers + 32-byte commit.
+        assert tail_len == 2 * (RECORD_HEADER_SIZE + PAGE_SIZE) + RECORD_HEADER_SIZE
+        let cuts: Vec<u64> = [
+            0, 1, 8, 16, 31, 32, 40, 2000, 4127, 4128,
+            4129, 4160, 4260, 8224, 8255, 8256, 8257, 8271, 8287, 8288,
+        ]
+        let ci: u64 = 0
+        while ci < cuts.len() {
+            let cut = cuts[ci]
+            let w = std.bytes.Bytes.with_capacity(base_len + cut)
+            w.push_bytes(base_wal.view_of())
+            let i: u64 = 0
+            while i < cut {
+                w.push_byte(full_wal[base_len + i])
+                i += 1
+            }
+            std.sys.Fs.write(wal_path, w.into_vec())?
+            let e2 = Engine.open(path)?
+            let committed2 = cut >= tail_len
+            if committed2 {
+                assert e2.latest_txid() == 2
+            } else {
+                assert e2.latest_txid() == 1
+            }
+            let r = e2.begin_read()?
+            let got1 = r.read(e2, 1)?
+            let got2 = r.read(e2, 2)?
+            if committed2 {
+                assert got1 == p1b && got2 == p2b
+            } else {
+                assert got1 == p1a && got2 == p2a
+            }
+            e2.end_read(move r)
+            let wsize = std.sys.Fs.stat(wal_path)?.len
+            if committed2 {
+                assert wsize == full_len
+            } else {
+                assert wsize == base_len
+            }
+            Engine.close(move e2)
+            ci += 1
+        }
+    }
+}
+
+test "crash injection over MemFs: partial checkpoint, stale WAL tail and torn header" {
+    provide { std.sys.MemFs } {
+        let path = "/crash-ckpt.db"
+        let wal_path = "$path-wal"
+        let p1a = cr_page(31)
+        let p2a = cr_page(32)
+        let p1b = cr_page(41)
+        let p2b = cr_page(42)
+
+        let e = Engine.open(path)?
+        let tx1 = e.begin_write(.Snapshot)?
+        tx1.write(1, p1a.view_of())?
+        tx1.write(2, p2a.view_of())?
+        match e.commit(move tx1)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        let tx2 = e.begin_write(.Snapshot)?
+        tx2.write(1, p1b.view_of())?
+        tx2.write(2, p2b.view_of())?
+        match e.commit(move tx2)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        Engine.close(move e)
+        let full_wal = std.sys.Fs.read(wal_path)?
+
+        // Crash after writing only page 1 to the main file, old WAL intact:
+        // replaying the WAL still yields the latest state.
+        std.sys.Fs.write(path, cr_main(p1b, p2a))?
+        let e1 = Engine.open(path)?
+        assert e1.latest_txid() == 2
+        let r = e1.begin_read()?
+        assert r.read(e1, 1)? == p1b
+        assert r.read(e1, 2)? == p2b
+        e1.end_read(move r)
+        Engine.close(move e1)
+        let full_wal2 = std.sys.Fs.read(wal_path)?
+        assert full_wal2.len() == full_wal.len()
+
+        // Crash after checkpoint writes the new WAL header but before truncating
+        // the old tail: stale records with txid <= base_txid are cut as a tail.
+        let new_hdr = encode_wal_header(2, 2, 3)
+        let stale_page = std.bytes.Bytes.new()
+        append_page_record(mut stale_page, 1, 1, p1a.view_of())
+        let stale = std.bytes.Bytes.with_capacity(WAL_HEADER_SIZE + stale_page.len())
+        stale.push_bytes(new_hdr.view_of())
+        stale.push_bytes(stale_page.view_of())
+        std.sys.Fs.write(path, cr_main(p1b, p2b))?
+        std.sys.Fs.write(wal_path, stale.into_vec())?
+        let e2 = Engine.open(path)?
+        assert e2.latest_txid() == 2
+        assert e2.committed_pages() == 3
+        let r2 = e2.begin_read()?
+        assert r2.read(e2, 1)? == p1b
+        assert r2.read(e2, 2)? == p2b
+        e2.end_read(move r2)
+        assert std.sys.Fs.stat(wal_path)?.len == WAL_HEADER_SIZE
+        Engine.close(move e2)
+
+        // Stale commit record immediately after the new header is also cut.
+        let stale_commit = std.bytes.Bytes.new()
+        append_commit_record(mut stale_commit, 1, 3)
+        let stale2 = std.bytes.Bytes.with_capacity(WAL_HEADER_SIZE + RECORD_HEADER_SIZE)
+        stale2.push_bytes(new_hdr.view_of())
+        stale2.push_bytes(stale_commit.view_of())
+        std.sys.Fs.write(wal_path, stale2.into_vec())?
+        let e3 = Engine.open(path)?
+        assert e3.latest_txid() == 2
+        let r3 = e3.begin_read()?
+        assert r3.read(e3, 1)? == p1b && r3.read(e3, 2)? == p2b
+        e3.end_read(move r3)
+        assert std.sys.Fs.stat(wal_path)?.len == WAL_HEADER_SIZE
+        Engine.close(move e3)
+
+        // Torn 40-byte header: fall back to the checkpointed main file.
+        let torn = std.bytes.Bytes.with_capacity(40)
+        torn.push_bytes(new_hdr.view_range(0, 40))
+        std.sys.Fs.write(path, cr_main(p1b, p2b))?
+        std.sys.Fs.write(wal_path, torn.into_vec())?
+        let e4 = Engine.open(path)?
+        assert e4.committed_pages() == 3
+        let r4 = e4.begin_read()?
+        assert r4.read(e4, 1)? == p1b && r4.read(e4, 2)? == p2b
+        e4.end_read(move r4)
+        assert std.sys.Fs.stat(wal_path)?.len == WAL_HEADER_SIZE
+        Engine.close(move e4)
+
+        // Full but invalid 64-byte header (zeroed): same recovery from main.
+        let zeros = std.bytes.Bytes.zeroed(WAL_HEADER_SIZE)
+        std.sys.Fs.write(wal_path, zeros.into_vec())?
+        let e5 = Engine.open(path)?
+        assert e5.committed_pages() == 3
+        let r5 = e5.begin_read()?
+        assert r5.read(e5, 1)? == p1b && r5.read(e5, 2)? == p2b
+        e5.end_read(move r5)
+        assert std.sys.Fs.stat(wal_path)?.len == WAL_HEADER_SIZE
+        Engine.close(move e5)
+    }
+}
