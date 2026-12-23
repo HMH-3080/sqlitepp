@@ -1,0 +1,187 @@
+/// Tests for the Sqlite++ SQL front-end, execution and multi-writer transactions.
+namespace sqlpp
+
+priv fn t_rows(move res: ExecResult) -> (Vec<str>, Vec<Vec<Value>>) fails { Error } {
+    match move res {
+        .Rows { columns, rows } => (columns, rows),
+        .Changed { .. } => fail Error.Sql { msg: "t expected rows" },
+    }
+}
+
+priv fn t_changed(move res: ExecResult) -> () fails { Error } {
+    match move res {
+        .Changed { .. } => {},
+        .Rows { .. } => fail Error.Sql { msg: "t expected changed" },
+    }
+}
+
+priv fn t_is_int(v: Value, want: i64) -> bool {
+    match v {
+        .Int(n) => n == want,
+        _ => false,
+    }
+}
+
+priv fn t_is_text(v: Value, want: str) -> bool {
+    match v {
+        .Text(s) => s == want,
+        _ => false,
+    }
+}
+
+priv fn t_is_null(v: Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn t_committed(out: CommitOutcome) -> u64 fails { Error } {
+    match out {
+        .Committed { txid } => txid,
+        .Conflict => fail Error.Sql { msg: "t expected committed" },
+    }
+}
+
+priv fn t_conflict(out: CommitOutcome) -> bool {
+    match out {
+        .Conflict => true,
+        .Committed { .. } => false,
+    }
+}
+
+priv fn t_sql_fails(mut db: Db, sql: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = db.exec(sql)?
+        false
+    } catch {
+        Error.Sql { .. } => true,
+        _ => ?,
+    }
+}
+
+test "SQL create, insert, select, where and parser errors" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-sql")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (1, 'Alice')")?)?
+        t_changed(db.exec("insert into users values (2, 'Bob')")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (3, NULL)")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (4, 'O''Brien')")?)?
+        t_changed(db.exec("INSERT INTO users (name, id) VALUES ('Carol', 5)")?)?
+
+        let (cols, rows) = t_rows(db.exec("SELECT * FROM users")?)?
+        assert cols.len() == 2
+        assert cols[0] == "id" && cols[1] == "name"
+        assert rows.len() == 5
+        assert t_is_int(rows[0][0], 1) && t_is_text(rows[0][1], "Alice")
+        assert t_is_int(rows[1][0], 2) && t_is_text(rows[1][1], "Bob")
+        assert t_is_null(rows[2][1])
+        assert t_is_text(rows[3][1], "O'Brien")
+        assert t_is_int(rows[4][0], 5) && t_is_text(rows[4][1], "Carol")
+
+        let (c2, r2) = t_rows(db.exec("SELECT name FROM users WHERE id = 2")?)?
+        assert c2.len() == 1 && c2[0] == "name"
+        assert r2.len() == 1 && t_is_text(r2[0][0], "Bob")
+
+        // NULL never satisfies a predicate, so row 3 drops out of != too.
+        let (_, r3) = t_rows(db.exec("SELECT id FROM users WHERE name != 'Alice'")?)?
+        assert r3.len() == 3
+
+        let (_, r4) = t_rows(db.exec("SELECT id FROM users WHERE id >= 2 AND id < 4")?)?
+        assert r4.len() == 2
+        assert t_is_int(r4[0][0], 2) && t_is_int(r4[1][0], 3)
+
+        assert t_sql_fails(mut db, "SELECT * FROM missing")?
+        assert t_sql_fails(mut db, "SELECT * FROM users WHERE nope = 1")?
+        assert t_sql_fails(mut db, "INSERT INTO users VALUES (1)")?
+        assert t_sql_fails(mut db, "INSERT INTO users VALUES ('bad', 9)")?
+        assert t_sql_fails(mut db, "DELETE FROM users")?
+    }
+}
+
+test "SQL explicit transactions: disjoint tables both commit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-mw")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE a (id INTEGER, v TEXT)")?)?
+        t_changed(db.exec("CREATE TABLE b (id INTEGER, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO a VALUES (1, 'a1')")?)?
+        t_changed(db.exec("INSERT INTO b VALUES (1, 'b1')")?)?
+
+        let tx1 = db.begin_tx(.Snapshot)
+        let tx2 = db.begin_tx(.Snapshot)
+        t_changed(tx1.exec(db, "INSERT INTO a VALUES (2, 'a2')")?)?
+        t_changed(tx2.exec(db, "INSERT INTO b VALUES (2, 'b2')")?)?
+        let id1 = t_committed(db.commit_tx(move tx1)?)?
+        let id2 = t_committed(db.commit_tx(move tx2)?)?
+        assert id2 == id1 + 1
+
+        let (_, rows_a) = t_rows(db.exec("SELECT v FROM a")?)?
+        assert rows_a.len() == 2
+        assert t_is_text(rows_a[0][0], "a1") && t_is_text(rows_a[1][0], "a2")
+        let (_, rows_b) = t_rows(db.exec("SELECT v FROM b")?)?
+        assert rows_b.len() == 2
+        assert t_is_text(rows_b[0][0], "b1") && t_is_text(rows_b[1][0], "b2")
+    }
+}
+
+test "SQL writers on the same table conflict, then auto-commit retries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-conf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE t (id INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO t VALUES (1)")?)?
+
+        let tx1 = db.begin_tx(.Snapshot)
+        let tx2 = db.begin_tx(.Snapshot)
+        t_changed(tx1.exec(db, "INSERT INTO t VALUES (2)")?)?
+        t_changed(tx2.exec(db, "INSERT INTO t VALUES (3)")?)?
+        let _ = t_committed(db.commit_tx(move tx1)?)?
+        assert t_conflict(db.commit_tx(move tx2)?)
+
+        let (_, rows) = t_rows(db.exec("SELECT id FROM t")?)?
+        assert rows.len() == 2
+        assert t_is_int(rows[0][0], 1) && t_is_int(rows[1][0], 2)
+
+        // Auto-commit at a fresh snapshot retries nothing here (no rival left).
+        t_changed(db.exec("INSERT INTO t VALUES (3)")?)?
+        let (_, rows2) = t_rows(db.exec("SELECT id FROM t")?)?
+        assert rows2.len() == 3
+        assert t_is_int(rows2[2][0], 3)
+    }
+}
+
+test "SQL rollback hides buffered writes that were visible inside the tx" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-rb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE r (id INTEGER, v TEXT)")?)?
+        let tx = db.begin_tx(.Snapshot)
+        t_changed(tx.exec(db, "INSERT INTO r VALUES (1, 'one')")?)?
+        let (_, inside) = t_rows(tx.exec(db, "SELECT * FROM r")?)?
+        assert inside.len() == 1
+        assert t_is_int(inside[0][0], 1) && t_is_text(inside[0][1], "one")
+        db.rollback_tx(move tx)
+
+        let (_, after) = t_rows(db.exec("SELECT * FROM r")?)?
+        assert after.len() == 0
+    }
+}

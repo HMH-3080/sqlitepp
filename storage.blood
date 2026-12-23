@@ -208,6 +208,7 @@ pub fn encode_catalog(tables: Vec<TableInfo>) -> std.bytes.Bytes fails { Error }
         }
     }
     if out.len() > PAGE_SIZE { fail Error.Sql { msg: "catalog page is full" } }
+    out.resize(PAGE_SIZE, 0)
     out
 }
 

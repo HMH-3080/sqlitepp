@@ -2,18 +2,24 @@
 
 This document describes the M1 storage engine prototype. The long-term goal is a SQLite-compatible SQL database where multiple transactions can write concurrently to the same database file (in the spirit of SQLite's unmerged `BEGIN CONCURRENT` experiments), using optimistic concurrency instead of a single global writer lock.
 
-## Scope of M1
+## Scope
 
-Done:
+Done in M1 (storage engine):
 
 - Page store with 4 KiB pages, snapshot isolation for readers, and optimistic first-committer-wins for writers.
 - Two on-disk files: `<path>` (main pages) and `<path>-wal` (WAL v2).
 - Validation at commit for the write set (always) and read set (`.Serializable`).
 - Recovery that cuts torn/uncommitted tails, and a safe full checkpoint gated on oldest active snapshot.
 
-Not in M1 (see Roadmap):
+Done in M2 (minimal SQL layer):
 
-- SQL, B-tree/node layout, schema, indexes, freelist.
+- Slotted heap pages (16-byte header, 4-byte slots, cells packed downward from the page end), row cell codec (NULL, i64, UTF-8 text), catalog on page 0.
+- SQL subset: `CREATE TABLE`, `INSERT` (optional column list), `SELECT * | cols ... WHERE ... AND ...`, case-insensitive keywords, `''` escapes, literals NULL/int/text.
+- `Db.exec` auto-commit with conflict retry and explicit `Db.begin_tx` / `SqlTx.exec` / `Db.commit_tx` / `Db.rollback_tx` transactions.
+
+Not yet (see Roadmap):
+
+- B-tree indexes, UPDATE/DELETE, joins/aggregates/ORDER BY, secondary indexes.
 - Cross-process writers (shared-memory index + file locks), or internal thread synchronization.
 - Row-level conflict resolution/merge on hot pages.
 - Incremental checkpointing, WAL recycling beyond full reset, vacuum/GC of old versions.
@@ -123,6 +129,20 @@ The oldest active snapshot is the horizon. If any active snapshot (reader or wri
 
 Ordering makes a crash between steps safe: if it happens before the WAL reset, the old WAL still holds all versions up to `last_txid` and replay idempotently overwrites main pages; if after, the main file already holds the complete state.
 
+## M2 SQL layer
+
+Pages are opaque to the engine; the SQL layer gives them meaning:
+
+- **Page 0 — catalog.** Serialized (`CAT1` magic, table count, then per table: name, root page, column count, columns with `Int`/`Text` kind) and zero-padded to 4096 bytes. `CREATE TABLE` rewrites page 0; `INSERT`/`SELECT` only read it, and Snapshot isolation does not validate the read set, so concurrent inserts into different tables do not conflict on the catalog.
+- **Table pages — slotted heap.** Each table owns a chain starting at its root page (stored in the catalog). A page has a 16-byte header (`u16 cell_count`, `u16 free_start`, `u32 reserved`, `u64 next_page` with `NONE_PAGE = 2^64-1`), 4-byte slots (`u16 offset`, `u16 length`) from offset 16, and cells packed downward from offset 4096. Cells never move in M2 because rows are never updated or deleted.
+- **Row cells.** Tagged fields: `0` NULL, `1` followed by little-endian i64, `2` followed by u32 byte length and UTF-8 bytes.
+- **Page allocation.** A transaction takes the next page id as `max(snapshot_page_count, highest_written_page + 1)`, with page 1 as the first data page when the catalog page 0 is being created on a fresh database (page 0 is reserved). No allocator page is updated on INSERT, so writers touching different tables stay on disjoint pages. Two writers that both grow from the same snapshot pick the same new page id; the engine's page validation turns that into `.Conflict` for the second committer, which retries on a fresh snapshot.
+- **SQL execution.** `exec_stmt` loads the catalog through the transaction (so DDL/DML/rows of the same transaction are visible to it), then dispatches:
+  - `CREATE TABLE`: rejects duplicates, allocates the root page, writes the empty root page and the updated catalog page.
+  - `INSERT`: resolves the target columns (full row or named subset), type-checks each value against the column kind (NULL always allowed), encodes the row and appends it to the table's last page with room; if none has room, it allocates a new page, links it from the previous last page, and writes both.
+  - `SELECT`: validates output and predicate columns, walks the chain, decodes each cell, applies all predicates with AND, and projects the requested columns. NULL cells never satisfy a predicate. Int comparisons are numeric; text comparisons use `std.text.cmp`.
+- **Transactions and retries.** `Db.exec` runs each statement in a fresh `WriteTx`; SELECT rolls the (empty) transaction back, writes commit and retry up to 16 times on `.Conflict`. Explicit transactions let callers keep a transaction open across statements and inspect the `.Conflict` outcome themselves.
+
 ## Testing
 
 `engine_tests.blood` covers:
@@ -134,10 +154,14 @@ Ordering makes a crash between steps safe: if it happens before the WAL reset, t
 - `.Serializable` aborting on read-write conflict while `.Snapshot` commits;
 - recovery cutting a valid-but-uncommitted page frame plus trailing garbage, and cutting a torn partial page record at the WAL tail.
 
+`storage_tests.blood` covers row encode/decode (NULL, negative ints, text, truncated cells), slotted page insert/read/full behaviour, and catalog round-trips.
+
+`sql_tests.blood` covers CREATE/INSERT/SELECT/WHERE with NULL semantics, case-insensitive keywords, `''` escapes, named column lists, parser/type errors, explicit transactions committing disjoint tables concurrently, same-table conflicts and retries, own-write visibility and rollback.
+
 ## Roadmap
 
 1. **M1 (done):** optimistic multi-writer page store + WAL v2 + recovery + checkpoint + tests.
-2. **M2 — SQL layer:** reuse the SQL engine/B-tree design from Blood's `pkg/bsqlite` instead of rewriting SQL; define real page/node format and metadata page; map B-tree operations onto `ReadTx`/`WriteTx` page reads/writes.
+2. **M2 (done):** minimal SQL layer with slotted heap pages, catalog and `Db` transactions. `pkg/bsqlite`'s SQL engine is ~26k lines coupled to its own pager/schema, so this is a compact standalone subset; reusing its front-end/B-tree remains an option for later SQLite-format compatibility.
 3. **M3 — Multi-process writers:** shared-memory WAL index file (per-page latest version + per-snapshot marks) using `std.SharedReadWriteMap`/atomics, plus short byte-range commit locks via `std.os.FlockMode.RangeExclusive` (available in `std.os.FlockMode`); group commit to amortize sync.
-4. **M4 — Less contention:** row-level conflict detection/merge for updates to different rows on the same hot page; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum.
+4. **M4 — Less contention / richer SQL:** B-tree index and UPDATE/DELETE; row-level conflict detection/merge for updates to different rows on the same hot page; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum.
 5. **M5 — Verification:** model-check the commit/checkpoint/recovery protocol with `pkg/verify`; crash-injection tests over `std.sys.MemFs`; differential checks against stock `sqlite3` through bsqlite's oracle once the SQL/file format is compatible.

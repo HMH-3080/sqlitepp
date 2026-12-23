@@ -1,0 +1,369 @@
+/// Minimal SQL front-end for Sqlite++: a case-insensitive lexer, a recursive
+/// descent parser and the AST for CREATE TABLE, INSERT and SELECT ... WHERE.
+namespace sqlpp
+
+@derive(Copy, Eq)
+pub enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub struct ColSpec {
+    pub name: str
+    pub kind: ColKind
+}
+
+pub struct Pred {
+    pub col: str
+    pub op: CmpOp
+    pub value: Value
+}
+
+pub enum SelectList {
+    All
+    Names(Vec<str>)
+}
+
+pub enum Stmt {
+    Create { table: str, cols: Vec<ColSpec> }
+    Insert { table: str, cols: Option<Vec<str>>, values: Vec<Value> }
+    Select { table: str, cols: SelectList, preds: Vec<Pred> }
+}
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Word
+    Number
+    Str
+    Sym
+    Eof
+}
+
+priv struct Token {
+    kind: TokKind
+    text: str
+    num: i64
+}
+
+struct Parser {
+    toks: Vec<Token>
+    pos: u64
+}
+
+priv fn is_word_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_word_char(c: u8) -> bool {
+    is_word_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn ci_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if std.text.ascii_upper(a.byte(i)) != std.text.ascii_upper(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
+    let toks: Vec<Token> = []
+    let n: u64 = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let c = sql.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' {
+            i += 1
+            continue
+        }
+        if is_word_start(c) {
+            let start = i
+            i += 1
+            while i < n && is_word_char(sql.byte(i)) { i += 1 }
+            let text: str = sql[start..i].clone()
+            toks.push(Token { kind: .Word, text, num: 0 })
+            continue
+        }
+        if is_digit(c) {
+            let start = i
+            let v: i64 = 0
+            while i < n && is_digit(sql.byte(i)) {
+                v = v * 10 + (sql.byte(i) - '0').to_i64()
+                i += 1
+            }
+            let text: str = sql[start..i].clone()
+            toks.push(Token { kind: .Number, text, num: v })
+            continue
+        }
+        if c == '\'' {
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let ch = sql.byte(i)
+                if ch == '\'' {
+                    if i + 1 < n && sql.byte(i + 1) == '\'' {
+                        buf.push_byte('\'')
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    closed = true
+                    break
+                }
+                buf.push_byte(ch)
+                i += 1
+            }
+            if !closed { fail Error.Sql { msg: "unterminated string literal" } }
+            let text: str = try {
+                buf.to_str()?
+            } catch { std.Malformed { .. } => fail Error.Sql { msg: "invalid UTF-8 in string" } }
+            toks.push(Token { kind: .Str, text, num: 0 })
+            continue
+        }
+        if c == '!' && i + 1 < n && sql.byte(i + 1) == '=' {
+            toks.push(Token { kind: .Sym, text: "!=", num: 0 })
+            i += 2
+            continue
+        }
+        if c == '<' && i + 1 < n && sql.byte(i + 1) == '=' {
+            toks.push(Token { kind: .Sym, text: "<=", num: 0 })
+            i += 2
+            continue
+        }
+        if c == '>' && i + 1 < n && sql.byte(i + 1) == '=' {
+            toks.push(Token { kind: .Sym, text: ">=", num: 0 })
+            i += 2
+            continue
+        }
+        if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' || c == '<' || c == '>' || c == '-' {
+            let text: str = sql[i..i + 1].clone()
+            toks.push(Token { kind: .Sym, text, num: 0 })
+            i += 1
+            continue
+        }
+        fail Error.Sql { msg: "unexpected character in SQL" }
+    }
+    toks.push(Token { kind: .Eof, text: "", num: 0 })
+    toks
+}
+
+// ---------------------------------------------------------------------------
+// Parser helpers.
+// ---------------------------------------------------------------------------
+
+priv fn at_end(p: Parser) -> bool {
+    p.toks[p.pos].kind is .Eof
+}
+
+priv fn tok_is_word(p: Parser, word: str) -> bool {
+    p.toks[p.pos].kind is .Word && ci_eq(p.toks[p.pos].text, word)
+}
+
+priv fn tok_is_sym(p: Parser, sym: str) -> bool {
+    p.toks[p.pos].kind is .Sym && p.toks[p.pos].text == sym
+}
+
+priv fn expect_word(mut p: Parser, word: str) fails { Error } {
+    if tok_is_word(p, word) {
+        p.pos += 1
+    } else {
+        fail Error.Sql { msg: "expected $word" }
+    }
+}
+
+priv fn expect_sym(mut p: Parser, sym: str) fails { Error } {
+    if tok_is_sym(p, sym) {
+        p.pos += 1
+    } else {
+        fail Error.Sql { msg: "expected $sym" }
+    }
+}
+
+priv fn take_name(mut p: Parser) -> str fails { Error } {
+    if p.toks[p.pos].kind is .Word {
+        let s: str = p.toks[p.pos].text.clone()
+        p.pos += 1
+        s
+    } else {
+        fail Error.Sql { msg: "expected a name" }
+    }
+}
+
+priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
+    if p.toks[p.pos].kind is .Str {
+        let s: str = p.toks[p.pos].text.clone()
+        p.pos += 1
+        return Value.Text(s)
+    }
+    if p.toks[p.pos].kind is .Number {
+        let v: i64 = p.toks[p.pos].num
+        p.pos += 1
+        return Value.Int(v)
+    }
+    if tok_is_word(p, "NULL") {
+        p.pos += 1
+        return Value.Null
+    }
+    if tok_is_sym(p, "-") {
+        p.pos += 1
+        if p.toks[p.pos].kind is .Number {
+            let v: i64 = p.toks[p.pos].num
+            p.pos += 1
+            return Value.Int(- v)
+        }
+        fail Error.Sql { msg: "expected a number after -" }
+    }
+    fail Error.Sql { msg: "expected a literal value" }
+}
+
+pub fn parse_sql(sql: str) -> Stmt fails { Error } {
+    let toks = lex_sql(sql)?
+    let p = Parser { toks, pos: 0 }
+    let stmt = parse_stmt(mut p)?
+    if !at_end(p) { fail Error.Sql { msg: "unexpected trailing tokens" } }
+    stmt
+}
+
+priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
+    if tok_is_word(p, "CREATE") { return parse_create(mut p)? }
+    if tok_is_word(p, "INSERT") { return parse_insert(mut p)? }
+    if tok_is_word(p, "SELECT") { return parse_select(mut p)? }
+    fail Error.Sql { msg: "unsupported statement" }
+}
+
+priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
+    expect_word(mut p, "CREATE")?
+    expect_word(mut p, "TABLE")?
+    let table = take_name(mut p)?
+    expect_sym(mut p, "(")?
+    let cols: Vec<ColSpec> = []
+    let more = true
+    while more {
+        let cname = take_name(mut p)?
+        let tname = take_name(mut p)?
+        let kind: ColKind = if ci_eq(tname, "INTEGER") || ci_eq(tname, "INT") {
+            .Int
+        } else if ci_eq(tname, "TEXT") {
+            .Text
+        } else {
+            fail Error.Sql { msg: "unsupported column type: $tname" }
+        }
+        if tok_is_word(p, "PRIMARY") {
+            p.pos += 1
+            expect_word(mut p, "KEY")?
+        }
+        cols.push(ColSpec { name: cname, kind })
+        if tok_is_sym(p, ",") {
+            p.pos += 1
+        } else {
+            more = false
+        }
+    }
+    expect_sym(mut p, ")")?
+    Stmt.Create { table, cols }
+}
+
+priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {
+    expect_word(mut p, "INSERT")?
+    expect_word(mut p, "INTO")?
+    let table = take_name(mut p)?
+    let cols: Option<Vec<str>> = .None
+    if tok_is_sym(p, "(") {
+        p.pos += 1
+        let names: Vec<str> = []
+        let more = true
+        while more {
+            names.push(take_name(mut p)?)
+            if tok_is_sym(p, ",") {
+                p.pos += 1
+            } else {
+                more = false
+            }
+        }
+        expect_sym(mut p, ")")?
+        cols = .Some(names)
+    }
+    expect_word(mut p, "VALUES")?
+    expect_sym(mut p, "(")?
+    let values: Vec<Value> = []
+    let more = true
+    while more {
+        values.push(parse_literal(mut p)?)
+        if tok_is_sym(p, ",") {
+            p.pos += 1
+        } else {
+            more = false
+        }
+    }
+    expect_sym(mut p, ")")?
+    Stmt.Insert { table, cols, values }
+}
+
+priv fn parse_pred(mut p: Parser) -> Pred fails { Error } {
+    let col = take_name(mut p)?
+    let op: CmpOp = if tok_is_sym(p, "=") {
+        .Eq
+    } else if tok_is_sym(p, "!=") {
+        .Ne
+    } else if tok_is_sym(p, "<") {
+        .Lt
+    } else if tok_is_sym(p, "<=") {
+        .Le
+    } else if tok_is_sym(p, ">") {
+        .Gt
+    } else if tok_is_sym(p, ">=") {
+        .Ge
+    } else {
+        fail Error.Sql { msg: "expected a comparison operator" }
+    }
+    p.pos += 1
+    let value = parse_literal(mut p)?
+    Pred { col, op, value }
+}
+
+priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
+    expect_word(mut p, "SELECT")?
+    let cols: SelectList = if tok_is_sym(p, "*") {
+        p.pos += 1
+        .All
+    } else {
+        let names: Vec<str> = []
+        let more = true
+        while more {
+            names.push(take_name(mut p)?)
+            if tok_is_sym(p, ",") {
+                p.pos += 1
+            } else {
+                more = false
+            }
+        }
+        .Names(names)
+    }
+    expect_word(mut p, "FROM")?
+    let table = take_name(mut p)?
+    let preds: Vec<Pred> = []
+    if tok_is_word(p, "WHERE") {
+        p.pos += 1
+        let more = true
+        while more {
+            preds.push(parse_pred(mut p)?)
+            if tok_is_word(p, "AND") {
+                p.pos += 1
+            } else {
+                more = false
+            }
+        }
+    }
+    Stmt.Select { table, cols, preds }
+}

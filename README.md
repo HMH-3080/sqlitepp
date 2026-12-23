@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine prototype (M1). It has no SQL parser/B-tree yet; pages are opaque 4096-byte blocks. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
+**Status:** storage engine (M1) plus a minimal SQL layer (M2): slotted heap pages, a catalog, and `Db.exec` / explicit transactions for `CREATE TABLE`, `INSERT` and `SELECT ... WHERE`. No B-tree index, UPDATE/DELETE or joins yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
 
 ## What works today
 
@@ -15,13 +15,26 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 - Crash-safe WAL: per-record CRC-32, a commit record as the commit point, recovery cuts torn headers/payloads, uncommitted frames and trailing garbage.
 - `Engine.checkpoint` materializes the latest state into the main file and resets the WAL when no active snapshot is older than the latest commit (`.Busy` otherwise).
 
+### SQL layer
+
+- `Db.open(path)` wraps the engine. `Db.exec(sql)` parses and runs one statement in an auto-commit transaction, retrying optimistic conflicts up to 16 times.
+- Explicit transactions: `Db.begin_tx(mode)` → `SqlTx.exec(db, sql)` → `Db.commit_tx` (`.Committed`/`.Conflict`) or `Db.rollback_tx`.
+- Supported SQL: `CREATE TABLE name (col INTEGER|TEXT, ...)`, `INSERT INTO name [(cols)] VALUES (literals)`, `SELECT * | col, ... FROM name [WHERE col <op> literal [AND ...]]`. Keywords are case-insensitive; strings use `''` escaping.
+- Storage: page 0 is the catalog, table pages are slotted heap pages chained by `next_page`; rows are tagged values (NULL, i64, UTF-8 text).
+- Concurrent writers on different tables touch disjoint pages and both commit; two writers inserting into the same table touch the same tail page, so the second gets `.Conflict` and retries.
+
 ## Layout
 
 | File | Role |
 |---|---|
 | `engine.blood` | `Engine`, `WriteTx`, `ReadTx`: open/recovery, reads, validation/commit, checkpoint |
 | `wal.blood` | Constants, errors and the on-disk WAL header/record codec |
-| `engine_tests.blood` | Behavioural tests (multi-writer, conflicts, snapshots, checkpoint, recovery) |
+| `storage.blood` | Row encoding, slotted heap pages, catalog page |
+| `sql.blood` | Lexer, parser and AST for the SQL subset |
+| `db.blood` | `Db`, `SqlTx`, execution and auto-commit retry |
+| `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery |
+| `storage_tests.blood` | Row/page/catalog round-trips |
+| `sql_tests.blood` | SQL end-to-end, explicit transactions, conflicts, rollback |
 
 ## Run the checks
 
@@ -48,8 +61,19 @@ e.end_read(move r)
 sqlpp.Engine.close(move e)
 ```
 
+```blood
+let db = sqlpp.Db.open("app.db")?
+let _ = db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?
+let _ = db.exec("INSERT INTO users VALUES (1, 'Alice')")?
+match db.exec("SELECT name FROM users WHERE id = 1")? {
+    .Rows { columns, rows } => { /* columns: [name]; rows: [[Text("Alice")]] */ },
+    .Changed { .. } => {},
+}
+sqlpp.Db.close(move db)
+```
+
 ## Why Blood
 
 - Ownership and linear descriptors keep page buffers and file handles leak-free without a GC.
 - Deterministic services (`std.sys.MemFs`) and the `verify` library make crash/lock protocols model-checkable.
-- The Blood repository already contains `pkg/bsqlite` (a full pure-Blood SQLite 3 reader/writer with SQL engine and TCL-parity oracle); M2 reuses its SQL front-end and B-tree instead of rewriting SQL.
+- The Blood repository already contains `pkg/bsqlite` (a full pure-Blood SQLite 3 reader/writer with SQL engine and TCL-parity oracle). Its SQL engine is tightly coupled to its own pager/schema (about 26k lines), so M2 keeps a compact standalone SQL subset; swapping in the bsqlite front-end/B-tree is a later option once the storage format settles.

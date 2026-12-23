@@ -1,0 +1,353 @@
+/// SQL execution and the ergonomic `Db` wrapper over the Sqlite++ engine.
+///
+/// `Db.exec(sql)` parses and runs one statement in an auto-commit transaction,
+/// retrying on optimistic write conflicts. Explicit transactions use
+/// `Db.begin_tx` + `SqlTx.exec` + `Db.commit_tx` / `Db.rollback_tx`, which lets
+/// several writers run concurrently; disjoint page sets commit independently and
+/// overlapping writes produce `.Conflict`.
+namespace sqlpp
+
+pub enum ExecResult {
+    Rows { columns: Vec<str>, rows: Vec<Vec<Value>> }
+    Changed { inserted: u64 }
+}
+
+pub struct Db {
+    priv engine: Engine
+}
+
+pub struct SqlTx {
+    priv tx: WriteTx
+}
+
+pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+    let engine = Engine.open(path)?
+    Db { engine }
+}
+
+pub fn Db.close(move db: Db) needs { std.sys.Fs } {
+    let Db { engine } = db
+    Engine.close(move engine)
+}
+
+pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx {
+    let wt = Engine.begin_write(mut db.engine, mode)
+    SqlTx { tx: wt }
+}
+
+pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
+    let wt = tx.tx
+    Engine.commit(mut db.engine, move wt)?
+}
+
+pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) {
+    let wt = tx.tx
+    Engine.rollback(mut db.engine, move wt)
+}
+
+/// Runs one statement inside the explicit transaction.
+pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let stmt = parse_sql(sql)?
+    let out = exec_stmt(db.engine, mut tx.tx, move stmt)?
+    out
+}
+
+/// Runs one statement in an auto-commit transaction. Writes retry up to 16
+/// times on optimistic conflicts; SELECT runs on a snapshot and leaves no trace.
+pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let stmt = parse_sql(sql)?
+    if stmt_is_read(stmt) {
+        let tx = db.begin_tx(.Snapshot)
+        let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx.tx, stmt.clone())
+        match res {
+            .Ok(out) => {
+                db.rollback_tx(move tx)
+                return out
+            },
+            .Err(err) => {
+                db.rollback_tx(move tx)
+                fail err
+            },
+        }
+    }
+    let attempts: u64 = 0
+    let result: Option<ExecResult> = .None
+    while attempts < 16 {
+        let tx = db.begin_tx(.Snapshot)
+        let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx.tx, stmt.clone())
+        let out: ExecResult = match res {
+            .Ok(r) => r,
+            .Err(err) => {
+                db.rollback_tx(move tx)
+                fail err
+            },
+        }
+        match db.commit_tx(move tx)? {
+            .Committed { .. } => {
+                result = .Some(out)
+                break
+            },
+            .Conflict => { attempts += 1 },
+        }
+    }
+    match result {
+        .Some(r) => r,
+        .None => fail Error.Sql { msg: "too many write conflicts, retry later" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement execution.
+// ---------------------------------------------------------------------------
+
+priv fn stmt_is_read(stmt: Stmt) -> bool {
+    match stmt {
+        .Select { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn run_in_tx(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> Result<ExecResult, Error> needs { std.sys.Fs } {
+    try {
+        .Ok(exec_stmt(e, mut tx, move stmt)?)
+    } catch { err => .Err(err) }
+}
+
+priv fn load_schema(e: view Engine, mut tx: WriteTx) -> Vec<TableInfo> needs { std.sys.Fs } fails { Error } {
+    let pages = Engine.snapshot_pages(e, tx.snapshot())
+    if pages == 0 { return [] }
+    let page_vec = tx.read(e, 0)?
+    let page = std.bytes.Bytes.from_vec(move page_vec)
+    let tables = decode_catalog(page)?
+    tables
+}
+
+priv fn alloc_page(e: view Engine, tx: WriteTx) -> u64 {
+    let np = WriteTx.next_page(tx, e)
+    if np == 0 { 1 } else { np }
+}
+
+priv fn table_index(schema: Vec<TableInfo>, name: str) -> u64 fails { Error } {
+    let i: u64 = 0
+    while i < schema.len() {
+        if schema[i].name == name { return i }
+        i += 1
+    }
+    fail Error.Sql { msg: "no such table: $name" }
+}
+
+priv fn column_index(cols: Vec<Column>, name: str) -> u64 fails { Error } {
+    let i: u64 = 0
+    while i < cols.len() {
+        if cols[i].name == name { return i }
+        i += 1
+    }
+    fail Error.Sql { msg: "no such column: $name" }
+}
+
+priv fn check_value(v: Value, kind: ColKind) -> bool {
+    match v {
+        .Null => true,
+        .Int(_) => kind is .Int,
+        .Text(_) => kind is .Text,
+    }
+}
+
+priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let schema = load_schema(e, mut tx)?
+    match stmt {
+        .Create { table, cols } => exec_create(e, mut tx, table, cols, mut schema)?,
+        .Insert { table, cols, values } => exec_insert(e, mut tx, table, cols, values, schema)?,
+        .Select { table, cols, preds } => exec_select(e, mut tx, table, cols, preds, schema)?,
+    }
+}
+
+priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, mut schema: Vec<TableInfo>) -> ExecResult fails { Error } {
+    let i: u64 = 0
+    while i < schema.len() {
+        if schema[i].name == table { fail Error.Sql { msg: "table already exists: $table" } }
+        i += 1
+    }
+    let root = alloc_page(e, tx)
+    let root_page = page_init(NONE_PAGE)
+    tx.write(root, root_page.view_of())?
+    let tcols: Vec<Column> = []
+    for c in cols {
+        tcols.push(Column { name: c.name.clone(), kind: c.kind })
+    }
+    schema.push(TableInfo { name: table.clone(), root, cols: tcols })
+    let cat = encode_catalog(schema)?
+    tx.write(0, cat.view_of())?
+    .Changed { inserted: 0 }
+}
+
+priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, values: Vec<Value>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(schema, table)?
+    let root = schema[ti].root
+    let cols: Vec<Column> = schema[ti].cols.clone()
+    let row: Vec<Value> = []
+    match colnames {
+        .None => {
+            if values.len() != cols.len() { fail Error.Sql { msg: "column count mismatch" } }
+            let k: u64 = 0
+            while k < cols.len() {
+                let v = values[k].clone()
+                if !check_value(v, cols[k].kind) { fail Error.Sql { msg: "type mismatch for column ${cols[k].name}" } }
+                row.push(v)
+                k += 1
+            }
+        },
+        .Some(names) => {
+            if names.len() != values.len() { fail Error.Sql { msg: "column count mismatch" } }
+            let k: u64 = 0
+            while k < cols.len() {
+                row.push(Value.Null)
+                k += 1
+            }
+            let j: u64 = 0
+            while j < values.len() {
+                let pos = column_index(cols, names[j])?
+                let v = values[j].clone()
+                if !check_value(v, cols[pos].kind) { fail Error.Sql { msg: "type mismatch for column ${cols[pos].name}" } }
+                row[pos] = v
+                j += 1
+            }
+        },
+    }
+    let cell = encode_row(row)
+    insert_into_table(e, mut tx, root, cell.view_of())?
+    .Changed { inserted: 1 }
+}
+
+priv fn insert_into_table(e: view Engine, mut tx: WriteTx, root: u64, cell: [u8]) -> () needs { std.sys.Fs } fails { Error } {
+    let cur: u64 = root
+    let done = false
+    while !done {
+        let pv = tx.read(e, cur)?
+        let page = std.bytes.Bytes.from_vec(move pv)
+        if page_insert_cell(mut page, cell) {
+            tx.write(cur, page.view_of())?
+            done = true
+        } else {
+            let next = page_next(page)
+            if next != NONE_PAGE {
+                cur = next
+            } else {
+                let new_id = alloc_page(e, tx)
+                let newp = page_init(NONE_PAGE)
+                if !page_insert_cell(mut newp, cell) { fail Error.Sql { msg: "row too large for a page" } }
+                page_set_next(mut page, new_id)
+                tx.write(cur, page.view_of())?
+                tx.write(new_id, newp.view_of())?
+                done = true
+            }
+        }
+    }
+}
+
+priv fn cmp_int(a: i64, op: CmpOp, b: i64) -> bool {
+    match op {
+        .Eq => a == b,
+        .Ne => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+    }
+}
+
+priv fn cmp_text(a: str, b: str, op: CmpOp) -> bool {
+    let ord = std.text.cmp(a, b)
+    match op {
+        .Eq => ord is .Equal,
+        .Ne => !(ord is .Equal),
+        .Lt => ord is .Less,
+        .Le => ord is .Less || ord is .Equal,
+        .Gt => ord is .Greater,
+        .Ge => ord is .Greater || ord is .Equal,
+    }
+}
+
+priv fn pred_match(cell_val: Value, op: CmpOp, lit: Value) -> bool {
+    match cell_val {
+        .Null => false,
+        .Int(n) => match lit {
+            .Int(m) => cmp_int(n, op, m),
+            _ => false,
+        },
+        .Text(s) => match lit {
+            .Text(t) => cmp_text(s, t, op),
+            _ => false,
+        },
+    }
+}
+
+priv fn row_matches(row: Vec<Value>, preds: Vec<Pred>, pred_idx: Vec<u64>) -> bool {
+    let i: u64 = 0
+    while i < preds.len() {
+        if !pred_match(row[pred_idx[i]], preds[i].op, preds[i].value) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList, preds: Vec<Pred>, schema: Vec<TableInfo>) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(schema, table)?
+    let root = schema[ti].root
+    let all_cols: Vec<Column> = schema[ti].cols.clone()
+    let out_names: Vec<str> = []
+    let out_idx: Vec<u64> = []
+    match sel {
+        .All => {
+            let i: u64 = 0
+            while i < all_cols.len() {
+                out_names.push(all_cols[i].name.clone())
+                out_idx.push(i)
+                i += 1
+            }
+        },
+        .Names(names) => {
+            for n in names {
+                let ci = column_index(all_cols, n)?
+                out_names.push(n.clone())
+                out_idx.push(ci)
+            }
+        },
+    }
+    let pred_idx: Vec<u64> = []
+    for pr in preds {
+        let pi = column_index(all_cols, pr.col)?
+        pred_idx.push(pi)
+    }
+    let rows: Vec<Vec<Value>> = []
+    let cur: u64 = root
+    let done = false
+    while !done {
+        let pv = tx.read(e, cur)?
+        let page = std.bytes.Bytes.from_vec(move pv)
+        let count = page_cell_count(page)
+        let ci: u64 = 0
+        while ci < count {
+            let cell = page_cell(page, ci)?
+            let row = decode_row(cell)?
+            if row.len() != all_cols.len() { fail Error.Corrupt }
+            if row_matches(row, preds, pred_idx) {
+                let out_row: Vec<Value> = []
+                let j: u64 = 0
+                while j < out_idx.len() {
+                    out_row.push(row[out_idx[j]].clone())
+                    j += 1
+                }
+                rows.push(out_row)
+            }
+            ci += 1
+        }
+        let next = page_next(page)
+        if next == NONE_PAGE {
+            done = true
+        } else {
+            cur = next
+        }
+    }
+    .Rows { columns: out_names, rows }
+}
