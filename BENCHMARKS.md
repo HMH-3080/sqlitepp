@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **78 tests passing**. All benchmark databases are temporary and
+findings**, **79 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -42,6 +42,8 @@ removed before/after phases.
 
 # Realistic read-modify-write app test (think time inside transaction):
 /tmp/sqlpp --bench-app 8 50 2000
+/tmp/sqlpp --bench-profile 1 500
+/tmp/sqlpp --bench-profile 16 300
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 
 # Compare the same short multi-writer phases against SQLite3 WAL
@@ -345,7 +347,61 @@ sample; SQLite3 `BEGIN IMMEDIATE` best practice vs optimistic snapshot
 transaction; row count per worker=1 with shared leaf; forked Python startup vs
 CLI exec; not measuring RSS or disk I/O.
 
-## 6. SQLite3 WAL comparison
+## 6. Shared commit-path profiling (`--bench-profile`)
+
+Command: `sqlpp --bench-profile [WORKERS] [TXNS]` (defaults 16 / 200). It runs
+the `disjoint` explicit-update workload and times, per attempt, the three Db API
+layers inside each worker:
+
+- `begin_tx`: `Db.begin_tx(.Snapshot)` (shared lock + WAL refresh + snapshot slot)
+- `exec_prepared`: `SqlTx.exec_prepared` (AST bind + SQL UPDATE execution)
+- `commit_tx`: `Db.commit_tx` (shared lock wait + refresh/validate + WAL append/sync + publish)
+
+Parent output also reports total wall time/tx/s. Fresh observed runs:
+
+```text
+=== 1 worker × 500 tx ===
+bench_profile: workers=1 txns=500 committed=500 conflicts=0 attempts=500 in 10958 us (45627 tx/s)
+  begin_tx: avg=4 us (23%)
+  exec_prepared: avg=5 us (27%)
+  commit_tx: avg=9 us (48%)
+=== 4 workers × 300 tx ===
+bench_profile: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 28797 us (41670 tx/s)
+  begin_tx: avg=7 us (8%)
+  exec_prepared: avg=5 us (6%)
+  commit_tx: avg=72 us (84%)
+=== 8 workers × 300 tx ===
+bench_profile: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 85139 us (28188 tx/s)
+  begin_tx: avg=15 us (5%)
+  exec_prepared: avg=8 us (2%)
+  commit_tx: avg=248 us (91%)
+=== 16 workers × 300 tx ===
+bench_profile: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 280270 us (17126 tx/s)
+  begin_tx: avg=88 us (9%)
+  exec_prepared: avg=12 us (1%)
+  commit_tx: avg=802 us (88%)
+```
+
+| Workers | tx/s (parent) | begin_tx avg | exec_prepared avg | commit_tx avg |
+|---:|---:|---:|---:|---:|
+| 1 | 45,627 | 4 µs (23%) | 5 µs (27%) | 9 µs (48%) |
+| 4 | 41,670 | 7 µs (8%) | 5 µs (6%) | 72 µs (84%) |
+| 8 | 28,188 | 15 µs (5%) | 8 µs (2%) | 248 µs (91%) |
+| 16 | 17,126 | 88 µs (9%) | 12 µs (1%) | 802 µs (88%) |
+
+Interpretation:
+- At one worker the transaction path is short and balanced: commit ~48%,
+  begin ~23%, prepared SQL execution ~27%.
+- Adding workers leaves `exec_prepared` tiny (1–6%) while `commit_tx` grows
+  from 9 µs to **802 µs** (88–91% of transaction time), mostly waiting on the
+  shared `<path>-lock` + refresh/serialize path. `begin_tx` also grows (4→88 µs)
+  from the same lock contention.
+- This confirms the lock-free/shared-directory rewrite should target
+  **commit/begin synchronization** (WTX/WAL commit path), not SQL execution or
+  page-cache hit rate first. A file-syscall directory prototype was tried and
+  regressed; the next attempt needs an mmap/blocking-wait design.
+
+## 7. SQLite3 WAL comparison
 
 Harness: `examples/compare_sqlite3.py`. Same three phases, table names, seed
 rows and transaction counts against SQLite 3.53.4 via Python stdlib `sqlite3`;
@@ -444,7 +500,7 @@ The latest combined round raised Sqlite++ throughput ~39% on disjoint
 - Not measured: RSS/memory, WAL/main-file size, disk I/O bytes, concurrent
   reads, SQL feature coverage, crash safety during benchmark.
 
-## 7. Reproducing and extending
+## 8. Reproducing and extending
 
 ```sh
 blood check
@@ -458,6 +514,8 @@ blood build sqlpp.main -o /tmp/sqlpp
 /tmp/sqlpp --bench-scaling 300
 
 /tmp/sqlpp --bench-app 8 50 2000
+/tmp/sqlpp --bench-profile 1 500
+/tmp/sqlpp --bench-profile 16 300
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```

@@ -108,6 +108,7 @@ Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): p
 | `--bench-writers` | run cross-process `disjoint`/`ranges`/`hot` phases with explicit transactions, reporting committed/conflicts/attempts/tx/s |
 | `--bench-scaling` | run the `disjoint` phase at 1/2/4/8/16 workers (TXNS default 500) and print throughput + speedup vs 1 worker |
 | `--bench-app` | realistic per-worker read-modify-write app test: each process owns a row, SELECT → think_us sleep → UPDATE → COMMIT with exact lost-update verification |
+| `--bench-profile` | time begin_tx / exec_prepared / commit_tx per transaction on the disjoint workload (WORKERS default 16, TXNS default 200) |
 
 `--help` prints usage and the dot-command summary.
 
@@ -118,6 +119,7 @@ Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): p
 ./sqlpp --bench-writers 8 100      # 8 workers × 100 explicit transactions each
 ./sqlpp --bench-scaling 300        # 1/2/4/8/16-worker disjoint scaling sweep
 ./sqlpp --bench-app 8 50 2000      # realistic RMW app test (think time inside tx)
+./sqlpp --bench-profile 16 300    # begin/exec/commit breakdown per transaction
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```

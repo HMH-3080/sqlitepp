@@ -154,3 +154,22 @@ test "real app worker preserves per-row balance and reports latency stats" {
         }
     }
 }
+
+test "profile worker reports begin/exec/commit stats on a shared DB" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-profile-worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "prof.db")?
+        let db = Db.open_shared(path)?
+        let setup: Result<(), Error> = try {
+            let _ = db.exec("CREATE TABLE bench_mw_w1 (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)")?
+            let _ = db.exec("INSERT INTO bench_mw_w1 VALUES (1, 0)")?
+            .Ok(())
+        } catch { err => .Err(err) }
+        Db.close(move db)
+        match setup { .Ok(_) => {}, .Err(err) => fail err }
+
+        let line = profile_worker_main(path, 0, 2)?
+        assert line.contains("2 0 2 ")
+    }
+}
