@@ -1761,3 +1761,99 @@ test "SQL GROUP BY, HAVING and ORDER BY aggregates" {
         assert t_sql_fails(mut db, "SELECT COUNT(*) FROM sales ORDER BY region")?
     }
 }
+
+test "SQL INNER JOIN with aliases, qualified columns, multi-join and aggregates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-join")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, dept_id INTEGER)")?)?
+        t_changed(db.exec("CREATE TABLE depts (id INTEGER PRIMARY KEY, dname TEXT)")?)?
+        t_changed(db.exec("CREATE TABLE loc (dept_id INTEGER PRIMARY KEY, city TEXT)")?)?
+        t_changed(db.exec("CREATE TABLE emp (id INTEGER PRIMARY KEY, name TEXT, mgr INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (1, 'Alice', 10)")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (2, 'Bob', 20)")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (3, 'Cara', NULL)")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (4, 'Dan', 10)")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (5, 'Eve', 99)")?)?
+        t_changed(db.exec("INSERT INTO depts VALUES (10, 'Eng')")?)?
+        t_changed(db.exec("INSERT INTO depts VALUES (20, 'Sales')")?)?
+        t_changed(db.exec("INSERT INTO depts VALUES (30, 'Ops')")?)?
+        t_changed(db.exec("INSERT INTO loc VALUES (10, 'Cairo')")?)?
+        t_changed(db.exec("INSERT INTO loc VALUES (20, 'Alex')")?)?
+        t_changed(db.exec("INSERT INTO emp VALUES (1, 'Boss', NULL)")?)?
+        t_changed(db.exec("INSERT INTO emp VALUES (2, 'A', 1)")?)?
+        t_changed(db.exec("INSERT INTO emp VALUES (3, 'B', 1)")?)?
+
+        // Qualified columns, table aliases, INNER JOIN and reversed ON operands.
+        let (c1, r1) = t_rows(db.exec("SELECT users.name, depts.dname FROM users JOIN depts ON users.dept_id = depts.id ORDER BY users.id")?)?
+        assert c1.len() == 2 && c1[0] == "name" && c1[1] == "dname"
+        assert r1.len() == 3
+        assert t_is_text(r1[0][0], "Alice") && t_is_text(r1[0][1], "Eng")
+        assert t_is_text(r1[1][0], "Bob") && t_is_text(r1[1][1], "Sales")
+        assert t_is_text(r1[2][0], "Dan") && t_is_text(r1[2][1], "Eng")
+        let (c2, r2) = t_rows(db.exec("SELECT u.name AS who, d.dname AS team FROM users AS u INNER JOIN depts AS d ON u.dept_id = d.id ORDER BY u.name")?)?
+        assert c2.len() == 2 && c2[0] == "who" && c2[1] == "team"
+        assert r2.len() == 3
+        assert t_is_text(r2[0][0], "Alice") && t_is_text(r2[0][1], "Eng")
+        assert t_is_text(r2[1][0], "Bob") && t_is_text(r2[1][1], "Sales")
+        assert t_is_text(r2[2][0], "Dan") && t_is_text(r2[2][1], "Eng")
+        let (_, r3) = t_rows(db.exec("SELECT u.name FROM users u JOIN depts d ON d.id = u.dept_id WHERE u.id = 2")?)?
+        assert r3.len() == 1 && t_is_text(r3[0][0], "Bob")
+        // SELECT * expands all columns of both tables (duplicate names allowed).
+        let (c4, r4) = t_rows(db.exec("SELECT * FROM users JOIN depts ON users.dept_id = depts.id ORDER BY users.id")?)?
+        assert c4.len() == 5
+        assert c4[0] == "id" && c4[1] == "name" && c4[2] == "dept_id" && c4[3] == "id" && c4[4] == "dname"
+        assert r4.len() == 3
+        assert t_is_int(r4[0][0], 1) && t_is_text(r4[0][1], "Alice") && t_is_int(r4[0][2], 10)
+        assert t_is_int(r4[0][3], 10) && t_is_text(r4[0][4], "Eng")
+        assert t_is_int(r4[2][0], 4)
+        // WHERE expression over joined columns (LIKE/OR) and LIMIT.
+        let (_, r5) = t_rows(db.exec("SELECT u.name, d.dname FROM users u JOIN depts d ON u.dept_id = d.id WHERE u.name LIKE '%a%' OR d.dname = 'Sales' ORDER BY u.id")?)?
+        assert r5.len() == 3
+        assert t_is_text(r5[0][0], "Alice") && t_is_text(r5[1][0], "Bob") && t_is_text(r5[2][0], "Dan")
+        let (_, r6) = t_rows(db.exec("SELECT u.name FROM users u JOIN depts d ON u.dept_id = d.id ORDER BY u.name DESC LIMIT 2")?)?
+        assert r6.len() == 2 && t_is_text(r6[0][0], "Dan") && t_is_text(r6[1][0], "Bob")
+
+        // Self join and a two-join chain.
+        let (_, rself) = t_rows(db.exec("SELECT e.name AS emp_name, m.name AS mgr_name FROM emp AS e JOIN emp AS m ON e.mgr = m.id ORDER BY e.id")?)?
+        assert rself.len() == 2
+        assert t_is_text(rself[0][0], "A") && t_is_text(rself[0][1], "Boss")
+        assert t_is_text(rself[1][0], "B") && t_is_text(rself[1][1], "Boss")
+        let (_, rmj) = t_rows(db.exec("SELECT u.name, d.dname, l.city FROM users AS u JOIN depts AS d ON u.dept_id = d.id JOIN loc AS l ON d.id = l.dept_id WHERE u.dept_id = 10 ORDER BY u.id")?)?
+        assert rmj.len() == 2
+        assert t_is_text(rmj[0][0], "Alice") && t_is_text(rmj[0][1], "Eng") && t_is_text(rmj[0][2], "Cairo")
+        assert t_is_text(rmj[1][0], "Dan") && t_is_text(rmj[1][1], "Eng") && t_is_text(rmj[1][2], "Cairo")
+
+        // Aggregates/GROUP BY/HAVING/ORDER BY/DISTINCT over joined rows.
+        let (_, rga) = t_rows(db.exec("SELECT d.dname, COUNT(*) AS n FROM users u JOIN depts d ON u.dept_id = d.id GROUP BY d.dname ORDER BY n DESC, d.dname ASC")?)?
+        assert rga.len() == 2
+        assert t_is_text(rga[0][0], "Eng") && t_is_int(rga[0][1], 2)
+        assert t_is_text(rga[1][0], "Sales") && t_is_int(rga[1][1], 1)
+        let (_, rha) = t_rows(db.exec("SELECT d.dname, COUNT(*) AS n FROM users u JOIN depts d ON u.dept_id = d.id GROUP BY d.dname HAVING COUNT(*) > 1 ORDER BY d.dname")?)?
+        assert rha.len() == 1 && t_is_text(rha[0][0], "Eng") && t_is_int(rha[0][1], 2)
+        let (_, rd) = t_rows(db.exec("SELECT DISTINCT d.dname FROM users u JOIN depts d ON u.dept_id = d.id ORDER BY d.dname")?)?
+        assert rd.len() == 2 && t_is_text(rd[0][0], "Eng") && t_is_text(rd[1][0], "Sales")
+
+        // Qualified references also work on a single table (with or without alias).
+        let (_, rq1) = t_rows(db.exec("SELECT users.name FROM users WHERE users.id = 1")?)?
+        assert rq1.len() == 1 && t_is_text(rq1[0][0], "Alice")
+        let (_, rq2) = t_rows(db.exec("SELECT name FROM users AS u WHERE u.id = 4")?)?
+        assert rq2.len() == 1 && t_is_text(rq2[0][0], "Dan")
+        let (_, rq3) = t_rows(db.exec("SELECT u.name FROM users u ORDER BY u.id DESC LIMIT 1")?)?
+        assert rq3.len() == 1 && t_is_text(rq3[0][0], "Eve")
+
+        // Validation errors.
+        assert t_sql_fails(mut db, "SELECT id FROM users JOIN depts ON users.dept_id = depts.id")?
+        assert t_sql_fails(mut db, "SELECT x.name FROM users JOIN depts ON users.dept_id = depts.id")?
+        assert t_sql_fails(mut db, "SELECT users.name FROM users AS u JOIN depts AS d ON u.dept_id = d.id")?
+        assert t_sql_fails(mut db, "SELECT u.name FROM users u JOIN missing m ON u.id = m.id")?
+        assert t_sql_fails(mut db, "SELECT * FROM users JOIN depts ON users.dept_id = depts.nope")?
+        assert t_sql_fails(mut db, "SELECT * FROM users u JOIN depts u ON u.id = u.id")?
+        assert t_sql_fails(mut db, "SELECT * FROM users LEFT JOIN depts ON users.dept_id = depts.id")?
+        assert t_sql_fails(mut db, "SELECT * FROM users JOIN depts ON users.dept_id = 10")?
+    }
+}

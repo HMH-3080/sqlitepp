@@ -88,6 +88,17 @@ pub struct Where {
     pub root: Option<u64>
 }
 
+pub struct TableRef {
+    pub name: str
+    pub alias: str
+}
+
+pub struct JoinClause {
+    pub table: TableRef
+    pub left: str
+    pub right: str
+}
+
 pub enum Stmt {
     Create { table: str, cols: Vec<ColSpec> }
     CreateIndex { name: str, table: str, col: str, unique: bool }
@@ -98,7 +109,7 @@ pub enum Stmt {
     Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Value>> }
     Update { table: str, sets: Vec<Assignment>, cond: Where }
     Delete { table: str, cond: Where }
-    Select { table: str, cols: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64> }
+    Select { table: TableRef, joins: Vec<JoinClause>, cols: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64> }
     Vacuum
     Begin
     Commit
@@ -217,7 +228,7 @@ priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
             i += 2
             continue
         }
-        if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' || c == '<' || c == '>' || c == '-' {
+        if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' || c == '<' || c == '>' || c == '-' || c == '.' {
             let text: str = sql[i..i + 1].clone()
             toks.push(Token { kind: .Sym, text, num: 0 })
             i += 1
@@ -269,6 +280,20 @@ priv fn take_name(mut p: Parser) -> str fails { Error } {
     } else {
         fail Error.Sql { msg: "expected a name" }
     }
+}
+
+priv fn take_col_ref(mut p: Parser) -> str fails { Error } {
+    let first = take_name(mut p)?
+    if tok_is_sym(p, ".") {
+        p.pos += 1
+        let second = take_name(mut p)?
+        let out: str = ""
+        out.push(first)
+        out.push(".")
+        out.push(second)
+        return out
+    }
+    first
 }
 
 priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
@@ -526,7 +551,7 @@ priv fn parse_agg_call(mut p: Parser) -> AggCall fails { Error } {
         p.pos += 1
         star = true
     } else {
-        col = take_name(mut p)?
+        col = take_col_ref(mut p)?
     }
     expect_sym(mut p, ")")?
     if star && !(func is .Count) { fail Error.Sql { msg: "only COUNT accepts *" } }
@@ -602,7 +627,7 @@ priv fn parse_primary_expr(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails
         let value = parse_literal(mut p)?
         return push_expr(mut nodes, ExprNode.AggCmp { call, op, value })
     }
-    let col = take_name(mut p)?
+    let col = take_col_ref(mut p)?
     if tok_is_word(p, "IS") {
         p.pos += 1
         let not = false
@@ -719,13 +744,29 @@ priv fn parse_select_item(mut p: Parser) -> SelectItem fails { Error } {
         }
         return SelectItem.Aggregate { call, alias }
     }
-    let name = take_name(mut p)?
+    let name = take_col_ref(mut p)?
     let alias: Option<str> = .None
     if tok_is_word(p, "AS") {
         p.pos += 1
         alias = .Some(take_name(mut p)?)
     }
     SelectItem.Column { name, alias }
+}
+
+priv fn table_clause_word(word: str) -> bool {
+    ci_eq(word, "JOIN") || ci_eq(word, "INNER") || ci_eq(word, "LEFT") || ci_eq(word, "RIGHT") || ci_eq(word, "CROSS") || ci_eq(word, "WHERE") || ci_eq(word, "GROUP") || ci_eq(word, "HAVING") || ci_eq(word, "ORDER") || ci_eq(word, "LIMIT") || ci_eq(word, "OFFSET") || ci_eq(word, "ON")
+}
+
+priv fn parse_table_ref(mut p: Parser) -> TableRef fails { Error } {
+    let name = take_name(mut p)?
+    let alias: str = ""
+    if tok_is_word(p, "AS") {
+        p.pos += 1
+        alias = take_name(mut p)?
+    } else if p.toks[p.pos].kind is .Word && !table_clause_word(p.toks[p.pos].text) {
+        alias = take_name(mut p)?
+    }
+    TableRef { name, alias }
 }
 
 priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
@@ -752,7 +793,18 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
         SelectList.Items(items)
     }
     expect_word(mut p, "FROM")?
-    let table = take_name(mut p)?
+    let table = parse_table_ref(mut p)?
+    let joins: Vec<JoinClause> = []
+    while tok_is_word(p, "INNER") || tok_is_word(p, "JOIN") {
+        if tok_is_word(p, "INNER") { p.pos += 1 }
+        expect_word(mut p, "JOIN")?
+        let jt = parse_table_ref(mut p)?
+        expect_word(mut p, "ON")?
+        let left = take_col_ref(mut p)?
+        expect_sym(mut p, "=")?
+        let right = take_col_ref(mut p)?
+        joins.push(JoinClause { table: jt, left, right })
+    }
     let cond = parse_where(mut p)?
     let group_by: Vec<str> = []
     if tok_is_word(p, "GROUP") {
@@ -760,7 +812,7 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
         expect_word(mut p, "BY")?
         let more = true
         while more {
-            group_by.push(take_name(mut p)?)
+            group_by.push(take_col_ref(mut p)?)
             if tok_is_sym(p, ",") {
                 p.pos += 1
             } else {
@@ -778,7 +830,7 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
             let key: OrderKey = if is_agg_start(p) {
                 OrderKey.Aggregate { call: parse_agg_call(mut p)? }
             } else {
-                OrderKey.Column { name: take_name(mut p)? }
+                OrderKey.Column { name: take_col_ref(mut p)? }
             }
             let desc = false
             if tok_is_word(p, "ASC") {
@@ -805,5 +857,5 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
             offset = .Some(parse_count(mut p)?)
         }
     }
-    Stmt.Select { table, cols, distinct, cond, group_by, having, order_by, limit, offset }
+    Stmt.Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset }
 }

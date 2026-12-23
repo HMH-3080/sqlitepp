@@ -722,7 +722,7 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
                 .Insert { table, cols, rows } => exec_insert(e, mut tx, table, cols, rows, mut catalog)?,
                 .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog)?,
                 .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog)?,
-                .Select { table, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
+                .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
                 .Vacuum => exec_vacuum(e, mut tx)?,
                 .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
                 .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
@@ -2270,21 +2270,211 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
     .Changed { affected: 0 }
 }
 
-priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
-    let ti = table_index(catalog.tables, table)?
-    let all_cols: Vec<Column> = catalog.tables[ti].cols.clone()
+priv struct JoinSource {
+    qualifier: str
+    start: u64
+    ncols: u64
+}
+
+priv struct ColumnScope {
+    cols: Vec<Column>
+    joined: bool
+    sources: Vec<JoinSource>
+}
+
+priv struct ScopeBuild {
+    scope: ColumnScope
+    base_ti: u64
+}
+
+priv fn build_scope(catalog: Catalog, table: TableRef, joins: Vec<JoinClause>) -> ScopeBuild fails { Error } {
+    let base_ti = table_index(catalog.tables, table.name)?
+    let cols: Vec<Column> = []
+    let sources: Vec<JoinSource> = []
+    let base_cols = catalog.tables[base_ti].cols
+    let base_n = base_cols.len()
+    let bi: u64 = 0
+    while bi < base_n {
+        cols.push(base_cols[bi].clone())
+        bi += 1
+    }
+    let base_q: str = if table.alias.len() > 0 { table.alias.clone() } else { catalog.tables[base_ti].name.clone() }
+    sources.push(JoinSource { qualifier: base_q, start: 0, ncols: base_n })
+    let ji: u64 = 0
+    while ji < joins.len() {
+        let jti = table_index(catalog.tables, joins[ji].table.name)?
+        let jcols = catalog.tables[jti].cols
+        let jn = jcols.len()
+        let start = cols.len()
+        let jc: u64 = 0
+        while jc < jn {
+            cols.push(jcols[jc].clone())
+            jc += 1
+        }
+        let jq: str = if joins[ji].table.alias.len() > 0 { joins[ji].table.alias.clone() } else { catalog.tables[jti].name.clone() }
+        let si: u64 = 0
+        while si < sources.len() {
+            if sources[si].qualifier == jq { fail Error.Sql { msg: "duplicate table alias/name: $jq" } }
+            si += 1
+        }
+        sources.push(JoinSource { qualifier: jq, start, ncols: jn })
+        ji += 1
+    }
+    ScopeBuild { scope: ColumnScope { cols, joined: joins.len() > 0, sources }, base_ti }
+}
+
+priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
+    let parts = name.split(".")
+    if parts.len() == 2 {
+        let qual = parts[0]
+        let cname = parts[1]
+        let si: u64 = 0
+        while si < scope.sources.len() {
+            if scope.sources[si].qualifier == qual {
+                let start = scope.sources[si].start
+                let n = scope.sources[si].ncols
+                let j: u64 = 0
+                while j < n {
+                    if scope.cols[start + j].name == cname { return start + j }
+                    j += 1
+                }
+                fail Error.Sql { msg: "no such column: $name" }
+            }
+            si += 1
+        }
+        fail Error.Sql { msg: "no such table name/alias: $qual" }
+    }
+    if parts.len() != 1 { fail Error.Sql { msg: "invalid column reference: $name" } }
+    let cname = parts[0]
+    let found = false
+    let found_idx: u64 = 0
+    let si: u64 = 0
+    while si < scope.sources.len() {
+        let start = scope.sources[si].start
+        let n = scope.sources[si].ncols
+        let j: u64 = 0
+        while j < n {
+            if scope.cols[start + j].name == cname {
+                if found { fail Error.Sql { msg: "ambiguous column: $cname" } }
+                found = true
+                found_idx = start + j
+            }
+            j += 1
+        }
+        si += 1
+    }
+    if !found { fail Error.Sql { msg: "no such column: $cname" } }
+    found_idx
+}
+
+priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
+    let parts = name.split(".")
+    if parts.len() == 2 {
+        let qual = parts[0]
+        let cname = parts[1]
+        let si: u64 = 0
+        while si < scope.sources.len() {
+            if scope.sources[si].qualifier == qual {
+                let start = scope.sources[si].start
+                let n = scope.sources[si].ncols
+                let j: u64 = 0
+                while j < n {
+                    if scope.cols[start + j].name == cname { return .Some(start + j) }
+                    j += 1
+                }
+                return .None
+            }
+            si += 1
+        }
+        return .None
+    }
+    if parts.len() != 1 { return .None }
+    let cname = parts[0]
+    let found = false
+    let idx: u64 = 0
+    let si: u64 = 0
+    while si < scope.sources.len() {
+        let start = scope.sources[si].start
+        let n = scope.sources[si].ncols
+        let j: u64 = 0
+        while j < n {
+            if scope.cols[start + j].name == cname {
+                if found { return .None }
+                found = true
+                idx = start + j
+            }
+            j += 1
+        }
+        si += 1
+    }
+    if found { .Some(idx) } else { .None }
+}
+
+priv fn base_col_name(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() == 2 { parts[1].clone() } else { name.clone() }
+}
+
+priv fn resolve_where_cols_scope(scope: ColumnScope, cond: Where) -> Vec<u64> fails { Error } {
+    let col_map: Vec<u64> = []
+    let i: u64 = 0
+    while i < cond.nodes.len() {
+        match cond.nodes[i] {
+            .Pred { col, op: _, value: _ } => col_map.push(scope_col_index(scope, col)?),
+            .AggCmp { call, op: _, value: _ } => {
+                if call.star {
+                    col_map.push(0)
+                } else {
+                    col_map.push(scope_col_index(scope, call.col)?)
+                }
+            },
+            .IsNull { col, not: _ } => col_map.push(scope_col_index(scope, col)?),
+            .In { col, values: _, not: _ } => col_map.push(scope_col_index(scope, col)?),
+            .Between { col, low: _, high: _, not: _ } => col_map.push(scope_col_index(scope, col)?),
+            .Like { col, pattern: _, not: _ } => col_map.push(scope_col_index(scope, col)?),
+            _ => col_map.push(0),
+        }
+        i += 1
+    }
+    col_map
+}
+
+priv fn resolve_pred_cols_scope(scope: ColumnScope, preds: Vec<Pred>) -> Vec<u64> fails { Error } {
+    let pred_idx: Vec<u64> = []
+    for pr in preds {
+        pred_idx.push(scope_col_index(scope, pr.col)?)
+    }
+    pred_idx
+}
+
+priv fn join_cells_equal(row: Vec<Value>, jrow: Vec<Value>, li: u64, ri: u64) -> bool {
+    let l_is_row = li < row.len()
+    let r_is_row = ri < row.len()
+    if l_is_row {
+        if r_is_row { return same_col_value(row[li], row[ri]) }
+        let jri = ri - row.len()
+        if jri >= jrow.len() { return false }
+        return same_col_value(row[li], jrow[jri])
+    }
+    let lji = li - row.len()
+    if lji >= jrow.len() { return false }
+    if r_is_row { return same_col_value(jrow[lji], row[ri]) }
+    let rji = ri - row.len()
+    if rji >= jrow.len() { return false }
+    same_col_value(jrow[lji], jrow[rji])
+}
+
+priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let built = build_scope(catalog, table, joins)?
+    let base_ti = built.base_ti
+    let scope = built.scope
+    let all_cols: Vec<Column> = scope.cols.clone()
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let star_select = false
     let raw_items: Vec<SelectItem> = match move sel {
         .All => {
             star_select = true
-            let items: Vec<SelectItem> = []
-            let i: u64 = 0
-            while i < all_cols.len() {
-                items.push(SelectItem.Column { name: all_cols[i].name.clone(), alias: .None })
-                i += 1
-            }
-            items
+            []
         },
         .Items(items) => items,
     }
@@ -2310,22 +2500,30 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, move sel: Selec
     let group_idx: Vec<u64> = []
     let gb: u64 = 0
     while gb < group_by.len() {
-        group_idx.push(column_index(all_cols, group_by[gb])?)
+        group_idx.push(scope_col_index(scope, group_by[gb])?)
         gb += 1
     }
 
     let out_names: Vec<str> = []
     let projections: Vec<ProjItem> = []
+    if star_select {
+        let i: u64 = 0
+        while i < all_cols.len() {
+            out_names.push(all_cols[i].name.clone())
+            projections.push(ProjItem.Col { idx: i })
+            i += 1
+        }
+    } else {
     for item in move raw_items {
         match item {
             .Column { name, alias } => {
-                let ci = column_index(all_cols, name)?
+                let ci = scope_col_index(scope, name)?
                 if aggregate_query && !group_idx.contains(ci) {
                     fail Error.Sql { msg: "column ${all_cols[ci].name} must appear in GROUP BY or be used in an aggregate" }
                 }
                 let oname: str = match alias {
                     .Some(a) => a,
-                    .None => all_cols[ci].name.clone(),
+                    .None => base_col_name(name),
                 }
                 out_names.push(oname)
                 projections.push(ProjItem.Col { idx: ci })
@@ -2333,7 +2531,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, move sel: Selec
             .Aggregate { call, alias } => {
                 let ci: u64 = 0
                 if !call.star {
-                    let c = column_index(all_cols, call.col)?
+                    let c = scope_col_index(scope, call.col)?
                     ci = c
                     match call.func {
                         .Sum => {
@@ -2358,8 +2556,9 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, move sel: Selec
             },
         }
     }
+    }
 
-    let having_col_map = resolve_where_cols(all_cols, having)?
+    let having_col_map = resolve_where_cols_scope(scope, having)?
     let hi: u64 = 0
     while hi < having.nodes.len() {
         match having.nodes[hi] {
@@ -2391,17 +2590,73 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, move sel: Selec
         hi += 1
     }
 
-    let preds = conjunct_preds(cond)
-    let pred_idx = resolve_pred_cols(all_cols, preds)?
-    let col_map = resolve_where_cols(all_cols, cond)?
-    let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
+    let col_map = resolve_where_cols_scope(scope, cond)?
     let matched: Vec<Vec<Value>> = []
-    for ent in move candidates {
-        let cell = std.bytes.Bytes.from_vec(move ent.value)
-        let row = decode_row(cell)?
-        if row.len() != all_cols.len() { fail Error.Corrupt }
-        if row_matches_where(row, cond, col_map) {
-            matched.push(row)
+    if !scope.joined {
+        let preds = conjunct_preds(cond)
+        let pred_idx = resolve_pred_cols_scope(scope, preds)?
+        let candidates = candidate_entries(e, mut tx, catalog, base_ti, preds, pred_idx)?
+        for ent in move candidates {
+            let cell = std.bytes.Bytes.from_vec(move ent.value)
+            let row = decode_row(cell)?
+            if row.len() != all_cols.len() { fail Error.Corrupt }
+            if row_matches_where(row, cond, col_map) {
+                matched.push(row)
+            }
+        }
+    } else {
+        let base_root = catalog.tables[base_ti].root
+        let base_ncols = catalog.tables[base_ti].cols.len()
+        let base_entries = btree_collect(e, mut tx, base_root)?
+        let cur_rows: Vec<Vec<Value>> = []
+        for ent in move base_entries {
+            let cell = std.bytes.Bytes.from_vec(move ent.value)
+            let row = decode_row(cell)?
+            if row.len() != base_ncols { fail Error.Corrupt }
+            cur_rows.push(row)
+        }
+        let ji: u64 = 0
+        while ji < joins.len() {
+            let jti = table_index(catalog.tables, joins[ji].table.name)?
+            let jroot = catalog.tables[jti].root
+            let jncols = catalog.tables[jti].cols.len()
+            let jentries = btree_collect(e, mut tx, jroot)?
+            let jrows: Vec<Vec<Value>> = []
+            for ent in move jentries {
+                let cell = std.bytes.Bytes.from_vec(move ent.value)
+                let row = decode_row(cell)?
+                if row.len() != jncols { fail Error.Corrupt }
+                jrows.push(row)
+            }
+            let left_idx = scope_col_index(scope, joins[ji].left)?
+            let right_idx = scope_col_index(scope, joins[ji].right)?
+            let next_rows: Vec<Vec<Value>> = []
+            let old_rows = cur_rows
+            for row in move old_rows {
+                for jr in jrows {
+                    if join_cells_equal(row, jr, left_idx, right_idx) {
+                        let ext: Vec<Value> = []
+                        let a: u64 = 0
+                        while a < row.len() {
+                            ext.push(row[a].clone())
+                            a += 1
+                        }
+                        let b: u64 = 0
+                        while b < jr.len() {
+                            ext.push(jr[b].clone())
+                            b += 1
+                        }
+                        next_rows.push(ext)
+                    }
+                }
+            }
+            cur_rows = next_rows
+            ji += 1
+        }
+        for row in move cur_rows {
+            if row_matches_where(row, cond, col_map) {
+                matched.push(row)
+            }
         }
     }
 
@@ -2414,7 +2669,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, move sel: Selec
             let order_col: u64 = 0
             match order_by[ot].key {
                 .Column { name } => {
-                    match column_index_opt(all_cols, name) {
+                    match scope_col_opt(scope, name) {
                         .Some(ci) => {
                             order_col = ci
                             found = true
@@ -2557,19 +2812,24 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, move sel: Selec
                         k += 1
                     }
                     if !found {
-                        let k2: u64 = 0
-                        while k2 < projections.len() {
-                            match projections[k2] {
-                                .Col { idx } => {
-                                    if all_cols[idx].name == name {
-                                        result_col = k2
-                                        found = true
-                                        break
+                        match scope_col_opt(scope, name) {
+                            .Some(ci) => {
+                                let k2: u64 = 0
+                                while k2 < projections.len() {
+                                    match projections[k2] {
+                                        .Col { idx } => {
+                                            if idx == ci {
+                                                result_col = k2
+                                                found = true
+                                                break
+                                            }
+                                        },
+                                        .Agg { call: _, ci: _ } => {},
                                     }
-                                },
-                                .Agg { call: _, ci: _ } => {},
-                            }
-                            k2 += 1
+                                    k2 += 1
+                                }
+                            },
+                            .None => {},
                         }
                     }
                 },
