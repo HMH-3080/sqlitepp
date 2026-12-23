@@ -77,6 +77,17 @@ pub fn Db.checkpoint(mut db: Db) -> CheckpointOutcome needs { std.sys.Fs, ShmLoc
     Engine.checkpoint(mut db.engine)?
 }
 
+/// Changes the per-engine shared lane quota in bytes (0 disables automatic
+/// checkpoints on the next shared write).
+pub fn Db.set_lane_quota(mut db: Db, bytes: u64) {
+    Engine.set_lane_quota(mut db.engine, bytes)
+}
+
+/// Bytes staged in this connection's lane file since its last checkpoint.
+pub fn Db.lane_bytes(db: Db) -> u64 {
+    Engine.lane_bytes(db.engine)
+}
+
 /// Result of executing a CLI dot command (`Db.dot_command`).
 pub enum DotResult {
     Output { text: str }

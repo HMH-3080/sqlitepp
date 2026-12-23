@@ -1,0 +1,739 @@
+/// Stateful C ABI: opaque connection/statement handles, bind/step/columns,
+/// explicit transactions, error reporting, checkpoint/backup and config.
+/// Build with:
+///   blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o libsqlpp.so
+namespace sqlpp
+
+@export("SQLPP_OPEN_EXCLUSIVE")
+pub const CSQL_FLAG_EXCLUSIVE: u32 = 0
+@export("SQLPP_OPEN_SHARED")
+pub const CSQL_FLAG_SHARED: u32 = 1
+
+@export("SQLPP_OK")
+pub const CSQL_OK: i32 = 0
+@export("SQLPP_ROW")
+pub const CSQL_ROW: i32 = 100
+@export("SQLPP_DONE")
+pub const CSQL_DONE: i32 = 101
+@export("SQLPP_SQL")
+pub const CSQL_SQL: i32 = -1
+@export("SQLPP_BUSY")
+pub const CSQL_BUSY: i32 = -5
+@export("SQLPP_CONFLICT")
+pub const CSQL_CONFLICT: i32 = -6
+@export("SQLPP_IO")
+pub const CSQL_IO: i32 = -10
+@export("SQLPP_CORRUPT")
+pub const CSQL_CORRUPT: i32 = -11
+@export("SQLPP_NOTFOUND")
+pub const CSQL_NOTFOUND: i32 = -12
+@export("SQLPP_STALE")
+pub const CSQL_STALE: i32 = -13
+@export("SQLPP_BADPAGE")
+pub const CSQL_BADPAGE: i32 = -14
+@export("SQLPP_MISUSE")
+pub const CSQL_MISUSE: i32 = -21
+@export("SQLPP_RANGE")
+pub const CSQL_RANGE: i32 = -25
+@export("SQLPP_UNSUPPORTED")
+pub const CSQL_UNSUPPORTED: i32 = -1001
+
+@export("SQLPP_INTEGER")
+pub const CSQL_INTEGER: i32 = 1
+@export("SQLPP_REAL")
+pub const CSQL_REAL: i32 = 2
+@export("SQLPP_TEXT")
+pub const CSQL_TEXT: i32 = 3
+@export("SQLPP_BLOB")
+pub const CSQL_BLOB: i32 = 4
+@export("SQLPP_NULL")
+pub const CSQL_NULL: i32 = 5
+
+priv struct CConn {
+    priv db: Db
+    priv last_code: i32
+    priv last_msg: str
+    priv changes: u64
+}
+
+priv struct CStmt {
+    priv parent: u64
+    priv prep: Prepared
+    priv params: Vec<Value>
+    priv columns: Vec<str>
+    priv rows: Vec<Vec<Value>>
+    priv row_idx: u64
+    priv has_result: bool
+    priv done: bool
+    priv last_code: i32
+    priv last_msg: str
+}
+
+priv const CCONN_KEY: std.hot.BoxKey<Vec<CConn>> = std.hot.box_key<Vec<CConn>>()
+priv const CSTMT_KEY: std.hot.BoxKey<Vec<CStmt>> = std.hot.box_key<Vec<CStmt>>()
+
+priv struct ConnClaim {
+    priv lease: std.hot.BoxLease<Vec<CConn>>
+    priv data: Vec<CConn>
+}
+
+priv struct StmtClaim {
+    priv lease: std.hot.BoxLease<Vec<CStmt>>
+    priv data: Vec<CStmt>
+}
+
+@export("sqlpp_abi_version")
+pub fn c_abi_version() -> u32 { 1 }
+
+priv fn map_error(err: Error) -> i32 {
+    match err {
+        Error.Io => CSQL_IO,
+        Error.Corrupt => CSQL_CORRUPT,
+        Error.NotFound => CSQL_NOTFOUND,
+        Error.StaleSnapshot => CSQL_STALE,
+        Error.BadPageSize => CSQL_BADPAGE,
+        Error.Sql { msg } => if msg.contains("conflict") { CSQL_CONFLICT } else { CSQL_SQL },
+    }
+}
+
+priv fn bytes_to_strish(b: [u8]) -> Result<str, i32> {
+    let res: Result<str, std.Malformed> = try {
+        .Ok(std.bytes.to_str(b)?)
+    } catch { err => .Err(err) }
+    match res {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err(CSQL_MISUSE),
+    }
+}
+
+priv fn copy_bytes_out(text: [u8], mut out: [u8]) -> i64 {
+    let need = text.len
+    if need > out.len {
+        if need > 9_000_000_000i64.to_u64() { return -1 }
+        return -(need.to_i64() + 2)
+    }
+    let j: u64 = 0
+    while j < need {
+        out[j] = text[j]
+        j += 1
+    }
+    need.to_i64()
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn claim_conn(handle: u64) -> Result<ConnClaim, i32> {
+    let ticket = match std.hot.try_box_ticket<Vec<CConn>>(handle, CCONN_KEY) {
+        .Busy => return .Err(CSQL_BUSY),
+        .Invalid => return .Err(CSQL_MISUSE),
+        .Claimed(t) => move t,
+    }
+    let (lease, data) = std.hot.box_open(move ticket)
+    .Ok(ConnClaim { lease, data })
+}
+
+priv fn put_conn(move c: ConnClaim) {
+    let ConnClaim { lease, data } = move c
+    std.hot.box_restore(move lease, move data)
+}
+
+priv fn claim_stmt(handle: u64) -> Result<StmtClaim, i32> {
+    let ticket = match std.hot.try_box_ticket<Vec<CStmt>>(handle, CSTMT_KEY) {
+        .Busy => return .Err(CSQL_BUSY),
+        .Invalid => return .Err(CSQL_MISUSE),
+        .Claimed(t) => move t,
+    }
+    let (lease, data) = std.hot.box_open(move ticket)
+    .Ok(StmtClaim { lease, data })
+}
+
+priv fn put_stmt(move s: StmtClaim) {
+    let StmtClaim { lease, data } = move s
+    std.hot.box_restore(move lease, move data)
+}
+
+priv fn set_conn_error(mut c: CConn, code: i32, msg: str) {
+    c.last_code = code
+    c.last_msg = msg.clone()
+}
+
+priv fn set_stmt_error(mut s: CStmt, code: i32, msg: str) {
+    s.last_code = code
+    s.last_msg = msg.clone()
+}
+
+priv fn close_conn_slots(move slots: Vec<CConn>) needs { std.sys.Fs, ShmLockSys } {
+    for c in move slots {
+        let CConn { db, .. } = move c
+        Db.close(move db)
+    }
+}
+
+priv fn drop_stmt_slots(move slots: Vec<CStmt>) {
+    for s in move slots {
+        let CStmt { parent: _, prep: _, params: _, columns: _, rows: _, row_idx: _, has_result: _, done: _, last_code: _, last_msg: _ } = move s
+    }
+}
+
+priv fn open_impl(path: str, flags: u32, mut conn: u64) -> i32 needs { std.sys.Fs, ShmLockSys } {
+    conn = 0
+    let opened: Result<Db, Error> = if (flags & 1) != 0 {
+        try { .Ok(Db.open_shared(path)?) } catch { err => .Err(err) }
+    } else {
+        try { .Ok(Db.open(path)?) } catch { err => .Err(err) }
+    }
+    let db = match opened { .Ok(d) => d, .Err(err) => return map_error(err) }
+    let slot = Vec.new_linear<CConn>()
+    slot.push_linear(CConn { db, last_code: 0, last_msg: "", changes: 0 })
+    match std.hot.try_box_new_shared_with_key(move slot, CCONN_KEY) {
+        .Ok(id) => { conn = id; CSQL_OK },
+        .Err(lost) => {
+            close_conn_slots(move lost)
+            CSQL_IO
+        },
+    }
+}
+
+@export("sqlpp_open")
+pub fn c_open(path: [u8], flags: u32, mut conn: u64) -> i32 {
+    conn = 0
+    let p = match bytes_to_strish(path) { .Ok(p) => p, .Err(code) => return code }
+    provide { std.sys.SystemFs, ShmLockSys } { open_impl(p, flags, mut conn) }
+}
+
+@export("sqlpp_close")
+pub fn c_close(conn: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        let ConnClaim { lease, data } = move c
+        let _ = std.hot.box_retire(move lease)
+        close_conn_slots(move data)
+        CSQL_OK
+    }
+}
+
+priv fn exec_impl(mut conn: CConn, sql_str: str) -> i32 needs { std.sys.Fs, ShmLockSys } {
+    let res: Result<u64, Error> = try {
+        let outs = Db.exec_script(mut conn.db, sql_str)?
+        let total: u64 = 0
+        let i: u64 = 0
+        while i < outs.len() {
+            match outs[i] {
+                .Changed { affected } => total += affected,
+                .Rows { .. } => {},
+            }
+            i += 1
+        }
+        .Ok(total)
+    } catch { err => .Err(err) }
+    match res {
+        .Ok(total) => {
+            conn.changes = total
+            conn.last_code = CSQL_OK
+            conn.last_msg = ""
+            CSQL_OK
+        },
+        .Err(err) => {
+            let code = map_error(err)
+            conn.last_code = code
+            conn.last_msg = Error.message(err)
+            code
+        },
+    }
+}
+
+@export("sqlpp_exec")
+pub fn c_exec(conn: u64, sql: [u8]) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let sql_str = match bytes_to_strish(sql) { .Ok(s) => s, .Err(code) => return code }
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        let code = exec_impl(mut c.data[0], sql_str)
+        put_conn(move c)
+        code
+    }
+}
+
+priv fn prepare_impl(mut conn: CConn, conn_handle: u64, sql_str: str, mut out: u64) -> i32 {
+    out = 0
+    let parsed: Result<Prepared, Error> = try {
+        .Ok(prepare_sql(sql_str)?)
+    } catch { err => .Err(err) }
+    let prep = match parsed {
+        .Ok(p) => p,
+        .Err(err) => {
+            let code = map_error(err)
+            set_conn_error(mut conn, code, Error.message(err))
+            return code
+        },
+    }
+    let n = Prepared.param_count(prep)
+    let params: Vec<Value> = []
+    let i: u64 = 0
+    while i < n {
+        params.push(Value.Null)
+        i += 1
+    }
+    let slot = Vec.new_linear<CStmt>()
+    slot.push_linear(CStmt {
+        parent: conn_handle,
+        prep,
+        params,
+        columns: [],
+        rows: [],
+        row_idx: 0,
+        has_result: false,
+        done: false,
+        last_code: 0,
+        last_msg: "",
+    })
+    match std.hot.try_box_new_shared_with_key(move slot, CSTMT_KEY) {
+        .Ok(id) => {
+            out = id
+            conn.last_code = CSQL_OK
+            conn.last_msg = ""
+            CSQL_OK
+        },
+        .Err(lost) => {
+            drop_stmt_slots(move lost)
+            CSQL_IO
+        },
+    }
+}
+
+@export("sqlpp_prepare")
+pub fn c_prepare(conn: u64, sql: [u8], mut stmt: u64) -> i32 {
+    stmt = 0
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let sql_str = match bytes_to_strish(sql) { .Ok(s) => s, .Err(code) => return code }
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        let code = prepare_impl(mut c.data[0], conn, sql_str, mut stmt)
+        put_conn(move c)
+        code
+    }
+}
+
+@export("sqlpp_stmt_close")
+pub fn c_stmt_close(stmt: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+        let StmtClaim { lease, data } = move s
+        let _ = std.hot.box_retire(move lease)
+        drop_stmt_slots(move data)
+        CSQL_OK
+    }
+}
+
+priv fn set_param(mut st: CStmt, idx: u32, v: Value) -> i32 {
+    if idx == 0 || idx.to_u64() > st.params.len() { return CSQL_RANGE }
+    let pos = idx.to_u64() - 1
+    st.params[pos] = v.clone()
+    st.last_code = CSQL_OK
+    st.last_msg = ""
+    CSQL_OK
+}
+
+@export("sqlpp_bind_i64")
+pub fn c_bind_i64(stmt: u64, idx: u32, val: i64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+        let code = set_param(mut s.data[0], idx, Value.Int(val))
+        put_stmt(move s)
+        code
+    }
+}
+
+@export("sqlpp_bind_text")
+pub fn c_bind_text(stmt: u64, idx: u32, text: [u8]) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let t = match bytes_to_strish(text) { .Ok(s) => s, .Err(code) => return code }
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+        let code = set_param(mut s.data[0], idx, Value.Text(t))
+        put_stmt(move s)
+        code
+    }
+}
+
+@export("sqlpp_bind_null")
+pub fn c_bind_null(stmt: u64, idx: u32) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+        let code = set_param(mut s.data[0], idx, Value.Null)
+        put_stmt(move s)
+        code
+    }
+}
+
+@export("sqlpp_bind_real")
+pub fn c_bind_real(stmt: u64, idx: u32, val: f64) -> i32 {
+    let _ = stmt
+    let _ = idx
+    let _ = val
+    CSQL_UNSUPPORTED
+}
+
+@export("sqlpp_bind_blob")
+pub fn c_bind_blob(stmt: u64, idx: u32, data: [u8]) -> i32 {
+    let _ = stmt
+    let _ = idx
+    let _ = data
+    CSQL_UNSUPPORTED
+}
+
+@export("sqlpp_bind_count")
+pub fn c_bind_count(stmt: u64) -> u32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return 0 }
+        let n = s.data[0].params.len().to_u32()
+        put_stmt(move s)
+        n
+    }
+}
+
+@export("sqlpp_reset")
+pub fn c_reset(stmt: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+        s.data[0].columns = []
+        s.data[0].rows = []
+        s.data[0].row_idx = 0
+        s.data[0].has_result = false
+        s.data[0].done = false
+        s.data[0].last_code = CSQL_OK
+        s.data[0].last_msg = ""
+        put_stmt(move s)
+        CSQL_OK
+    }
+}
+
+@export("sqlpp_clear_bindings")
+pub fn c_clear_bindings(stmt: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+        let i: u64 = 0
+        while i < s.data[0].params.len() {
+            s.data[0].params[i] = Value.Null
+            i += 1
+        }
+        put_stmt(move s)
+        CSQL_OK
+    }
+}
+
+priv fn open_stmt_conn(st: CStmt) -> u64 { st.parent }
+
+priv fn step_impl(mut st: CStmt, mut conn: CConn) -> i32 needs { std.sys.Fs, ShmLockSys } {
+    if st.done { return CSQL_DONE }
+    if !st.has_result {
+        let res: Result<ExecResult, Error> = try {
+            .Ok(Db.exec_prepared(mut conn.db, st.prep, st.params.clone())?)
+        } catch { err => .Err(err) }
+        match res {
+            .Err(err) => {
+                let code = map_error(err)
+                let msg = Error.message(err)
+                st.last_code = code
+                st.last_msg = msg.clone()
+                conn.last_code = code
+                conn.last_msg = msg
+                return code
+            },
+            .Ok(er) => match er {
+                .Rows { columns, rows } => {
+                    st.columns = columns
+                    st.rows = rows
+                    st.row_idx = 0
+                    st.has_result = true
+                    st.last_code = CSQL_OK
+                    st.last_msg = ""
+                    if st.rows.len() == 0 {
+                        st.done = true
+                        return CSQL_DONE
+                    }
+                    return CSQL_ROW
+                },
+                .Changed { affected } => {
+                    st.columns = []
+                    st.rows = []
+                    st.row_idx = 0
+                    st.has_result = true
+                    st.done = true
+                    conn.changes = affected
+                    st.last_code = CSQL_OK
+                    st.last_msg = ""
+                    return CSQL_DONE
+                },
+            },
+        }
+    }
+    // Rows result was already started; advance to the next row.
+    if st.rows.len() == 0 {
+        st.done = true
+        return CSQL_DONE
+    }
+    let next = st.row_idx + 1
+    if next >= st.rows.len() {
+        st.done = true
+        return CSQL_DONE
+    }
+    st.row_idx = next
+    CSQL_ROW
+}
+
+@export("sqlpp_step")
+pub fn c_step(stmt: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+        let parent = s.data[0].parent
+        let c = match claim_conn(parent) {
+            .Ok(c) => c,
+            .Err(code) => {
+                let _ = set_stmt_error(mut s.data[0], code, "connection unavailable")
+                put_stmt(move s)
+                return code
+            },
+        }
+        let code = step_impl(mut s.data[0], mut c.data[0])
+        put_conn(move c)
+        put_stmt(move s)
+        code
+    }
+}
+
+priv fn current_value(st: CStmt, col: u32) -> Option<Value> {
+    if !st.has_result || st.done { return .None }
+    if st.row_idx >= st.rows.len() { return .None }
+    let row = st.rows[st.row_idx]
+    if col.to_u64() >= row.len() { return .None }
+    .Some(row[col.to_u64()].clone())
+}
+
+@export("sqlpp_column_count")
+pub fn c_column_count(stmt: u64) -> u32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return 0 }
+        let n: u32 = if s.data[0].has_result { s.data[0].columns.len().to_u32() } else { 0 }
+        put_stmt(move s)
+        n
+    }
+}
+
+@export("sqlpp_column_name")
+pub fn c_column_name(stmt: u64, col: u32, mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
+        let n: i64 = if col.to_u64() < s.data[0].columns.len() {
+            let b = str_to_bytes(s.data[0].columns[col.to_u64()])
+            copy_bytes_out(b.view_of(), mut out)
+        } else { -1 }
+        put_stmt(move s)
+        n
+    }
+}
+
+@export("sqlpp_column_type")
+pub fn c_column_type(stmt: u64, col: u32) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+        let t: i32 = match current_value(s.data[0], col) {
+            .Some(Value.Null) => CSQL_NULL,
+            .Some(Value.Int(_)) => CSQL_INTEGER,
+            .Some(Value.Text(_)) => CSQL_TEXT,
+            .Some(Value.Param(_)) => CSQL_NULL,
+            .None => CSQL_MISUSE,
+        }
+        put_stmt(move s)
+        t
+    }
+}
+
+@export("sqlpp_column_i64")
+pub fn c_column_i64(stmt: u64, col: u32) -> i64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return 0 }
+        let v: i64 = match current_value(s.data[0], col) {
+            .Some(Value.Int(n)) => n,
+            _ => 0,
+        }
+        put_stmt(move s)
+        v
+    }
+}
+
+@export("sqlpp_column_text")
+pub fn c_column_text(stmt: u64, col: u32, mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
+        let n: i64 = match current_value(s.data[0], col) {
+            .Some(Value.Text(t)) => {
+                let b = str_to_bytes(t)
+                copy_bytes_out(b.view_of(), mut out)
+            },
+            .Some(Value.Int(_)) => {
+                let t = Value.render(current_value(s.data[0], col) ?? Value.Null)
+                let b = str_to_bytes(t)
+                copy_bytes_out(b.view_of(), mut out)
+            },
+            .Some(Value.Null) => copy_bytes_out([], mut out),
+            _ => -1,
+        }
+        put_stmt(move s)
+        n
+    }
+}
+
+@export("sqlpp_changes")
+pub fn c_changes(conn: u64) -> u64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
+        let n = c.data[0].changes
+        put_conn(move c)
+        n
+    }
+}
+
+@export("sqlpp_errmsg")
+pub fn c_errmsg(conn: u64, mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return -1 }
+        let b = str_to_bytes(c.data[0].last_msg)
+        let n = copy_bytes_out(b.view_of(), mut out)
+        put_conn(move c)
+        n
+    }
+}
+
+@export("sqlpp_stmt_errmsg")
+pub fn c_stmt_errmsg(stmt: u64, mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
+        let b = str_to_bytes(s.data[0].last_msg)
+        let n = copy_bytes_out(b.view_of(), mut out)
+        put_stmt(move s)
+        n
+    }
+}
+
+priv fn tx_stmt(mut conn: CConn, sql_str: str) -> i32 needs { std.sys.Fs, ShmLockSys } {
+    exec_impl(mut conn, sql_str)
+}
+
+@export("sqlpp_begin")
+pub fn c_begin(conn: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        let code = tx_stmt(mut c.data[0], "BEGIN")
+        put_conn(move c)
+        code
+    }
+}
+
+@export("sqlpp_commit")
+pub fn c_commit(conn: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        let code = tx_stmt(mut c.data[0], "COMMIT")
+        put_conn(move c)
+        code
+    }
+}
+
+@export("sqlpp_rollback")
+pub fn c_rollback(conn: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        let code = tx_stmt(mut c.data[0], "ROLLBACK")
+        put_conn(move c)
+        code
+    }
+}
+
+@export("sqlpp_in_transaction")
+pub fn c_in_transaction(conn: u64) -> u32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
+        let active = if Db.in_transaction(c.data[0].db) { 1u32 } else { 0u32 }
+        put_conn(move c)
+        active
+    }
+}
+
+@export("sqlpp_checkpoint")
+pub fn c_checkpoint(conn: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        let res: Result<CheckpointOutcome, Error> = try {
+            .Ok(Db.checkpoint(mut c.data[0].db)?)
+        } catch { err => .Err(err) }
+        let code = match res {
+            .Ok(.Done { .. }) => {
+                c.data[0].last_code = CSQL_OK
+                c.data[0].last_msg = ""
+                CSQL_OK
+            },
+            .Ok(.Busy) => 1,
+            .Err(err) => {
+                let code = map_error(err)
+                c.data[0].last_code = code
+                c.data[0].last_msg = Error.message(err)
+                code
+            },
+        }
+        put_conn(move c)
+        code
+    }
+}
+
+@export("sqlpp_set_lane_quota")
+pub fn c_set_lane_quota(conn: u64, bytes: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        Db.set_lane_quota(mut c.data[0].db, bytes)
+        put_conn(move c)
+        CSQL_OK
+    }
+}
+
+@export("sqlpp_lane_bytes")
+pub fn c_lane_bytes(conn: u64) -> u64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
+        let n = Db.lane_bytes(c.data[0].db)
+        put_conn(move c)
+        n
+    }
+}
+
+@export("sqlpp_backup")
+pub fn c_backup(conn: u64, dest: [u8]) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let p = match bytes_to_strish(dest) { .Ok(s) => s, .Err(code) => return code }
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        let res: Result<(), Error> = try {
+            Db.backup_to(mut c.data[0].db, p)?
+            .Ok(())
+        } catch { err => .Err(err) }
+        let code = match res {
+            .Ok(_) => {
+                c.data[0].last_code = CSQL_OK
+                c.data[0].last_msg = ""
+                CSQL_OK
+            },
+            .Err(err) => {
+                let code = map_error(err)
+                c.data[0].last_code = code
+                c.data[0].last_msg = Error.message(err)
+                code
+            },
+        }
+        put_conn(move c)
+        code
+    }
+}

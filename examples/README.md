@@ -125,7 +125,7 @@ M4zi: table and secondary-index roots both use per-object `TMET` metadata pages;
 
 ```sh
 blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o libsqlpp.so
-cc -Iinclude examples/c_api_example.c -L. -lsqlpp -Wl,-rpath,. -o c_api_example
+cc -Iinclude examples/c_api_example.c + c_api_state_example.c -L. -lsqlpp -Wl,-rpath,. -o c_api_example
 ./c_api_example
 ```
 

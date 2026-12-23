@@ -11,18 +11,71 @@
      pairwise overlap when at least one passed argument is writable, while callers
      must uphold call-wide immutability and exclusivity against ambient globals,
      `extern` callbacks, and other threads. */
-#ifndef SQLPP_API_H
-#define SQLPP_API_H
+#ifndef SQLPP_H
+#define SQLPP_H
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
+#define SQLPP_BADPAGE (-14)
+#define SQLPP_BLOB 4
+#define SQLPP_BUSY (-5)
+#define SQLPP_CONFLICT (-6)
+#define SQLPP_CORRUPT (-11)
+#define SQLPP_DONE 101
+#define SQLPP_OPEN_EXCLUSIVE 0u
+#define SQLPP_OPEN_SHARED 1u
+#define SQLPP_INTEGER 1
+#define SQLPP_IO (-10)
+#define SQLPP_MISUSE (-21)
+#define SQLPP_NOTFOUND (-12)
+#define SQLPP_NULL 5
+#define SQLPP_OK 0
+#define SQLPP_RANGE (-25)
+#define SQLPP_REAL 2
+#define SQLPP_ROW 100
+#define SQLPP_SQL (-1)
+#define SQLPP_STALE (-13)
+#define SQLPP_TEXT 3
+#define SQLPP_UNSUPPORTED (-1001)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+extern uint32_t sqlpp_abi_version(void);
+extern int32_t sqlpp_backup(uint64_t conn, const uint8_t *dest_ptr, size_t dest_len);
+extern int32_t sqlpp_begin(uint64_t conn);
+extern int32_t sqlpp_bind_blob(uint64_t stmt, uint32_t idx, const uint8_t *data_ptr, size_t data_len);
+extern uint32_t sqlpp_bind_count(uint64_t stmt);
+extern int32_t sqlpp_bind_i64(uint64_t stmt, uint32_t idx, int64_t val);
+extern int32_t sqlpp_bind_null(uint64_t stmt, uint32_t idx);
+extern int32_t sqlpp_bind_real(uint64_t stmt, uint32_t idx, double val);
+extern int32_t sqlpp_bind_text(uint64_t stmt, uint32_t idx, const uint8_t *text_ptr, size_t text_len);
+extern uint64_t sqlpp_changes(uint64_t conn);
+extern int32_t sqlpp_checkpoint(uint64_t conn);
+extern int32_t sqlpp_clear_bindings(uint64_t stmt);
+extern int32_t sqlpp_close(uint64_t conn);
+extern uint32_t sqlpp_column_count(uint64_t stmt);
+extern int64_t sqlpp_column_i64(uint64_t stmt, uint32_t col);
+extern int64_t sqlpp_column_name(uint64_t stmt, uint32_t col, uint8_t *out_ptr, size_t out_len);
+extern int64_t sqlpp_column_text(uint64_t stmt, uint32_t col, uint8_t *out_ptr, size_t out_len);
+extern int32_t sqlpp_column_type(uint64_t stmt, uint32_t col);
+extern int32_t sqlpp_commit(uint64_t conn);
+extern int64_t sqlpp_errmsg(uint64_t conn, uint8_t *out_ptr, size_t out_len);
+extern int32_t sqlpp_exec(uint64_t conn, const uint8_t *sql_ptr, size_t sql_len);
+extern uint32_t sqlpp_in_transaction(uint64_t conn);
+extern uint64_t sqlpp_lane_bytes(uint64_t conn);
+extern int32_t sqlpp_open(const uint8_t *path_ptr, size_t path_len, uint32_t flags, uint64_t *conn);
+extern int32_t sqlpp_prepare(uint64_t conn, const uint8_t *sql_ptr, size_t sql_len, uint64_t *stmt);
 extern int64_t sqlpp_query(const uint8_t *db_path_ptr, size_t db_path_len, const uint8_t *sql_ptr, size_t sql_len, uint8_t *out_ptr, size_t out_len);
+extern int32_t sqlpp_reset(uint64_t stmt);
+extern int32_t sqlpp_rollback(uint64_t conn);
+extern int32_t sqlpp_set_lane_quota(uint64_t conn, uint64_t bytes);
+extern int32_t sqlpp_step(uint64_t stmt);
+extern int32_t sqlpp_stmt_close(uint64_t stmt);
+extern int64_t sqlpp_stmt_errmsg(uint64_t stmt, uint8_t *out_ptr, size_t out_len);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this
@@ -37,4 +90,4 @@ extern int32_t blood_cdylib_last_trap(void);
 }
 #endif
 
-#endif /* SQLPP_API_H */
+#endif /* SQLPP_H */

@@ -6,7 +6,7 @@ Package {
     test_caps: [.Env, .Fs, .Clock]
     test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
-        symbols: ["sqlpp_query", "sqlpp_shm_map", "sqlpp_shm_unmap", "sqlpp_shm_init", "sqlpp_shm_lock", "sqlpp_shm_unlock", "sqlpp_shm_base_txid", "sqlpp_shm_base_pages", "sqlpp_shm_epoch", "sqlpp_shm_gc_limit", "sqlpp_shm_set_checkpoint", "sqlpp_shm_set_gc_limit", "sqlpp_shm_snap_epoch_set", "sqlpp_shm_snap_epoch_clear", "sqlpp_shm_min_snap_epoch"]
+        symbols: ["sqlpp_*", "SQLPP_*"]
         common: Link {
             c_sources: ["shm_lock.c"]
             c_flags: ["-std=c11"]
