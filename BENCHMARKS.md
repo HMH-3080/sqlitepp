@@ -371,28 +371,28 @@ This second stress workload writes `B` rows per explicit transaction with
 `SQLITE_BUSY`, forked workers). `--bench-heavy` also runs the Sqlite++ side
 alone.
 
-### Observed `16 workers × 300 tx × 32 rows` (fresh run, M4zd)
+### Observed `16 workers × 300 tx × 32 rows` (fresh run, M4ze)
 
 ```text
-heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 166989 us (28744 tx/s, 919819 row-writes/s)
-heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 233799 us (20530 tx/s, 656974 row-writes/s)
-heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=36 attempts=4836 in 445098 us (10784 tx/s, 345092 row-writes/s)
-sqlite3_heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=64298 attempts=69098 in 164728 us (29138 tx/s, 932440 row-writes/s)
-sqlite3_heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=98388 attempts=103188 in 192225 us (24970 tx/s, 799062 row-writes/s)
-sqlite3_heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=300980 attempts=305780 in 476490 us (10073 tx/s, 322357 row-writes/s)
+heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 179159 us (26791 tx/s, 857338 row-writes/s)
+heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 232756 us (20622 tx/s, 659916 row-writes/s)
+heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=22 attempts=4822 in 377299 us (12722 tx/s, 407104 row-writes/s)
+sqlite3_heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=64695 attempts=69495 in 165609 us (28983 tx/s, 927481 row-writes/s)
+sqlite3_heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=92410 attempts=97210 in 194027 us (24738 tx/s, 791639 row-writes/s)
+sqlite3_heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=293664 attempts=298464 in 485793 us (9880 tx/s, 316183 row-writes/s)
 ```
 
 | Phase | Sqlite++ tx/s | SQLite3 tx/s | Ratio | Sqlite++ row-writes/s | SQLite3 row-writes/s | Sqlite++ conflicts | SQLite3 busy |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| batch_tables | 28,744 | 29,138 | **0.99×** | 919,819 | 932,440 | 0 | 64,298 |
-| batch_shared | 20,530 | 24,970 | **0.82×** | 656,974 | 799,062 | 0 | 98,388 |
-| batch_insert | 10,784 | 10,073 | **1.07×** | 345,092 | 322,357 | 36 | 300,980 |
+| batch_tables | 26,791 | 28,983 | **0.92×** | 857,338 | 927,481 | 0 | 64,695 |
+| batch_shared | 20,622 | 24,738 | **0.83×** | 659,916 | 791,639 | 0 | 92,410 |
+| batch_insert | 12,722 | 9,880 | **1.29×** | 407,104 | 316,183 | 22 | 293,664 |
 
-M4zd improvements (M4zb → M4zc → M4zd):
-- `batch_tables`: 25,824 → 28,225 → **28,744 tx/s** (~0.99× SQLite, within run noise; 0 conflicts vs 64,298 busy retries).
-- `batch_shared`: 13,368 → 19,329 → **20,530 tx/s** (ratio 0.57× → 0.74× → **0.82×**; batched leaf replacement + SqlTx catalog cache).
-- `batch_insert`: 1,657 → 8,108 → **10,784 tx/s** (ratio 0.17× → 0.84× → **1.07× ahead of SQLite**; conflicts 21,812 → 72 → **36**; shared unique allocator + SqlTx catalog cache).
-- SqlTx catalog cache keeps decoded Catalog while page 0 stays clean within explicit transactions; invalidates on first page-0 dirty (root splits/DDL) and falls back to normal load_catalog.
+M4ze improvements (M4zb → M4zc → M4zd → M4ze):
+- `batch_tables`: 25,824 → 28,225 → 28,744 → **26,791 tx/s** (~0.92× SQLite in this paired run; run-to-run variance ~±5-10%, conflicts always 0 vs ~65k busy retries).
+- `batch_shared`: 13,368 → 19,329 → 20,530 → **20,622 tx/s** (ratio 0.57× → 0.74× → 0.82× → **0.83×**; batched leaf replacement + SqlTx catalog cache).
+- `batch_insert`: 1,657 → 8,108 → 10,784 → **12,722 tx/s** (ratio 0.17× → 0.84× → 1.07× → **1.29× ahead of SQLite**; conflicts 21,812 → 72 → 36 → **22**; shared unique allocator + SqlTx catalog cache + bulk leaf byte copies).
+- M4ze replaced per-byte loops in `encode_leaf_stored`/`decode_leaf_stored` with `Bytes.copy_from_slice` / `Vec.push_bytes`, cutting B-tree leaf encode/decode overhead.
 
 Reading:
 - Multi-page disjoint batch updates now beat SQLite3 while keeping zero

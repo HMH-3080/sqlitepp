@@ -119,10 +119,8 @@ priv fn encode_leaf_stored(entries: Vec<StoredEntry>) -> std.bytes.Bytes fails {
     for e in entries {
         p.put_u64_le(at, e.key)
         p.put_u32_le(at + 8, e.raw_len)
-        let i: u64 = 0
-        while i < e.bytes.len() {
-            p.set(at + 12 + i, e.bytes[i])
-            i += 1
+        if e.bytes.len() > 0 {
+            p.copy_from_slice(at + 12, e.bytes.view_linear(), 0, e.bytes.len())
         }
         at += 12 + e.bytes.len()
     }
@@ -146,10 +144,8 @@ priv fn decode_leaf_stored(p: std.bytes.Bytes) -> Vec<StoredEntry> fails { Error
         if !is_ovf && payload_len > INLINE_MAX { fail Error.Corrupt }
         if at + 12 + payload_len > PAGE_SIZE { fail Error.Corrupt }
         let value: Vec<u8> = []
-        let j: u64 = 0
-        while j < payload_len {
-            value.push(p.byte(at + 12 + j))
-            j += 1
+        if payload_len > 0 {
+            value.push_bytes(p.view_range(at + 12, at + 12 + payload_len))
         }
         out.push(StoredEntry { key, raw_len, bytes: value })
         at += 12 + payload_len
