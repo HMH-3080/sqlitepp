@@ -2560,3 +2560,90 @@ test "SQL REAL and BLOB storage, literals, binding, comparison, aggregates and i
         match r2[0][1].clone() { .Real(x) => assert x == 4.25, _ => assert false }
     }
 }
+
+test "SQL scalar expressions, functions, CASE, CAST and UPDATE expressions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-scalar-expr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE exp (id INTEGER PRIMARY KEY, name TEXT, price REAL, qty INTEGER, note TEXT)")?)?
+        t_changed(db.exec("INSERT INTO exp VALUES (1, 'Alice', 10.5, 2, NULL), (2, 'BOB', 3.0, 5, 'hi'), (3, 'carol', NULL, 0, '')")?)?
+
+        let (_, calc) = t_rows(db.exec("SELECT id, price * qty AS total, price + 1 AS p1, qty / 2 AS half, qty % 2 AS mod2, -qty AS neg, 'x' || name AS xname FROM exp ORDER BY id")?)?
+        assert calc.len() == 3
+        match calc[0][1].clone() { .Real(x) => assert x == 21.0, _ => assert false }
+        match calc[0][2].clone() { .Real(x) => assert x == 11.5, _ => assert false }
+        assert t_is_int(calc[0][3], 1) && t_is_int(calc[0][4], 0) && t_is_int(calc[0][5], -2)
+        assert t_is_text(calc[0][6], "xAlice")
+        match calc[1][1].clone() { .Real(x) => assert x == 15.0, _ => assert false }
+        match calc[1][2].clone() { .Real(x) => assert x == 4.0, _ => assert false }
+        assert t_is_int(calc[1][3], 2) && t_is_int(calc[1][4], 1)
+        assert t_is_text(calc[1][6], "xBOB")
+        assert t_is_null(calc[2][1]) && t_is_null(calc[2][2])
+        assert t_is_int(calc[2][3], 0) && t_is_int(calc[2][5], 0)
+        assert t_is_text(calc[2][6], "xcarol")
+
+        let (_, funcs) = t_rows(db.exec("SELECT lower(name), upper(name), length(name), substr(name, 2, 3), trim('  hi  '), abs(-5), abs(-2.5), round(2.345, 2), round(-2.5), coalesce(note, 'none'), ifnull(note, 'none'), nullif(qty, 0) FROM exp ORDER BY id")?)?
+        assert funcs.len() == 3
+        assert t_is_text(funcs[0][0], "alice") && t_is_text(funcs[0][1], "ALICE") && t_is_int(funcs[0][2], 5)
+        assert t_is_text(funcs[0][3], "lic") && t_is_text(funcs[0][4], "hi")
+        assert t_is_int(funcs[0][5], 5)
+        match funcs[0][6].clone() { .Real(x) => assert x == 2.5, _ => assert false }
+        match funcs[0][7].clone() { .Real(x) => assert x == 2.35, _ => assert false }
+        match funcs[0][8].clone() { .Real(x) => assert x == -3.0, _ => assert false }
+        assert t_is_text(funcs[0][9], "none") && t_is_text(funcs[0][10], "none") && t_is_int(funcs[0][11], 2)
+        assert t_is_text(funcs[1][9], "hi")
+        assert t_is_text(funcs[2][9], "") && t_is_null(funcs[2][11])
+        assert t_is_text(funcs[1][0], "bob") && t_is_int(funcs[1][2], 3) && t_is_text(funcs[1][3], "OB")
+
+        let (_, cast) = t_rows(db.exec("SELECT CAST('42' AS INTEGER), CAST(3.9 AS INTEGER), CAST(42 AS TEXT), CAST('2.5' AS REAL), CAST(1 AS REAL) FROM exp WHERE id = 1")?)?
+        assert t_is_int(cast[0][0], 42) && t_is_int(cast[0][1], 3)
+        assert t_is_text(cast[0][2], "42")
+        match cast[0][3].clone() { .Real(x) => assert x == 2.5, _ => assert false }
+        match cast[0][4].clone() { .Real(x) => assert x == 1.0, _ => assert false }
+
+        let (_, cases) = t_rows(db.exec("SELECT id, CASE WHEN qty > 3 THEN 'big' WHEN qty = 2 AND price > 5.0 THEN 'small' WHEN qty = 0 THEN 'zero' ELSE 'other' END AS bucket FROM exp ORDER BY id")?)?
+        assert t_is_text(cases[0][1], "small") && t_is_text(cases[1][1], "big") && t_is_text(cases[2][1], "zero")
+        let (_, conds) = t_rows(db.exec("SELECT id, CASE WHEN (qty > 1 AND price > 5.0) OR note IS NULL THEN 1 ELSE 0 END AS flag FROM exp ORDER BY id")?)?
+        assert t_is_int(conds[0][1], 1) && t_is_int(conds[1][1], 0) && t_is_int(conds[2][1], 0)
+
+        // Bound placeholders inside scalar expressions.
+        let q = prepare_sql("SELECT price * ? + ?, lower(?) FROM exp WHERE id = ?")?
+        assert Prepared.param_count(q) == 4
+        let (_, bound) = t_rows(db.exec_prepared(q, [Value.Real(2.0), Value.Int(1), Value.Text("ABC"), Value.Int(2)])?)?
+        match bound[0][0].clone() { .Real(x) => assert x == 7.0, _ => assert false }
+        assert t_is_text(bound[0][1], "abc")
+
+        // UPDATE SET expressions evaluate against the original row (both
+        // assignments on id=1 use old qty=2 / price=10.5).
+        t_changed(db.exec("UPDATE exp SET qty = qty + 1, price = price * 2 WHERE id = 1")?)?
+        let (_, u1) = t_rows(db.exec("SELECT qty, price FROM exp WHERE id = 1")?)?
+        assert t_is_int(u1[0][0], 3)
+        match u1[0][1].clone() { .Real(x) => assert x == 21.0, _ => assert false }
+        t_changed(db.exec("UPDATE exp SET name = upper(name), note = coalesce(note, 'updated')")?)?
+        let (_, u2) = t_rows(db.exec("SELECT name, note FROM exp ORDER BY id")?)?
+        assert t_is_text(u2[0][0], "ALICE") && t_is_text(u2[0][1], "updated")
+        assert t_is_text(u2[1][0], "BOB") && t_is_text(u2[1][1], "hi")
+        let upd = prepare_sql("UPDATE exp SET qty = qty + ? WHERE id = ?")?
+        t_changed(db.exec_prepared(upd, [Value.Int(10), Value.Int(2)])?)?
+        let (_, u3) = t_rows(db.exec("SELECT qty FROM exp WHERE id = 2")?)?
+        assert t_is_int(u3[0][0], 15)
+
+        // NULL arithmetic and division by zero.
+        let (_, null_arith) = t_rows(db.exec("SELECT price + 1, qty / 0, 5 % 0 FROM exp WHERE id = 3")?)?
+        assert t_is_null(null_arith[0][0]) && t_is_null(null_arith[0][1]) && t_is_null(null_arith[0][2])
+
+        let bad_fn: bool = try {
+            let _ = db.exec("SELECT nope(qty) FROM exp")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad_fn
+        let bad_col: bool = try {
+            let _ = db.exec("SELECT missing + 1 FROM exp WHERE id = 999")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad_col
+    }
+}

@@ -1006,7 +1006,7 @@ priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, move stmt: Stmt,
         .AlterRenameColumn { table, old_name, new_name } => exec_alter_rename_column(e, mut tx, table, old_name, new_name, catalog)?,
         .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
         .Insert { table, cols, rows } => exec_insert(e, mut tx, table, cols, rows, mut catalog)?,
-        .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog)?,
+        .Update { table, sets, cond } => exec_update(e, mut tx, table, move sets, cond, mut catalog)?,
         .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog)?,
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
         .Vacuum => exec_vacuum(e, mut tx)?,
@@ -2530,6 +2530,7 @@ priv fn apply_limit(move rows: Vec<Vec<Value>>, limit: Option<Value>, offset: Op
 priv enum ProjItem {
     Col { idx: u64 }
     Agg { call: AggCall, ci: u64 }
+    Expr { expr: ScalarExpr }
 }
 
 
@@ -2566,23 +2567,41 @@ priv fn where_covered_by_ipk_range(cond: Where, preds: Vec<Pred>, pred_idx: Vec<
     true
 }
 
-priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<Assignment>, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let pk_col = catalog.tables[ti].pk_col
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
+    let scope = ColumnScope {
+        cols: cols.clone(),
+        joined: false,
+        sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
+    }
     let set_idx: Vec<u64> = []
     let set_vals: Vec<Value> = []
-    for a in sets {
+    let set_exprs: Vec<ScalarExpr> = []
+    let all_const = true
+    for a in move sets {
         let ci = column_index(cols, a.col)?
-        let coerced = coerce_value(a.value, cols[ci].kind, cols[ci].name)?
+        validate_scalar_scope(scope, a.expr)?
+        let constant_val: Option<Value> = scalar_const_literal(a.expr)
+        match constant_val {
+            .Some(v) => {
+                let coerced = coerce_value(v, cols[ci].kind, cols[ci].name)?
+                set_vals.push(coerced)
+            },
+            .None => {
+                all_const = false
+                set_vals.push(Value.Null)
+            },
+        }
         set_idx.push(ci)
-        set_vals.push(coerced)
+        set_exprs.push(a.expr)
     }
     let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(cols, preds)?
-    if where_covered_by_ipk_range(cond, preds, pred_idx, pk_col) && pk_col != NO_PK && set_idx.len() > 0 {
+    if all_const && where_covered_by_ipk_range(cond, preds, pred_idx, pk_col) && pk_col != NO_PK && set_idx.len() > 0 {
         let rk = key_range(pk_col, preds, pred_idx)
         if rk.narrowed && !rk.empty {
             let eligible = true
@@ -2634,10 +2653,17 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     let keys_changed = false
     let i: u64 = 0
     while i < old_rows.len() {
-        let nr = old_rows[i].row.clone()
+        let old_row = old_rows[i].row.clone()
+        let nr = old_row.clone()
         let si: u64 = 0
         while si < set_idx.len() {
-            nr[set_idx[si]] = set_vals[si].clone()
+            let raw_val = if all_const {
+                set_vals[si].clone()
+            } else {
+                eval_scalar(scope, set_exprs[si], old_row, set_exprs[si].root)?
+            }
+            let ci = set_idx[si]
+            nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].name)?
             si += 1
         }
         let new_key = old_rows[i].key
@@ -3377,6 +3403,426 @@ priv fn base_col_name(name: str) -> str {
     if parts.len() == 2 { parts[1].clone() } else { name.clone() }
 }
 
+priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
+    match expr.nodes[id] {
+        .Literal { value } => Value.render(value),
+        .Column { name } => name.clone(),
+        .Neg { child } => {
+            let s = "-"
+            s.push(scalar_label_rec(expr, child))
+            s
+        },
+        .Binary { op, left, right } => {
+            let s = "("
+            s.push(scalar_label_rec(expr, left))
+            match op {
+                .Add => s.push(" + "),
+                .Sub => s.push(" - "),
+                .Mul => s.push(" * "),
+                .Div => s.push(" / "),
+                .Mod => s.push(" % "),
+                .Concat => s.push(" || "),
+            }
+            s.push(scalar_label_rec(expr, right))
+            s.push(")")
+            s
+        },
+        .Func { name, args } => {
+            let s = std.text.ascii_lower_str(name)
+            s.push("(")
+            let i: u64 = 0
+            while i < args.len() {
+                if i > 0 { s.push(", ") }
+                s.push(scalar_label_rec(expr, args[i]))
+                i += 1
+            }
+            s.push(")")
+            s
+        },
+        .Cast { child, kind } => {
+            let s = "CAST("
+            s.push(scalar_label_rec(expr, child))
+            s.push(" AS ")
+            match kind {
+                .Int => s.push("INTEGER"),
+                .Text => s.push("TEXT"),
+                .Real => s.push("REAL"),
+                .Blob => s.push("BLOB"),
+            }
+            s.push(")")
+            s
+        },
+        .Case { whens, else_child } => {
+            let s = "CASE"
+            let i: u64 = 0
+            while i < whens.len() {
+                s.push(" WHEN ")
+                s.push(scalar_label_rec(expr, whens[i].cond))
+                s.push(" THEN ")
+                s.push(scalar_label_rec(expr, whens[i].then))
+                i += 1
+            }
+            match else_child {
+                .Some(e) => { s.push(" ELSE "); s.push(scalar_label_rec(expr, e)) },
+                .None => {},
+            }
+            s.push(" END")
+            s
+        },
+        .Cmp { op, left, right } => {
+            let s = "("
+            s.push(scalar_label_rec(expr, left))
+            match op {
+                .Eq => s.push(" = "),
+                .Ne => s.push(" != "),
+                .Lt => s.push(" < "),
+                .Le => s.push(" <= "),
+                .Gt => s.push(" > "),
+                .Ge => s.push(" >= "),
+            }
+            s.push(scalar_label_rec(expr, right))
+            s.push(")")
+            s
+        },
+        .And { left, right } => {
+            let s = "("
+            s.push(scalar_label_rec(expr, left))
+            s.push(" AND ")
+            s.push(scalar_label_rec(expr, right))
+            s.push(")")
+            s
+        },
+        .Or { left, right } => {
+            let s = "("
+            s.push(scalar_label_rec(expr, left))
+            s.push(" OR ")
+            s.push(scalar_label_rec(expr, right))
+            s.push(")")
+            s
+        },
+        .Not { child } => {
+            let s = "NOT "
+            s.push(scalar_label_rec(expr, child))
+            s
+        },
+        .IsNull { child, not } => {
+            let s = ""
+            s.push(scalar_label_rec(expr, child))
+            if not { s.push(" IS NOT NULL") } else { s.push(" IS NULL") }
+            s
+        },
+    }
+}
+
+priv fn scalar_label(expr: ScalarExpr) -> str {
+    scalar_label_rec(expr, expr.root)
+}
+
+priv fn scalar_const_literal(expr: ScalarExpr) -> Option<Value> {
+    if expr.nodes.len() != 1 || expr.root != 0 { return .None }
+    match expr.nodes[0] {
+        .Literal { value } => match value {
+            .Param(_) => .None,
+            _ => .Some(value.clone()),
+        },
+        _ => .None,
+    }
+}
+
+priv fn validate_scalar_scope(scope: ColumnScope, expr: ScalarExpr) -> () fails { Error } {
+    let i: u64 = 0
+    while i < expr.nodes.len() {
+        match expr.nodes[i] {
+            .Column { name } => { let _ = scope_col_index(scope, name)? },
+            _ => {},
+        }
+        i += 1
+    }
+}
+
+priv fn scalar_truth(v: Value) -> Tri {
+    match v {
+        .Null => .U,
+        .Int(n) => if n != 0 { .T } else { .F },
+        .Real(x) => if x != 0.0 { .T } else { .F },
+        .Text(_) => .F,
+        .Blob(_) => .F,
+        .Param(_) => .U,
+    }
+}
+
+priv fn tri_to_value(t: Tri) -> Value {
+    match t {
+        .T => Value.Int(1),
+        .F => Value.Int(0),
+        .U => Value.Null,
+    }
+}
+
+priv fn scalar_as_text(v: Value) -> str {
+    Value.render(v)
+}
+
+priv fn eval_scalar(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, id: u64) -> Value fails { Error } {
+    match expr.nodes[id] {
+        .Literal { value } => value.clone(),
+        .Column { name } => row[scope_col_index(scope, name)?].clone(),
+        .Neg { child } => {
+            let v = eval_scalar(scope, expr, row, child)?
+            match v {
+                .Null => Value.Null,
+                .Int(n) => Value.Int(0i64.wrapping_sub(n)),
+                .Real(x) => Value.Real(-x),
+                _ => fail Error.Sql { msg: "unary - requires a numeric value" },
+            }
+        },
+        .Binary { op, left, right } => {
+            let a = eval_scalar(scope, expr, row, left)?
+            let b = eval_scalar(scope, expr, row, right)?
+            match op {
+                .Concat => {
+                    if value_is_null(a) || value_is_null(b) { Value.Null }
+                    else {
+                        let s = scalar_as_text(a)
+                        s.push(scalar_as_text(b))
+                        Value.Text(s)
+                    }
+                },
+                .Add | .Sub | .Mul | .Div | .Mod => {
+                    if value_is_null(a) || value_is_null(b) { Value.Null }
+                    else {
+                        match (a, b) {
+                            (Value.Int(x), Value.Int(y)) => match op {
+                                .Add => Value.Int(x.wrapping_add(y)),
+                                .Sub => Value.Int(x.wrapping_sub(y)),
+                                .Mul => Value.Int(x.wrapping_mul(y)),
+                                .Div => if y == 0 { Value.Null } else { Value.Int(x / y) },
+                                .Mod => if y == 0 { Value.Null } else { Value.Int(x % y) },
+                                _ => Value.Null,
+                            },
+                            (Value.Real(x), Value.Real(y)) => match op {
+                                .Add => Value.Real(x + y),
+                                .Sub => Value.Real(x - y),
+                                .Mul => Value.Real(x * y),
+                                .Div => if y == 0.0 { Value.Null } else { Value.Real(x / y) },
+                                .Mod => fail Error.Sql { msg: "% requires integer operands" },
+                                _ => Value.Null,
+                            },
+                            (Value.Int(x), Value.Real(y)) => {
+                                let xf = x.to_f64()
+                                match op {
+                                    .Add => Value.Real(xf + y),
+                                    .Sub => Value.Real(xf - y),
+                                    .Mul => Value.Real(xf * y),
+                                    .Div => if y == 0.0 { Value.Null } else { Value.Real(xf / y) },
+                                    .Mod => fail Error.Sql { msg: "% requires integer operands" },
+                                    _ => Value.Null,
+                                }
+                            },
+                            (Value.Real(x), Value.Int(y)) => {
+                                let yf = y.to_f64()
+                                match op {
+                                    .Add => Value.Real(x + yf),
+                                    .Sub => Value.Real(x - yf),
+                                    .Mul => Value.Real(x * yf),
+                                    .Div => if yf == 0.0 { Value.Null } else { Value.Real(x / yf) },
+                                    .Mod => fail Error.Sql { msg: "% requires integer operands" },
+                                    _ => Value.Null,
+                                }
+                            },
+                            _ => fail Error.Sql { msg: "arithmetic requires numeric operands" },
+                        }
+                    }
+                },
+            }
+        },
+        .Func { name, args } => eval_scalar_func(scope, expr, row, name, args)?,
+        .Cast { child, kind } => {
+            let v = eval_scalar(scope, expr, row, child)?
+            scalar_cast(v, kind)
+        },
+        .Case { whens, else_child } => {
+            let wi: u64 = 0
+            let chosen: Option<Value> = .None
+            while wi < whens.len() {
+                let cw = whens[wi]
+                let cond = eval_scalar(scope, expr, row, cw.cond)?
+                if scalar_truth(cond) is .T {
+                    chosen = .Some(eval_scalar(scope, expr, row, cw.then)?)
+                    break
+                }
+                wi += 1
+            }
+            match chosen {
+                .Some(v) => v,
+                .None => match else_child {
+                    .Some(e) => eval_scalar(scope, expr, row, e)?,
+                    .None => Value.Null,
+                },
+            }
+        },
+        .Cmp { op, left, right } => {
+            let a = eval_scalar(scope, expr, row, left)?
+            let b = eval_scalar(scope, expr, row, right)?
+            tri_to_value(pred_tri(a, op, b))
+        },
+        .And { left, right } => {
+            let a = scalar_truth(eval_scalar(scope, expr, row, left)?)
+            let b = scalar_truth(eval_scalar(scope, expr, row, right)?)
+            tri_to_value(tri_and(a, b))
+        },
+        .Or { left, right } => {
+            let a = scalar_truth(eval_scalar(scope, expr, row, left)?)
+            let b = scalar_truth(eval_scalar(scope, expr, row, right)?)
+            tri_to_value(tri_or(a, b))
+        },
+        .Not { child } => {
+            let a = scalar_truth(eval_scalar(scope, expr, row, child)?)
+            tri_to_value(tri_not(a))
+        },
+        .IsNull { child, not } => {
+            let v = eval_scalar(scope, expr, row, child)?
+            let is = value_is_null(v)
+            if not {
+                Value.Int(if is { 0 } else { 1 })
+            } else {
+                Value.Int(if is { 1 } else { 0 })
+            }
+        },
+    }
+}
+
+priv fn scalar_cast(v: Value, kind: ColKind) -> Value {
+    if value_is_null(v) { return Value.Null }
+    match kind {
+        .Int => match v {
+            .Int(n) => Value.Int(n),
+            .Real(x) => Value.Int(x.to_i64()),
+            .Text(t) => {
+                let n: i64 = try { std.num.parse_i64(t)? } catch { std.Malformed { .. } => 0, std.Overflow => 0 }
+                Value.Int(n)
+            },
+            _ => Value.Int(0),
+        },
+        .Real => match v {
+            .Int(n) => Value.Real(n.to_f64()),
+            .Real(x) => Value.Real(x),
+            .Text(t) => {
+                let x: f64 = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => 0.0 }
+                Value.Real(x)
+            },
+            _ => Value.Real(0.0),
+        },
+        .Text => Value.Text(Value.render(v)),
+        .Blob => match v {
+            .Blob(b) => Value.Blob(b.clone()),
+            .Text(t) => {
+                let bytes: Vec<u8> = []
+                let i: u64 = 0
+                while i < t.len() { bytes.push_byte(t.byte(i)); i += 1 }
+                Value.Blob(bytes)
+            },
+            _ => {
+                let t = Value.render(v)
+                let bytes: Vec<u8> = []
+                let i: u64 = 0
+                while i < t.len() { bytes.push_byte(t.byte(i)); i += 1 }
+                Value.Blob(bytes)
+            },
+        },
+    }
+}
+
+priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, name: str, args: Vec<u64>) -> Value fails { Error } {
+    let vals: Vec<Value> = []
+    let i: u64 = 0
+    while i < args.len() {
+        vals.push(eval_scalar(scope, expr, row, args[i])?)
+        i += 1
+    }
+    if ci_eq(name, "lower") || ci_eq(name, "upper") || ci_eq(name, "trim") || ci_eq(name, "ltrim") || ci_eq(name, "rtrim") ||
+       ci_eq(name, "length") || ci_eq(name, "abs") {
+        if args.len() != 1 { fail Error.Sql { msg: "${name}() expects 1 argument" } }
+        let v = vals[0].clone()
+        if value_is_null(v) { return Value.Null }
+        if ci_eq(name, "lower") { return Value.Text(std.text.ascii_lower_str(Value.render(v))) }
+        if ci_eq(name, "upper") { return Value.Text(std.text.ascii_upper_str(Value.render(v))) }
+        if ci_eq(name, "trim") { return Value.Text(std.text.trim(Value.render(v))) }
+        if ci_eq(name, "ltrim") { return Value.Text(std.text.trim_start(Value.render(v))) }
+        if ci_eq(name, "rtrim") { return Value.Text(std.text.trim_end(Value.render(v))) }
+        if ci_eq(name, "length") {
+            let n: u64 = match v {
+                .Text(t) => t.len(),
+                .Blob(b) => b.len(),
+                .Int(n) => Value.render(Value.Int(n)).len(),
+                .Real(x) => Value.render(Value.Real(x)).len(),
+                _ => 0,
+            }
+            return Value.Int(n.to_i64())
+        }
+        return match v {
+            .Int(n) => if n < 0 { Value.Int(0i64.wrapping_sub(n)) } else { Value.Int(n) },
+            .Real(x) => if x < 0.0 { Value.Real(-x) } else { Value.Real(x) },
+            _ => fail Error.Sql { msg: "abs() requires a numeric value" },
+        }
+    } else if ci_eq(name, "substr") || ci_eq(name, "substring") {
+        if args.len() != 2 && args.len() != 3 { fail Error.Sql { msg: "substr() expects 2 or 3 arguments" } }
+        if value_is_null(vals[0]) || value_is_null(vals[1]) { return Value.Null }
+        let s = Value.render(vals[0].clone())
+        let start_v = match vals[1].clone() { .Int(n) => n, _ => fail Error.Sql { msg: "substr start must be an integer" } }
+        let n = s.len()
+        let st = start_v
+        if st < 0 { st = n.to_i64() + st + 1 }
+        let pos: u64 = if st < 1 { 0 } else if st.to_u64() > n { n } else { st.to_u64() - 1 }
+        let len: u64 = if args.len() == 3 {
+            if value_is_null(vals[2]) { return Value.Null }
+            match vals[2].clone() {
+                .Int(l) => if l <= 0 { 0 } else { l.to_u64() },
+                _ => fail Error.Sql { msg: "substr length must be an integer" },
+            }
+        } else { n - pos }
+        let end = if pos + len > n { n } else { pos + len }
+        if end <= pos { return Value.Text("") }
+        return Value.Text(s[pos..end].clone())
+    } else if ci_eq(name, "round") {
+        if args.len() != 1 && args.len() != 2 { fail Error.Sql { msg: "round() expects 1 or 2 arguments" } }
+        if value_is_null(vals[0]) { return Value.Null }
+        let x: f64 = match vals[0].clone() {
+            .Int(n) => n.to_f64(),
+            .Real(x) => x,
+            _ => fail Error.Sql { msg: "round() requires a numeric value" },
+        }
+        let digits: i64 = if args.len() == 2 {
+            if value_is_null(vals[1]) { return Value.Null }
+            match vals[1].clone() { .Int(d) => d, _ => fail Error.Sql { msg: "round digits must be an integer" } }
+        } else { 0 }
+        let d = if digits < 0 { 0 } else if digits > 9 { 9 } else { digits.to_u64() }
+        let factor: f64 = 1.0
+        let di: u64 = 0
+        while di < d { factor = factor * 10.0; di += 1 }
+        let y = x * factor
+        let r = if y >= 0.0 { (y + 0.5).to_i64().to_f64() } else { (y - 0.5).to_i64().to_f64() }
+        return Value.Real(r / factor)
+    } else if ci_eq(name, "coalesce") || ci_eq(name, "ifnull") {
+        if args.len() == 0 { fail Error.Sql { msg: "${name}() expects at least 1 argument" } }
+        let j: u64 = 0
+        while j < vals.len() {
+            if !value_is_null(vals[j]) { return vals[j].clone() }
+            j += 1
+        }
+        return Value.Null
+    } else if ci_eq(name, "nullif") {
+        if args.len() != 2 { fail Error.Sql { msg: "nullif() expects 2 arguments" } }
+        let a = vals[0].clone()
+        let b = vals[1].clone()
+        if value_is_null(a) { return Value.Null }
+        if value_is_null(b) { return a }
+        if same_col_value(a, b) { return Value.Null }
+        return a
+    }
+    fail Error.Sql { msg: "unknown scalar function: $name" }
+}
+
 priv fn resolve_where_cols_scope(scope: ColumnScope, cond: Where) -> Vec<ResolvedCols> fails { Error } {
     let col_map: Vec<ResolvedCols> = []
     let i: u64 = 0
@@ -3517,6 +3963,16 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                 }
                 out_names.push(oname)
                 projections.push(ProjItem.Agg { call, ci })
+            },
+            .Expr { expr, alias } => {
+                if aggregate_query { fail Error.Sql { msg: "scalar expressions with GROUP BY or aggregates are not supported yet" } }
+                validate_scalar_scope(scope, expr)?
+                let oname: str = match alias {
+                    .Some(a) => a,
+                    .None => scalar_label(expr),
+                }
+                out_names.push(oname)
+                projections.push(ProjItem.Expr { expr })
             },
         }
     }
@@ -3707,6 +4163,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                                             found = true
                                         },
                                         .Agg { call: _, ci: _ } => {},
+                                        .Expr { expr: _ } => {},
                                     }
                                     if found { break }
                                 }
@@ -3735,6 +4192,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                 match projections[j] {
                     .Col { idx } => out_row.push(row[idx].clone()),
                     .Agg { call: _, ci: _ } => fail Error.Corrupt,
+                    .Expr { expr } => out_row.push(eval_scalar(scope, expr, row, expr.root)?),
                 }
                 j += 1
             }
@@ -3810,6 +4268,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                         .Agg { call, ci } => {
                             out_row.push(eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?)
                         },
+                        .Expr { expr: _ } => fail Error.Sql { msg: "scalar expressions with GROUP BY or aggregates are not supported yet" },
                     }
                     pi += 1
                 }
@@ -3848,6 +4307,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                                             }
                                         },
                                         .Agg { call: _, ci: _ } => {},
+                                        .Expr { expr: _ } => {},
                                     }
                                     k2 += 1
                                 }
@@ -3868,6 +4328,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                                 }
                             },
                             .Col { idx: _ } => {},
+                            .Expr { expr: _ } => {},
                         }
                         k += 1
                     }

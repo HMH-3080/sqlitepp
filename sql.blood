@@ -47,6 +47,45 @@ pub struct AggCall {
 pub enum SelectItem {
     Column { name: str, alias: Option<str> }
     Aggregate { call: AggCall, alias: Option<str> }
+    Expr { expr: ScalarExpr, alias: Option<str> }
+}
+
+@derive(Copy, Eq)
+pub enum ScalarOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Concat
+}
+
+@derive(Copy)
+pub struct CaseWhen {
+    pub cond: u64
+    pub then: u64
+}
+
+pub enum ScalarNode {
+    Literal { value: Value }
+    Column { name: str }
+    Neg { child: u64 }
+    Binary { op: ScalarOp, left: u64, right: u64 }
+    Func { name: str, args: Vec<u64> }
+    Cast { child: u64, kind: ColKind }
+    Case { whens: Vec<CaseWhen>, else_child: Option<u64> }
+    Cmp { op: CmpOp, left: u64, right: u64 }
+    And { left: u64, right: u64 }
+    Or { left: u64, right: u64 }
+    Not { child: u64 }
+    IsNull { child: u64, not: bool }
+}
+
+/// Flat scalar expression tree (indices into `nodes`); supports arithmetic,
+/// functions, CAST, searched CASE and boolean conditions for CASE.
+pub struct ScalarExpr {
+    pub nodes: Vec<ScalarNode>
+    pub root: u64
 }
 
 pub enum SelectList {
@@ -61,7 +100,7 @@ pub enum OrderKey {
 
 pub struct Assignment {
     pub col: str
-    pub value: Value
+    pub expr: ScalarExpr
 }
 
 pub struct OrderTerm {
@@ -258,7 +297,12 @@ priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
             i += 2
             continue
         }
-        if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' || c == '<' || c == '>' || c == '-' || c == '.' || c == '?' {
+        if c == '|' && i + 1 < n && sql.byte(i + 1) == '|' {
+            toks.push(Token { kind: .Sym, text: "||", num: 0, is_real: false })
+            i += 2
+            continue
+        }
+        if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' || c == '<' || c == '>' || c == '-' || c == '.' || c == '?' || c == '+' || c == '/' || c == '%' {
             let text: str = sql[i..i + 1].clone()
             toks.push(Token { kind: .Sym, text, num: 0, is_real: false })
             i += 1
@@ -324,6 +368,227 @@ priv fn take_col_ref(mut p: Parser) -> str fails { Error } {
         return out
     }
     first
+}
+
+priv fn push_scalar(mut nodes: Vec<ScalarNode>, node: ScalarNode) -> u64 {
+    let id = nodes.len()
+    nodes.push(node.clone())
+    id
+}
+
+priv fn scalar_func_supported(name: str) -> bool {
+    ci_eq(name, "lower") || ci_eq(name, "upper") || ci_eq(name, "length") ||
+    ci_eq(name, "substr") || ci_eq(name, "substring") || ci_eq(name, "trim") ||
+    ci_eq(name, "ltrim") || ci_eq(name, "rtrim") || ci_eq(name, "abs") ||
+    ci_eq(name, "round") || ci_eq(name, "coalesce") || ci_eq(name, "ifnull") ||
+    ci_eq(name, "nullif")
+}
+
+priv fn parse_scalar_primary(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {
+    if tok_is_word(p, "CASE") {
+        p.pos += 1
+        let whens: Vec<CaseWhen> = []
+        while tok_is_word(p, "WHEN") {
+            p.pos += 1
+            let cond = parse_scalar_or(mut p, mut nodes)?
+            expect_word(mut p, "THEN")?
+            let then_id = parse_scalar_add(mut p, mut nodes)?
+            whens.push(CaseWhen { cond, then: then_id })
+        }
+        if whens.len() == 0 { fail Error.Sql { msg: "CASE requires WHEN" } }
+        let else_child: Option<u64> = .None
+        if tok_is_word(p, "ELSE") {
+            p.pos += 1
+            else_child = .Some(parse_scalar_add(mut p, mut nodes)?)
+        }
+        expect_word(mut p, "END")?
+        return push_scalar(mut nodes, ScalarNode.Case { whens, else_child })
+    }
+    if tok_is_word(p, "CAST") {
+        p.pos += 1
+        expect_sym(mut p, "(")?
+        let child = parse_scalar_add(mut p, mut nodes)?
+        expect_word(mut p, "AS")?
+        let kind = parse_col_kind(mut p)?
+        expect_sym(mut p, ")")?
+        return push_scalar(mut nodes, ScalarNode.Cast { child, kind })
+    }
+    if tok_is_sym(p, "(") {
+        p.pos += 1
+        let id = parse_scalar_add(mut p, mut nodes)?
+        expect_sym(mut p, ")")?
+        return id
+    }
+    if p.toks[p.pos].kind is .Word && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].kind is .Sym && p.toks[p.pos + 1].text == "(" {
+        let name = p.toks[p.pos].text.clone()
+        if !scalar_func_supported(name) { fail Error.Sql { msg: "unknown scalar function: $name" } }
+        p.pos += 1
+        expect_sym(mut p, "(")?
+        let args: Vec<u64> = []
+        if !tok_is_sym(p, ")") {
+            let more = true
+            while more {
+                args.push(parse_scalar_add(mut p, mut nodes)?)
+                if tok_is_sym(p, ",") {
+                    p.pos += 1
+                } else {
+                    more = false
+                }
+            }
+        }
+        expect_sym(mut p, ")")?
+        return push_scalar(mut nodes, ScalarNode.Func { name, args })
+    }
+    // BLOB/string/number/NULL/? literal
+    let kind = p.toks[p.pos].kind
+    let can_lit = kind is .Str || kind is .Number || tok_is_word(p, "NULL") || tok_is_sym(p, "?") ||
+        (kind is .Word && ci_eq(p.toks[p.pos].text, "X") && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].kind is .Str)
+    if can_lit {
+        let v = parse_literal(mut p)?
+        return push_scalar(mut nodes, ScalarNode.Literal { value: v })
+    }
+    if p.toks[p.pos].kind is .Word {
+        let name = take_col_ref(mut p)?
+        return push_scalar(mut nodes, ScalarNode.Column { name })
+    }
+    fail Error.Sql { msg: "expected a scalar expression" }
+}
+
+priv fn parse_scalar_unary(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {
+    if tok_is_sym(p, "-") {
+        p.pos += 1
+        let child = parse_scalar_unary(mut p, mut nodes)?
+        return push_scalar(mut nodes, ScalarNode.Neg { child })
+    }
+    if tok_is_sym(p, "+") {
+        p.pos += 1
+        return parse_scalar_unary(mut p, mut nodes)?
+    }
+    parse_scalar_primary(mut p, mut nodes)?
+}
+
+priv fn parse_scalar_mul(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {
+    let left = parse_scalar_unary(mut p, mut nodes)?
+    let more = true
+    while more {
+        let op: Option<ScalarOp> = if tok_is_sym(p, "*") {
+            .Some(.Mul)
+        } else if tok_is_sym(p, "/") {
+            .Some(.Div)
+        } else if tok_is_sym(p, "%") {
+            .Some(.Mod)
+        } else {
+            .None
+        }
+        match op {
+            .Some(o) => {
+                p.pos += 1
+                let right = parse_scalar_unary(mut p, mut nodes)?
+                left = push_scalar(mut nodes, ScalarNode.Binary { op: o, left, right })
+            },
+            .None => more = false,
+        }
+    }
+    left
+}
+
+priv fn parse_scalar_add(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {
+    let left = parse_scalar_mul(mut p, mut nodes)?
+    let more = true
+    while more {
+        let op: Option<ScalarOp> = if tok_is_sym(p, "+") {
+            .Some(.Add)
+        } else if tok_is_sym(p, "-") {
+            .Some(.Sub)
+        } else if tok_is_sym(p, "||") {
+            .Some(.Concat)
+        } else {
+            .None
+        }
+        match op {
+            .Some(o) => {
+                p.pos += 1
+                let right = parse_scalar_mul(mut p, mut nodes)?
+                left = push_scalar(mut nodes, ScalarNode.Binary { op: o, left, right })
+            },
+            .None => more = false,
+        }
+    }
+    left
+}
+
+priv fn parse_scalar_not(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {
+    if tok_is_word(p, "NOT") {
+        p.pos += 1
+        let child = parse_scalar_not(mut p, mut nodes)?
+        return push_scalar(mut nodes, ScalarNode.Not { child })
+    }
+    if tok_is_sym(p, "(") {
+        // Boolean grouping; fall back to scalar parentheses only when not a
+        // boolean expression is handled by trying condition parse.
+        p.pos += 1
+        let id = parse_scalar_or(mut p, mut nodes)?
+        expect_sym(mut p, ")")?
+        return id
+    }
+    let left = parse_scalar_add(mut p, mut nodes)?
+    if tok_is_word(p, "IS") {
+        p.pos += 1
+        let not = false
+        if tok_is_word(p, "NOT") {
+            p.pos += 1
+            not = true
+        }
+        expect_word(mut p, "NULL")?
+        return push_scalar(mut nodes, ScalarNode.IsNull { child: left, not })
+    }
+    let op = parse_cmp_op(mut p)?
+    let right = parse_scalar_add(mut p, mut nodes)?
+    push_scalar(mut nodes, ScalarNode.Cmp { op, left, right })
+}
+
+priv fn parse_scalar_and(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {
+    let left = parse_scalar_not(mut p, mut nodes)?
+    let more = true
+    while more {
+        if tok_is_word(p, "AND") {
+            p.pos += 1
+            let right = parse_scalar_not(mut p, mut nodes)?
+            left = push_scalar(mut nodes, ScalarNode.And { left, right })
+        } else {
+            more = false
+        }
+    }
+    left
+}
+
+priv fn parse_scalar_or(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {
+    let left = parse_scalar_and(mut p, mut nodes)?
+    let more = true
+    while more {
+        if tok_is_word(p, "OR") {
+            p.pos += 1
+            let right = parse_scalar_and(mut p, mut nodes)?
+            left = push_scalar(mut nodes, ScalarNode.Or { left, right })
+        } else {
+            more = false
+        }
+    }
+    left
+}
+
+priv fn parse_scalar_expr(mut p: Parser) -> ScalarExpr fails { Error } {
+    let nodes: Vec<ScalarNode> = []
+    let root = parse_scalar_add(mut p, mut nodes)?
+    ScalarExpr { nodes, root }
+}
+
+priv fn scalar_simple_col(expr: ScalarExpr) -> Option<str> {
+    if expr.nodes.len() != 1 || expr.root != 0 { return .None }
+    match expr.nodes[0] {
+        .Column { name } => .Some(name.clone()),
+        _ => .None,
+    }
 }
 
 priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
@@ -425,6 +690,19 @@ priv fn bind_value(v: Value, params: Vec<Value>) -> Value {
     }
 }
 
+priv fn bind_scalar(expr: ScalarExpr, params: Vec<Value>) -> ScalarExpr {
+    let nodes: Vec<ScalarNode> = []
+    let old_nodes: Vec<ScalarNode> = expr.nodes.clone()
+    for node in move old_nodes {
+        match node {
+            .Literal { value } => nodes.push(ScalarNode.Literal { value: bind_value(value, params) }),
+            .Func { name, args } => nodes.push(ScalarNode.Func { name, args }),
+            other => nodes.push(other),
+        }
+    }
+    ScalarExpr { nodes, root: expr.root }
+}
+
 priv fn bind_values(move values: Vec<Value>, params: Vec<Value>) -> Vec<Value> {
     let out: Vec<Value> = []
     for v in values { out.push(bind_value(v, params)) }
@@ -490,7 +768,7 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
         .Update { table, sets, cond } => {
             let new_sets: Vec<Assignment> = []
             for a in sets {
-                new_sets.push(Assignment { col: a.col.clone(), value: bind_value(a.value, params) })
+                new_sets.push(Assignment { col: a.col.clone(), expr: bind_scalar(a.expr, params) })
             }
             Stmt.Update { table, sets: new_sets, cond: bind_where(cond, params)? }
         },
@@ -502,10 +780,23 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
                 let JoinClause { kind, table: jt, cond: jc } = j
                 new_joins.push(JoinClause { kind, table: bind_table_ref(jt.clone(), params)?, cond: bind_where(jc.clone(), params)? })
             }
+            let new_cols: SelectList = match cols {
+                .All => SelectList.All,
+                .Items(items) => {
+                    let out_items: Vec<SelectItem> = []
+                    for it in move items {
+                        match it {
+                            .Expr { expr, alias } => out_items.push(SelectItem.Expr { expr: bind_scalar(expr, params), alias }),
+                            other => out_items.push(other),
+                        }
+                    }
+                    SelectList.Items(out_items)
+                },
+            }
             let new_limit: Option<Value> = match limit { .Some(v) => .Some(bind_value(v, params)), .None => .None }
             let new_offset: Option<Value> = match offset { .Some(v) => .Some(bind_value(v, params)), .None => .None }
             Stmt.Select {
-                table: new_table, joins: new_joins, cols, distinct,
+                table: new_table, joins: new_joins, cols: new_cols, distinct,
                 cond: bind_where(cond, params)?, group_by, having: bind_where(having, params)?,
                 order_by, limit: new_limit, offset: new_offset,
             }
@@ -977,8 +1268,8 @@ priv fn parse_update(mut p: Parser) -> Stmt fails { Error } {
     while more {
         let col = take_name(mut p)?
         expect_sym(mut p, "=")?
-        let value = parse_literal(mut p)?
-        sets.push(Assignment { col, value })
+        let expr = parse_scalar_expr(mut p)?
+        sets.push(Assignment { col, expr })
         if tok_is_sym(p, ",") {
             p.pos += 1
         } else {
@@ -1007,13 +1298,16 @@ priv fn parse_select_item(mut p: Parser) -> SelectItem fails { Error } {
         }
         return SelectItem.Aggregate { call, alias }
     }
-    let name = take_col_ref(mut p)?
+    let expr = parse_scalar_expr(mut p)?
     let alias: Option<str> = .None
     if tok_is_word(p, "AS") {
         p.pos += 1
         alias = .Some(take_name(mut p)?)
     }
-    SelectItem.Column { name, alias }
+    match scalar_simple_col(expr) {
+        .Some(name) => SelectItem.Column { name, alias },
+        .None => SelectItem.Expr { expr, alias },
+    }
 }
 
 priv fn table_clause_word(word: str) -> bool {

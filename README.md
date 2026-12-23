@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-103%20Blood%20%2B%2026%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-104%20Blood%20%2B%2026%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="Status" src="https://img.shields.io/badge/status-prototype%20%E2%86%92%20v1.0-orange">
 </p>
@@ -168,7 +168,8 @@ node --test node/test/sqlpp.test.mjs
 
 ### SQL layer
 - B+tree tables keyed by hidden rowid / `INTEGER PRIMARY KEY`; per-table/per-index `TMET` root metadata pages; overflow chains; leaf merges; freelist reuse; `VACUUM`.
-- SQL: `CREATE TABLE`, `[UNIQUE] INDEX` (with `IF NOT EXISTS`), `DROP` (`IF EXISTS`), `ALTER ADD COLUMN`, `ALTER RENAME TO`, `ALTER RENAME [COLUMN] ... TO ...`, INTEGER/TEXT range + composite equality indexes, multi-row `INSERT`, `UPDATE` (including IPK moves), `DELETE`, `VACUUM`, session `BEGIN/COMMIT/ROLLBACK`.
+- SQL: `CREATE TABLE`, `[UNIQUE] INDEX` (with `IF NOT EXISTS`), `DROP` (`IF EXISTS`), `ALTER ADD COLUMN`, `ALTER RENAME TO`, `ALTER RENAME [COLUMN] ... TO ...`, INTEGER/TEXT range + composite equality indexes, multi-row `INSERT`, `UPDATE` (including expressions/IPK moves), `DELETE`, `VACUUM`, session `BEGIN/COMMIT/ROLLBACK`.
+- Scalar expressions (SELECT projections + UPDATE SET as of M7a-3): arithmetic `+ - * / %`, unary `-`, string concat `||`, parentheses, `CASE WHEN ... THEN ... ELSE ... END` (comparisons/AND/OR/NOT/IS NULL), `CAST(expr AS INTEGER|TEXT|REAL|BLOB)`, `COALESCE`/`IFNULL`/`NULLIF`, and functions `lower/upper/length/substr/trim/ltrim/rtrim/abs/round`; `?` parameters bind inside expressions; arithmetic/string/comparison SQL NULL semantics (division/modulo by zero → NULL).
 - Queries: `SELECT [DISTINCT]`, `INNER/LEFT/CROSS JOIN`, `WHERE` with three-valued NULL logic, `IN`/`EXISTS` uncorrelated subqueries, derived tables, `GROUP BY`/`HAVING`, `COUNT/SUM/AVG/MIN/MAX`, `ORDER BY`/`LIMIT/OFFSET`, aliases/qualified columns.
 - Prepared statements with `?` bind parameters in values, `UPDATE` assignments/WHERE, `DELETE`/`SELECT` predicates, `IN`/`BETWEEN`, subqueries, JOIN `ON`, `LIKE` patterns and `LIMIT`/`OFFSET` (currently binds by cloning the AST per execution — plan cache is roadmap; identifiers/DDL remain literal-only).
 - Constraints: `NOT NULL`, `UNIQUE` (auto single-column indexes).
@@ -185,8 +186,8 @@ node --test node/test/sqlpp.test.mjs
 <summary><b>Detailed limits & roadmap gaps</b></summary>
 
 - **Types:** `NULL`, `INTEGER`, `TEXT`, `REAL` (f64; integer literals/params are coerced to REAL in REAL columns), `BLOB` (hex `X'...'` literals + bind APIs), including REAL/BLOB compare/order/aggregate (SUM/AVG numeric; integer AVG remains integer division) and hash-based secondary/unique index maintenance (planner falls back to table scan for REAL/BLOB predicates).
-- **Not supported yet:** views, CTE, correlated/scalar subqueries, RIGHT/FULL/USING/comma joins, `UPSERT`, `DEFAULT/AUTOINCREMENT/CHECK/FK`, expressions/arithmetic in SQL, placeholders in identifiers/DDL, SAVEPOINT, SQLite byte-format compatibility, multi-node/distributed.
-- **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go driver statements parse/prepare per execution unless caller reuses prepared statements; no JSON/date types.
+- **Not supported yet:** views, CTE, correlated/scalar subqueries, RIGHT/FULL/USING/comma joins, `UPSERT`, `DEFAULT/AUTOINCREMENT/CHECK/FK`, scalar expressions inside WHERE/ON/HAVING/GROUP BY/ORDER BY (SELECT projections and UPDATE SET only so far; WHERE remains column/predicate grammar), simple-form CASE, placeholders in identifiers/DDL, SAVEPOINT, SQLite byte-format compatibility, multi-node/distributed.
+- **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go driver statements parse/prepare per execution unless caller reuses prepared statements; no JSON/date types; UPDATE expressions/aggregate expression rules follow the SQL subset above.
 - **Durability/performance:** tmpfs benchmark numbers; real-disk fsync cost still being optimized (further group commit, plan/schema/page caches); `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active).
 - **Scope:** single-server embedded database. See [DESIGN.md](DESIGN.md) for architecture, file formats, protocol and detailed limitations; [BENCHMARKS.md](BENCHMARKS.md) for full results and caveats.
 
