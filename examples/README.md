@@ -103,4 +103,9 @@ M4ze fresh results (`16×300×32`):
 - `batch_shared`: 20,622 tx/s (~660k rows/s, 0 conflicts) vs SQLite3 24,738 (~792k rows/s, 92k busy) → 0.83×.
 - `batch_insert`: 12,722 tx/s (~407k rows/s, 22 conflicts) vs SQLite3 9,880 (~316k row-writes/s, 294k busy) → **1.29× ahead**.
 
-Remaining gaps: per-row INSERT statement overhead, shared-range update execution vs SQLite C; see `BENCHMARKS.md`.
+M4zf fresh results (`16×300×32`):
+- `batch_tables`: 29,451 tx/s (~942k row-writes/s, 0 conflicts) vs SQLite3 29,360 (~940k, 64k busy) → **1.00× parity**.
+- `batch_shared`: 22,488 tx/s (~720k rows/s, 0 conflicts) vs SQLite3 24,195 (~774k, 93k busy) → **0.93×**.
+- `batch_insert`: 12,146 tx/s (~389k rows/s, 56 conflicts) vs SQLite3 9,606 (~307k, 314k busy) → **1.26× ahead**.
+
+Also see `examples/differential_test.py` for randomized SQL differential checks against SQLite3 (seeds 1/42/7 matched 44 statements each).

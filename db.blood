@@ -317,6 +317,18 @@ pub fn Db.backup_to(mut db: Db, dest: str) -> () needs { std.sys.Fs } fails { Er
     try {
         let _ = std.sys.Fs.copy_file(src, dest)?
     } catch { std.sys.IoError { .. } => fail Error.Io }
+    // Carry the per-page main-file checksum sidecar with the backup so opening
+    // the backup can validate its pages (loose base-txid check for fresh WAL).
+    let src_sum: str = "${src}-sum"
+    let dest_sum: str = "${dest}-sum"
+    let has_sum: bool = try {
+        std.sys.Fs.exists(src_sum)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    if has_sum {
+        try {
+            let _ = std.sys.Fs.copy_file(src_sum, dest_sum)?
+        } catch { std.sys.IoError { .. } => fail Error.Io }
+    }
 }
 
 /// Restores `db` from a SQL dump file or a binary backup created by
@@ -360,7 +372,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs } fails
     let _ = db.exec_script(script)?
 }
 
-const DOT_HELP: str = ".help              show this help\n.tables            list table names\n.schema [TABLE]    show CREATE TABLE/INDEX statements\n.dump [FILE]       SQL dump to stdout or FILE\n.backup FILE       checkpoint and write a binary backup\n.restore FILE      restore from a SQL dump or binary backup\n.checkpoint        checkpoint WAL into the main database file\n.quit / .exit      leave the shell\nSQL statements run when a line ends with ';' (multi-line accumulates).\n"
+const DOT_HELP: str = ".help              show this help\n.tables            list table names\n.schema [TABLE]    show CREATE TABLE/INDEX statements\n.read FILE         execute SQL statements from FILE\n.dump [FILE]       SQL dump to stdout or FILE\n.backup FILE       checkpoint and write a binary backup\n.restore FILE      restore from a SQL dump or binary backup\n.checkpoint        checkpoint WAL into the main database file\n.quit / .exit      leave the shell\nSQL statements run when a line ends with ';' (multi-line accumulates).\n"
 
 /// Executes one CLI dot command line (starting with `.`), returning output or
 /// `.Quit`. Used by the interactive REPL and testable without stdio.
@@ -392,6 +404,18 @@ pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs } f
     if cmd == ".schema" {
         let text = Db.schema_sql_for(mut db, arg)?
         return .Output { text }
+    }
+    if cmd == ".read" {
+        if arg.len() == 0 { fail Error.Sql { msg: "usage: .read FILE" } }
+        let raw_bytes: Vec<u8> = try {
+            std.sys.Fs.read(arg)?
+        } catch { std.sys.IoError { .. } => fail Error.Io }
+        let b = std.bytes.Bytes.from_vec(move raw_bytes)
+        let text: str = try {
+            b.to_str()?
+        } catch { std.Malformed { .. } => fail Error.Sql { msg: "read file is not valid UTF-8" } }
+        let _ = db.exec_script(text)?
+        return .Output { text: "" }
     }
     if cmd == ".dump" {
         let text = Db.dump_sql(mut db)?
@@ -2125,6 +2149,39 @@ priv enum ProjItem {
 }
 
 
+priv fn where_covered_by_ipk_range(cond: Where, preds: Vec<Pred>, pred_idx: Vec<u64>, pk_col: u64) -> bool {
+    match cond.root {
+        .None => return false,
+        .Some(_) => {},
+    }
+    if pk_col == NO_PK || preds.len() == 0 { return false }
+    let pred_nodes: u64 = 0
+    let i: u64 = 0
+    while i < cond.nodes.len() {
+        match cond.nodes[i] {
+            .Pred { .. } => pred_nodes += 1,
+            .And { .. } => {},
+            _ => return false,
+        }
+        i += 1
+    }
+    if pred_nodes != preds.len() { return false }
+    let pi: u64 = 0
+    while pi < preds.len() {
+        if pred_idx[pi] != pk_col { return false }
+        match preds[pi].op {
+            .Eq | .Lt | .Le | .Gt | .Ge => {},
+            .Ne => return false,
+        }
+        match preds[pi].value {
+            .Int(_) => {},
+            _ => return false,
+        }
+        pi += 1
+    }
+    true
+}
+
 priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
@@ -2141,6 +2198,40 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     }
     let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(cols, preds)?
+    if where_covered_by_ipk_range(cond, preds, pred_idx, pk_col) && pk_col != NO_PK && set_idx.len() > 0 {
+        let rk = key_range(pk_col, preds, pred_idx)
+        if rk.narrowed && !rk.empty {
+            let eligible = true
+            let ci2: u64 = 0
+            while ci2 < cols.len() {
+                if !(cols[ci2].kind is .Int) { eligible = false }
+                ci2 += 1
+            }
+            let idx2: u64 = 0
+            while idx2 < catalog.indexes.len() {
+                if catalog.indexes[idx2].table == catalog.tables[ti].name { eligible = false }
+                idx2 += 1
+            }
+            let si2: u64 = 0
+            let vals2: Vec<i64> = []
+            while si2 < set_idx.len() {
+                if set_idx[si2] == pk_col { eligible = false }
+                match set_vals[si2] {
+                    .Int(v) => vals2.push(v),
+                    _ => eligible = false,
+                }
+                si2 += 1
+            }
+            if eligible {
+                let res = btree_patch_int_range(e, mut tx, catalog.tables[ti].root, KeyBounds {
+                    has_lo: rk.has_lo, lo: rk.lo, has_hi: rk.has_hi, hi: rk.hi,
+                }, cols.len(), set_idx, vals2)?
+                if res.1 {
+                    return .Changed { affected: res.0 }
+                }
+            }
+        }
+    }
     let col_map = resolve_where_cols(cols, cond)?
     let sub_map = prepare_subs(e, mut tx, catalog, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?

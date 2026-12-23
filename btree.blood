@@ -488,6 +488,96 @@ pub fn btree_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u
     insert_or_put(e, mut tx, root, key, value, true)?
 }
 
+/// Fast path for pure IPK-range UPDATE on all-INTEGER, non-overflow rows:
+/// walks the tree once and patches fixed-width encoded cells directly in the
+/// leaf page bytes (no StoredEntry decode/encode). Returns `(affected, ok)`;
+/// `ok=false` means a row failed the fixed-width all-Int layout check and the
+/// caller should fall back to general SQL update (same new values are idempotent).
+pub fn btree_patch_int_range(e: view Engine, mut tx: WriteTx, root: u64, bounds: KeyBounds, cols: u64, col_offsets: Vec<u64>, values: Vec<i64>) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
+    let affected: u64 = 0
+    let ok: bool = true
+    patch_int_range_rec(e, mut tx, root, bounds, cols, col_offsets, values, mut affected, mut ok)?
+    (affected, ok)
+}
+
+priv fn patch_int_range_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bounds: KeyBounds, cols: u64, col_offsets: Vec<u64>, values: Vec<i64>, mut affected: u64, mut ok: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if !ok { return true }
+    let pv = tx.read(e, page_id)?
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kind = btree_page_kind(page)
+    if kind == NODE_LEAF {
+        let count = b_u16(page, 2).to_u64()
+        let row_len = cols * 9
+        let at: u64 = NODE_HEADER
+        let changed = false
+        let ei: u64 = 0
+        while ei < count && ok {
+            if at + 12 > PAGE_SIZE { fail Error.Corrupt }
+            let key = b_u64(page, at)
+            let raw_len = b_u32(page, at + 8)
+            let payload_len = (raw_len & PAYLOAD_MASK).to_u64()
+            if at + 12 + payload_len > PAGE_SIZE { fail Error.Corrupt }
+            let in_range = !(bounds.has_lo && key < bounds.lo) && !(bounds.has_hi && key > bounds.hi)
+            if in_range {
+                if (raw_len & OVERFLOW_BIT) != 0 || payload_len != row_len {
+                    ok = false
+                    break
+                }
+                let data_at = at + 12
+                let ci: u64 = 0
+                while ci < cols {
+                    if page.byte(data_at + ci * 9) != 1 {
+                        ok = false
+                        break
+                    }
+                    ci += 1
+                }
+                if ok {
+                    let pi: u64 = 0
+                    while pi < col_offsets.len() {
+                        let o = data_at + col_offsets[pi] * 9 + 1
+                        let raw_u = values[pi].to_u64()
+                        let k: u64 = 0
+                        while k < 8 {
+                            page.set(o + k, ((raw_u >> (k * 8)) & 0xffu64).to_u8())
+                            k += 1
+                        }
+                        pi += 1
+                    }
+                    affected += 1
+                    changed = true
+                }
+            }
+            at += 12 + payload_len
+            ei += 1
+        }
+        if changed {
+            tx.write(page_id, page.view_of())?
+        }
+        return true
+    }
+    if kind != NODE_INTERNAL { fail Error.Corrupt }
+    let node = decode_internal(page)?
+    let prev_has = false
+    let prev: u64 = 0
+    let idx: u64 = 0
+    while idx < node.entries.len() {
+        let high = node.entries[idx].sep
+        let intersect = !(bounds.has_hi && prev_has && prev > bounds.hi) && !(bounds.has_lo && high <= bounds.lo)
+        if intersect && ok {
+            patch_int_range_rec(e, mut tx, node.entries[idx].child, bounds, cols, col_offsets, values, mut affected, mut ok)?
+        }
+        prev_has = true
+        prev = high
+        idx += 1
+    }
+    let intersect_right = !(bounds.has_hi && prev_has && prev > bounds.hi)
+    if intersect_right && ok {
+        patch_int_range_rec(e, mut tx, node.rightmost, bounds, cols, col_offsets, values, mut affected, mut ok)?
+    }
+    true
+}
+
 /// Replaces encoded values for an existing sorted key batch by walking the
 /// tree once and rewriting each touched leaf page once (no per-row leaf
 /// decode/encode loop). Only inline values are handled; returns false (with

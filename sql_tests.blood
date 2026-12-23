@@ -2374,3 +2374,28 @@ test "explicit SqlTx catalog cache invalidates across splits and DDL" {
         assert re.len() == 1 && t_is_text(re[0][0], "a")
     }
 }
+
+test "INTEGER fast range UPDATE patches all-int rows and falls back on NULL cells" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-int-patch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE ip (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO ip VALUES (1, 1, 1), (2, 2, 2), (3, 3, NULL), (4, 4, 4)")?)?
+        t_changed(db.exec("UPDATE ip SET b = 77 WHERE id >= 1 AND id <= 4")?)?
+        let (_, r1) = t_rows(db.exec("SELECT id, b FROM ip WHERE id >= 1 AND id <= 4 ORDER BY id")?)?
+        assert r1.len() == 4
+        assert t_is_int(r1[0][1], 77) && t_is_int(r1[1][1], 77)
+        assert t_is_int(r1[2][1], 77) && t_is_int(r1[3][1], 77)
+        // Multi-column integer assignment over a range.
+        t_changed(db.exec("UPDATE ip SET a = 9, b = 8 WHERE id >= 2 AND id <= 3")?)?
+        let (_, r2) = t_rows(db.exec("SELECT a, b FROM ip WHERE id = 3")?)?
+        assert r2.len() == 1 && t_is_int(r2[0][0], 9) && t_is_int(r2[0][1], 8)
+        // Non-INTEGER assignment and NULL assignment fall back cleanly.
+        t_changed(db.exec("UPDATE ip SET b = NULL WHERE id >= 1 AND id <= 2")?)?
+        let (_, r3) = t_rows(db.exec("SELECT COUNT(*) FROM ip WHERE b IS NULL")?)?
+        assert t_is_int(r3[0][0], 2)
+    }
+}

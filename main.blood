@@ -150,7 +150,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         return 1
     }
     if args[0] == "--help" || args[0] == "-h" {
-        std.sys.Stdio.write_out("usage: sqlpp <db-path> [sql]\n       sqlpp --repl <db-path>\n       sqlpp --bench\n       sqlpp --bench-writers [WORKERS] [TXNS]\n       sqlpp --bench-scaling [TXNS]\n       sqlpp --bench-app [WORKERS] [TXNS] [THINK_US]\n       sqlpp --bench-profile [WORKERS] [TXNS]\n       sqlpp --bench-heavy [WORKERS] [TXNS] [BATCH]\n\nInteractive dot commands:\n  .help  .tables  .schema [TABLE]  .dump [FILE]\n  .backup FILE  .restore FILE  .checkpoint  .quit/.exit\n")?
+        std.sys.Stdio.write_out("usage: sqlpp <db-path> [sql]\n       sqlpp --repl <db-path>\n       sqlpp --bench\n       sqlpp --bench-writers [WORKERS] [TXNS]\n       sqlpp --bench-scaling [TXNS]\n       sqlpp --bench-app [WORKERS] [TXNS] [THINK_US]\n       sqlpp --bench-profile [WORKERS] [TXNS]\n       sqlpp --bench-heavy [WORKERS] [TXNS] [BATCH]\n\nInteractive dot commands:\n  .help  .tables  .schema [TABLE]  .read FILE  .dump [FILE]\n  .backup FILE  .restore FILE  .checkpoint  .quit/.exit\n")?
         return 0
     }
     if args[0] == "--bench-heavy-worker" {

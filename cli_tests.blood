@@ -199,3 +199,35 @@ test "CLI backup and restore from SQL dump and binary backup" {
         Db.close(move db3)
     }
 }
+
+test "CLI .read executes SQL file and backup checksum detects corruption" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-cli-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let script_path = std.r#test.TempDir.join(tmp, "script.sql")?
+        let bin_path = std.r#test.TempDir.join(tmp, "backup.db")?
+        let db = Db.open(path)?
+        let script = "CREATE TABLE rd (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO rd VALUES (1, 'a'), (2, 'b'); UPDATE rd SET v = 'c' WHERE id = 2;"
+        let sb = std.bytes.Bytes.new()
+        sb.push_str(script)
+        std.sys.Fs.write(script_path, sb.into_vec())?
+        let out = ct_output(mut db, ".read ${script_path}")?
+        assert out.len() == 0
+        let rows = ct_rows(db.exec("SELECT id, v FROM rd ORDER BY id")?)?
+        assert rows.len() == 2 && ct_is_text(rows[1][1], "c")
+        t_changed(db.exec("INSERT INTO rd VALUES (3, 'z')")?)?
+        let _ = ct_output(mut db, ".backup ${bin_path}")?
+        Db.close(move db)
+        assert std.sys.Fs.exists("${bin_path}-sum")?
+        let raw = std.sys.Fs.read(bin_path)?
+        let rb = std.bytes.Bytes.from_vec(move raw)
+        rb.set(PAGE_SIZE + 10, 0xaa)
+        std.sys.Fs.write(bin_path, rb.into_vec())?
+        let detected: bool = try {
+            let _ = Db.open(bin_path)?
+            false
+        } catch { Error.Corrupt => true, err => fail err }
+        assert detected
+    }
+}

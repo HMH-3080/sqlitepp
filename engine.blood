@@ -408,14 +408,14 @@ priv fn write_main_checksum(mut e: Engine, base_txid: u64, pages: u64) needs { s
 /// a crash mid-checkpoint that overwrote main before resetting the WAL). A
 /// malformed/stale sidecar is ignored so crash windows never fail recovery;
 /// a matching sidecar with a bad page checksum fails `Error.Corrupt`.
-priv fn validate_main_checksum(e: view Engine) needs { std.sys.Fs } fails { Error } {
+priv fn validate_main_checksum(e: view Engine, require_wal_base: bool) needs { std.sys.Fs } fails { Error } {
     let size = file_size_raw(e.sum_raw)?
     if size < MAIN_SUM_HEADER { return }
     let hb_vec = read_exact_raw(e.sum_raw, 0, MAIN_SUM_HEADER)?
     let hb = std.bytes.Bytes.from_vec(move hb_vec)
     let hv = hb.view_of()
     if chk_u32(hv, 0) != MAIN_SUM_MAGIC { return }
-    if chk_u64(hv, 8) != e.base_txid { return }
+    if require_wal_base && chk_u64(hv, 8) != e.base_txid { return }
     let pages = chk_u64(hv, 16)
     if pages != e.base_pages { return }
     if size != MAIN_SUM_HEADER + pages * 4 { return }
@@ -708,8 +708,10 @@ priv fn init_engine(mut e: Engine) needs { std.sys.Fs } fails { Error } {
     let db_pages = db_size / PAGE_SIZE
     let wal_size = file_size_raw(e.wal_raw)?
     if wal_size == 0 {
-        // Fresh database: write the empty WAL header anchored at the main file.
+        // Fresh database/backup: write the empty WAL header anchored at the
+        // main file and validate copied sidecar checksums if present.
         reset_wal_to_main(mut e, db_pages)?
+        validate_main_checksum(e, false)?
         return
     }
     if wal_size < WAL_HEADER_SIZE {
@@ -739,7 +741,7 @@ priv fn init_engine(mut e: Engine) needs { std.sys.Fs } fails { Error } {
     e.page_count = header.base_pages
     e.wal_end = WAL_HEADER_SIZE
     scan_wal_from(mut e, WAL_HEADER_SIZE, wal_size, true)?
-    validate_main_checksum(e)?
+    validate_main_checksum(e, true)?
 }
 
 priv fn write_idx_header(e: view Engine, salt: u64, base_txid: u64, base_pages: u64) needs { std.sys.Fs } fails { Error } {

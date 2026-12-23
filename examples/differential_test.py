@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Differential SQL test: run identical schema/data/queries against Sqlite++
+and SQLite3 and compare result rows.
+
+Usage: python3 examples/differential_test.py [--seed N] [--sqlpp /tmp/sqlpp]
+"""
+import argparse
+import os
+import random
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+def render(v):
+    if v is None:
+        return "NULL"
+    return str(v)
+
+
+def sqlpp_query(sqlpp, db_path, query):
+    proc = subprocess.run([sqlpp, db_path, query], text=True, capture_output=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"sqlpp failed for [{query}]: {proc.stderr.strip()}")
+    lines = [line for line in proc.stdout.splitlines() if line != ""]
+    if not lines:
+        return []
+    # first line is TSV header
+    rows = []
+    for line in lines[1:]:
+        rows.append(tuple(line.split("\t")))
+    return rows
+
+
+def sqlite_query(conn, query):
+    cur = conn.execute(query)
+    rows = cur.fetchall()
+    return [tuple(render(v) for v in row) for row in rows]
+
+
+def build_expr(rng, max_depth=2):
+    if max_depth <= 0 or rng.random() < 0.25:
+        kind = rng.randrange(8)
+        if kind == 0:
+            op = rng.choice(["=", "!=", "<", "<=", ">", ">="])
+            return f"id {op} {rng.randint(1, 60)}"
+        if kind == 1:
+            op = rng.choice(["=", "!=", "<", "<=", ">", ">="])
+            return f"grp {op} {rng.randint(0, 4)}"
+        if kind == 2:
+            op = rng.choice(["=", "!=", "<", "<=", ">", ">="])
+            return f"val {op} {rng.randint(0, 100)}"
+        if kind == 3:
+            return rng.choice(["val IS NULL", "val IS NOT NULL", "name IS NULL", "name IS NOT NULL"])
+        if kind == 4:
+            vals = ", ".join(str(rng.randint(0, 4)) for _ in range(rng.randint(1, 3)))
+            return f"grp {'NOT ' if rng.random() < 0.3 else ''}IN ({vals})"
+        if kind == 5:
+            lo, hi = rng.randint(0, 50), rng.randint(51, 100)
+            return f"val {'NOT ' if rng.random() < 0.3 else ''}BETWEEN {lo} AND {hi}"
+        if kind == 6:
+            pat = rng.choice(["a%", "%b%", "_x%", "item_%", "%9"])
+            return f"name {'NOT ' if rng.random() < 0.3 else ''}LIKE '{pat}'"
+        # column-column comparison not usually meaningful across text/int; compare id/val only
+        op = rng.choice(["<", "<=", ">", ">=", "=", "!="])
+        return f"grp {op} id"
+    left = build_expr(rng, max_depth - 1)
+    right = build_expr(rng, max_depth - 1)
+    r = rng.random()
+    if r < 0.4:
+        return f"({left}) AND ({right})"
+    if r < 0.75:
+        return f"({left}) OR ({right})"
+    return f"NOT ({left})"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--sqlpp", default="/tmp/sqlpp")
+    args = ap.parse_args()
+    rng = random.Random(args.seed)
+    tmpdir = tempfile.mkdtemp(prefix="sqlpp-diff-")
+    try:
+        sp_db = os.path.join(tmpdir, "sqlpp.db")
+        sq_db = os.path.join(tmpdir, "sqlite.db")
+        rows = []
+        names = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "Iota", "Kappa"]
+        for i in range(1, 61):
+            grp = rng.randint(0, 4)
+            name = f"{names[rng.randrange(len(names))]}_{i % 7}"
+            val = None if i % 11 == 0 else rng.randint(0, 100)
+            rows.append((i, grp, name, val))
+        setup = "CREATE TABLE t (id INTEGER PRIMARY KEY, grp INTEGER, name TEXT, val INTEGER);\n"
+        inserts = []
+        for r in rows:
+            n = "NULL" if r[3] is None else str(r[3])
+            ins = f"INSERT INTO t VALUES ({r[0]}, {r[1]}, '{r[2]}', {n})"
+            inserts.append(ins)
+        setup += ";\n".join(inserts) + ";\n"
+
+        p = subprocess.run([args.sqlpp, sp_db, setup], text=True, capture_output=True)
+        if p.returncode != 0:
+            sys.stderr.write(f"sqlpp setup failed: {p.stderr}\n")
+            return 1
+        conn = sqlite3.connect(sq_db)
+        conn.executescript(setup)
+
+        queries = [
+            "SELECT id, name, val FROM t ORDER BY id LIMIT 10 OFFSET 5",
+            "SELECT id, val FROM t WHERE val IS NULL ORDER BY id",
+            "SELECT grp, COUNT(*) AS n, SUM(val) AS total, MIN(val) AS mn, MAX(val) AS mx FROM t GROUP BY grp HAVING COUNT(*) >= 5 ORDER BY grp",
+            "SELECT name, val FROM t WHERE name LIKE 'alpha%' ORDER BY id",
+            "SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE val >= 90) ORDER BY id",
+            "SELECT a.id, b.id FROM t AS a LEFT JOIN t AS b ON a.val = b.val AND a.id < b.id WHERE a.id <= 8 ORDER BY a.id, b.id",
+            "SELECT d.grp, d.n FROM (SELECT grp, COUNT(*) AS n FROM t GROUP BY grp) AS d WHERE d.n > 3 ORDER BY d.grp",
+        ]
+        for _ in range(30):
+            queries.append(f"SELECT id, grp, name, val FROM t WHERE {build_expr(rng, 2)} ORDER BY id")
+
+        # Random UPDATE/DELETE sequence; compare final table.
+        for k in range(6):
+            if k % 3 == 2:
+                stmt = f"DELETE FROM t WHERE {build_expr(rng, 1)}"
+            else:
+                stmt = f"UPDATE t SET val = {rng.randint(0, 100)} WHERE {build_expr(rng, 1)}"
+            queries.append(stmt)
+        queries.append("SELECT id, grp, name, val FROM t ORDER BY id")
+
+        passed = 0
+        for q in queries:
+            sp_rows = sqlpp_query(args.sqlpp, sp_db, q)
+            sq_rows = sqlite_query(conn, q)
+            if sp_rows != sq_rows:
+                print(f"MISMATCH for {q}\n  sqlpp ={sp_rows}\n  sqlite={sq_rows}")
+                return 1
+            passed += 1
+        conn.close()
+        print(f"differential ok: seed={args.seed}, {passed} statements matched")
+        return 0
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

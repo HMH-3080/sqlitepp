@@ -350,3 +350,52 @@ test "shared engines allocate unique page ids across processes without conflicts
         Engine.close(move e2)
     }
 }
+
+test "shared engines recover from corrupted WAL index and missing allocator sidecars" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-sidecars")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let idx_path = "$path-idx"
+        let alloc_path = "$path-alloc"
+        let p1 = t_page(81)
+        let p2 = t_page(82)
+        let p3 = t_page(83)
+        let e1 = Engine.open_shared(path)?
+        let t1 = e1.begin_write(.Snapshot)?
+        t1.write(1, p1.view_of())?
+        let c1 = e1.commit(move t1)?
+        assert c1 is .Committed
+        Engine.close(move e1)
+
+        // Garbage index header/tail and missing allocator must be repaired on
+        // reopen; WAL remains source of truth.
+        let garbage = std.bytes.Bytes.zeroed(96)
+        garbage.set(0, 0xde)
+        garbage.set(64, 0xad)
+        std.sys.Fs.write(idx_path, garbage.into_vec())?
+        let afd = std.sys.Fs.open(alloc_path, .ReadWrite)?
+        defer std.sys.close_quiet(move afd)
+        let _ = std.sys.Fs.truncate(afd, 0)?
+
+        let e2 = Engine.open_shared(path)?
+        let r1 = e2.begin_read()?
+        assert r1.read(e2, 1)? == p1
+        e2.end_read(move r1)
+        let t2 = e2.begin_write(.Snapshot)?
+        t2.write(2, p2.view_of())?
+        let c2 = e2.commit(move t2)?
+        assert c2 is .Committed
+        let t3 = e2.begin_write(.Snapshot)?
+        t3.write(3, p3.view_of())?
+        let c3 = e2.commit(move t3)?
+        assert c3 is .Committed
+        Engine.close(move e2)
+
+        let e3 = Engine.open_shared(path)?
+        let r2 = e3.begin_read()?
+        assert r2.read(e3, 1)? == p1 && r2.read(e3, 2)? == p2 && r2.read(e3, 3)? == p3
+        e3.end_read(move r2)
+        Engine.close(move e3)
+    }
+}
