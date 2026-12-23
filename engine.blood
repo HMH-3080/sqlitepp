@@ -215,7 +215,7 @@ priv fn lock_raw(raw: i32, how: std.os.FlockMode) -> () needs { std.sys.Fs } fai
     // sections; fall back to blocking flock for long waits/overload.
     if how is .Exclusive {
         let spins: u64 = 0
-        while spins < 32 {
+        while spins < 512 {
             let got: bool = try {
                 std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
                 true

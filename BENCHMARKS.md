@@ -210,14 +210,14 @@ multiwriter_hot: 200 tx committed by 4 workers (50 tx/worker), conflicts=0 attem
 4, 8 and 16 workers with the same per-worker transaction count and reports
 throughput + speedup relative to the 1-worker rate.
 
-Fresh observed output (`TXNS=300`, M4y):
+Fresh observed output (`TXNS=300`, M4z):
 
 ```text
-scaling_disjoint: workers=1 txns=300 committed=300 conflicts=0 attempts=300 in 5826 us (51490 tx/s, speedup=100% vs 1 worker)
-scaling_disjoint: workers=2 txns=300 committed=600 conflicts=0 attempts=600 in 10081 us (59515 tx/s, speedup=115% vs 1 worker)
-scaling_disjoint: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 23099 us (51948 tx/s, speedup=100% vs 1 worker)
-scaling_disjoint: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 72085 us (33293 tx/s, speedup=64% vs 1 worker)
-scaling_disjoint: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 240514 us (19957 tx/s, speedup=38% vs 1 worker)
+scaling_disjoint: workers=1 txns=300 committed=300 conflicts=0 attempts=300 in 6381 us (47007 tx/s, speedup=100% vs 1 worker)
+scaling_disjoint: workers=2 txns=300 committed=600 conflicts=0 attempts=600 in 10964 us (54723 tx/s, speedup=116% vs 1 worker)
+scaling_disjoint: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 30835 us (38916 tx/s, speedup=82% vs 1 worker)
+scaling_disjoint: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 77193 us (31090 tx/s, speedup=66% vs 1 worker)
+scaling_disjoint: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 241660 us (19862 tx/s, speedup=42% vs 1 worker)
 ```
 
 Observations:
@@ -357,58 +357,55 @@ layers inside each worker:
 - `exec_prepared`: `SqlTx.exec_prepared` (AST bind + SQL UPDATE execution)
 - `commit_tx`: `Db.commit_tx` (shared lock wait + refresh/validate + WAL append/sync + publish)
 
-Parent output also reports total wall time/tx/s. Fresh observed runs (after M4y: buffered header scan, adaptive spin-then-block
-lock, snapshot registry protected by the main lock instead of its own extra
-flock):
+Parent output also reports total wall time/tx/s. Fresh observed runs (after M4z: 512-try adaptive exclusive lock spin, buffered
+header scan, and snapshot registry protected by the main lock):
 
 ```text
 === 1 worker × 500 tx ===
-bench_profile: workers=1 txns=500 committed=500 conflicts=0 attempts=500 in 8761 us (57064 tx/s)
-  begin_tx: avg=3 us (22%)
+bench_profile: workers=1 txns=500 committed=500 conflicts=0 attempts=500 in 9311 us (53697 tx/s)
+  begin_tx: avg=3 us (21%)
   exec_prepared: avg=4 us (28%)
   commit_tx: avg=7 us (49%)
 === 4 workers × 300 tx ===
-bench_profile: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 25457 us (47136 tx/s)
-  begin_tx: avg=27 us (36%)
-  exec_prepared: avg=6 us (8%)
-  commit_tx: avg=42 us (55%)
+bench_profile: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 24917 us (48158 tx/s)
+  begin_tx: avg=34 us (55%)
+  exec_prepared: avg=6 us (9%)
+  commit_tx: avg=22 us (35%)
 === 8 workers × 300 tx ===
-bench_profile: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 72758 us (32985 tx/s)
-  begin_tx: avg=63 us (28%)
+bench_profile: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 72769 us (32981 tx/s)
+  begin_tx: avg=98 us (45%)
   exec_prepared: avg=7 us (3%)
-  commit_tx: avg=150 us (67%)
+  commit_tx: avg=110 us (50%)
 === 16 workers × 300 tx ===
-bench_profile: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 248300 us (19331 tx/s)
-  begin_tx: avg=172 us (21%)
+bench_profile: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 242714 us (19776 tx/s)
+  begin_tx: avg=369 us (49%)
   exec_prepared: avg=10 us (1%)
-  commit_tx: avg=613 us (76%)
+  commit_tx: avg=373 us (49%)
 ```
 
 | Workers | tx/s (parent) | begin_tx avg | exec_prepared avg | commit_tx avg |
 |---:|---:|---:|---:|---:|
-| 1 | 57,064 | 3 µs (22%) | 4 µs (28%) | 7 µs (49%) |
-| 4 | 47,136 | 27 µs (36%) | 6 µs (8%) | 42 µs (55%) |
-| 8 | 32,985 | 63 µs (28%) | 7 µs (3%) | 150 µs (67%) |
-| 16 | 19,331 | 172 µs (21%) | 10 µs (1%) | 613 µs (76%) |
+| 1 | 53,697 | 3 µs (21%) | 4 µs (28%) | 7 µs (49%) |
+| 4 | 48,158 | 34 µs (55%) | 6 µs (9%) | 22 µs (35%) |
+| 8 | 32,981 | 98 µs (45%) | 7 µs (3%) | 110 µs (50%) |
+| 16 | 19,776 | 369 µs (49%) | 10 µs (1%) | 373 µs (49%) |
 
-Before M4y (`1×500`: 45,627 tx/s, commit 9 µs; `16×300`: 17,126 tx/s,
-commit 802 µs): single-worker throughput rose ~25%, 16-worker ~13%, and
-2-worker disjoint scaling reached 115% vs one worker; 8/16 still degrade
-because the remaining `<path>-lock` serialization/wakeup cost is cross-process
-and still dominates (`commit_tx` 55–76%).
+Compared with the M4x baseline (1×500 45,627 tx/s, commit 9 µs; 16×300
+17,126 tx/s, commit 802 µs): single-worker throughput ~+18–25%, 16-worker
+throughput ~+15%; `begin_tx` and `commit_tx` now split the wait roughly equally
+at 16 workers (~49% each), with SQL execution at 1%. `--bench-writers 16×2000`:
+disjoint 20,077 / ranges 18,994 / hot 17,962 tx/s, 0 conflicts. `--bench-scaling
+300`: 1 worker 47,007, 2 workers 54,723 (116%), 4 38,916 (82%), 8 31,090
+(66%), 16 19,862 (42%).
 
 Interpretation:
-- At one worker the path is balanced: commit ~49%, begin ~22%, SQL execution
-  ~28%.
-- Adding workers leaves `exec_prepared` tiny (1–8%) while `commit_tx` and
-  `begin_tx` waiting grow; at 16 workers commit is 613 µs (76%) and begin
-  172 µs (21%), mostly queueing on the shared lock.
-- Buffered header scan (one ~128 KiB pread instead of per-record preads) and
-  removing the extra `<path>-snaps` flock helped absolute latency; adaptive
-  spin-handoff helps 2–4 workers but cannot remove serialization at 8–16.
-- Remaining work: eliminate serialized `<path>-lock` commit ownership via
-  mmap shared directory / blocked-wait / WAL lanes (prior file-syscall
-  prototype regressed and was reverted).
+- SQL execution remains ~1% at 16 workers; the remaining scaling loss is the
+  shared `<path>-lock` acquisition/wakeup queue across processes (now visible
+  in both begin_tx and commit_tx).
+- Longer adaptive spin (512 non-blocking attempts) improved 8/16-worker and
+  writers throughput modestly; higher values (1024–4096) started to hurt under
+  oversubscription. A true shared-memory blocking lock/lane commit path is still
+  required to reach near-single-worker throughput at 16 processes.
 
 ## 7. SQLite3 WAL comparison
 

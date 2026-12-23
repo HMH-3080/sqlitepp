@@ -11,6 +11,20 @@ Done in M1 (storage engine):
 - Validation at commit for the write set (always) and read set (`.Serializable`).
 - Recovery that cuts torn/uncommitted tails, and a safe full checkpoint gated on oldest active snapshot.
 
+Done in M4z (adaptive lock spin tuned to 512 + logo):
+
+- Tested adaptive lock spin counts 0/16/32/64/128/512/1024/2048/4096 under
+  `--bench-profile`; 512 gave the best 8/16-worker balance (higher spins hurt
+  under 16 processes on 12 cores). Fresh M4z numbers: 1×500 53,697 tx/s; 4×300
+  48,158; 8×300 32,981; 16×300 19,776 (begin 369 µs 49%, commit 373 µs 49%, SQL
+  10 µs 1%); `16×2000` writers disjoint 20,077 / ranges 18,994 / hot 17,962 tx/s
+  (0 conflicts); scaling 2 workers 116% of one worker, 4 82%, 8 66%, 16 42%.
+  SQL execution remains 1%; remaining bottleneck is the cross-process shared
+  lock acquisition/wakeup queue (begin+commit wait).
+- Added official logo assets: `assets/sqlitepp-logo.svg` (vector source) and
+  `assets/sqlitepp-logo.png` (1024×1024 rendered), displayed at the top of
+  README.
+
 Done in M4y (commit-path contention fixes: buffered refresh, adaptive lock, snaps lock removal):
 
 - **Buffered header-only WAL refresh**: `scan_wal_headers_buffered(e, start, wal_size, truncate_tail) -> bool` reads WAL tails in ~128 KiB chunks (one pread per chunk) and parses record headers in memory, skipping page payloads/CRCs; used by `refresh_locked` incremental rebuilds while initial open/recovery keeps full payload CRC verification via `scan_wal_from(..., verify_pages: true)`. Handles records crossing chunk boundaries by advancing consumed prefix.
