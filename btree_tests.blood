@@ -11,6 +11,24 @@ priv fn bt_val(tag: u8, len: u64) -> Vec<u8> {
     v
 }
 
+
+priv fn bt_pattern(len: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        v.push((i % 251).to_u8())
+        i += 1
+    }
+    v
+}
+
+priv fn bt_is_corrupt(r: Option<Error>) -> bool {
+    match r {
+        .Some(Error.Corrupt) => true,
+        _ => false,
+    }
+}
+
 priv fn bt_is_sql_error(r: Option<Error>) -> bool {
     match r {
         .Some(err) => match err {
@@ -364,5 +382,131 @@ test "btree put replaces values and splits when replacement grows" {
         } catch { err => .Some(err) }
         assert bt_is_sql_error(dup)
         e.rollback(move tx)
+    }
+}
+
+test "btree overflow chains store, replace, delete, reuse and bulk build large values" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-ovf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let big = bt_pattern(12000)
+        let mid = bt_pattern(5000)
+        let small = bt_pattern(100)
+        let e = Engine.open(path)?
+        let tx1 = e.begin_write(.Snapshot)?
+        let cat0 = encode_catalog(Catalog { tables: [], indexes: [], free_head: NONE_PAGE })?
+        tx1.write(0, cat0.view_of())?
+        let emp = btree_empty_leaf()
+        tx1.write(1, emp.view_of())?
+        let root: u64 = 1
+        root = btree_insert(e, mut tx1, root, 10, big.view_of())?
+        root = btree_insert(e, mut tx1, root, 20, mid.view_of())?
+        match btree_get(e, mut tx1, root, 10)? {
+            .Some(v) => assert v == big,
+            .None => assert false,
+        }
+        let both = btree_collect(e, mut tx1, root)?
+        assert both.len() == 2 && both[0].key == 10 && both[1].key == 20
+        assert both[1].value == mid
+        match e.commit(move tx1)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+        // catalog + root leaf + 3 chunks (12000) + 2 chunks (5000) = 7 pages.
+        assert e.committed_pages() == 7
+        Engine.close(move e)
+
+        // Overflow values persist across close/reopen.
+        let e2 = Engine.open(path)?
+        let tx2 = e2.begin_write(.Snapshot)?
+        match btree_get(e2, mut tx2, root, 10)? {
+            .Some(v) => assert v == big,
+            .None => assert false,
+        }
+        match btree_get(e2, mut tx2, root, 20)? {
+            .Some(v) => assert v == mid,
+            .None => assert false,
+        }
+        // A corrupted overflow page header is reported as Corrupt.
+        let tx_bad = e2.begin_write(.Snapshot)?
+        let zeros = std.bytes.Bytes.zeroed(PAGE_SIZE)
+        tx_bad.write(2, zeros.view_of())?
+        let bad_get: Option<Error> = try {
+            let _ = btree_get(e2, mut tx_bad, root, 10)?
+            .None
+        } catch { err => .Some(err) }
+        assert bt_is_corrupt(bad_get)
+        e2.rollback(move tx_bad)
+
+        // Replacing a large value with a small one frees its overflow chain.
+        let r2 = btree_put(e2, mut tx2, root, 10, small.view_of())?
+        match btree_get(e2, mut tx2, r2, 10)? {
+            .Some(v) => assert v == small,
+            .None => assert false,
+        }
+        // Replacing a large value with another large value moves the chain.
+        let big2 = bt_pattern(6000)
+        let r2 = btree_put(e2, mut tx2, r2, 20, big2.view_of())?
+        match btree_get(e2, mut tx2, r2, 20)? {
+            .Some(v) => assert v == big2,
+            .None => assert false,
+        }
+        // New 5000-byte value reuses freed overflow pages: no growth past 7.
+        let r2 = btree_insert(e2, mut tx2, r2, 30, mid.view_of())?
+        match btree_get(e2, mut tx2, r2, 30)? {
+            .Some(v) => assert v == mid,
+            .None => assert false,
+        }
+        match e2.commit(move tx2)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+        assert e2.committed_pages() == 7
+
+        // Deleting removes overflow chains and leaves the remaining entries intact.
+        let tx3 = e2.begin_write(.Snapshot)?
+        let del20 = btree_delete(e2, mut tx3, r2, 20)?
+        assert del20.removed
+        let r3 = del20.root
+        match btree_get(e2, mut tx3, r3, 20)? {
+            .None => {},
+            .Some(_) => assert false,
+        }
+        let rest = btree_collect(e2, mut tx3, r3)?
+        assert rest.len() == 2
+        assert rest[0].key == 10 && rest[0].value == small
+        assert rest[1].key == 30 && rest[1].value == mid
+        let del30 = btree_delete(e2, mut tx3, r3, 30)?
+        assert del30.removed
+        let only = btree_collect(e2, mut tx3, del30.root)?
+        assert only.len() == 1 && only[0].key == 10 && only[0].value == small
+        e2.rollback(move tx3)
+
+        // Bulk build lays overflow chains out sequentially at the assigned ids.
+        let tx4 = e2.begin_write(.Snapshot)?
+        let entries: Vec<LeafEntry> = []
+        let i: u64 = 0
+        while i < 10 {
+            entries.push(LeafEntry { key: i, value: bt_pattern(5000) })
+            i += 1
+        }
+        let built = btree_bulk_build(e2, mut tx4, move entries, 1000)?
+        // 10 values x 2 overflow pages = 20 pages, then one leaf page.
+        assert built.next_page == 1021
+        assert built.root == 1020
+        let collected = btree_collect(e2, mut tx4, built.root)?
+        assert collected.len() == 10
+        assert collected[0].key == 0 && collected[9].key == 9
+        assert collected[0].value == bt_pattern(5000)
+        let d0 = btree_delete(e2, mut tx4, built.root, 0)?
+        assert d0.removed
+        let d1 = btree_delete(e2, mut tx4, d0.root, 1)?
+        assert d1.removed
+        let left = btree_collect(e2, mut tx4, d1.root)?
+        assert left.len() == 8 && left[0].key == 2 && left[7].key == 9
+        assert left[0].value == bt_pattern(5000)
+        e2.rollback(move tx4)
+        Engine.close(move e2)
     }
 }

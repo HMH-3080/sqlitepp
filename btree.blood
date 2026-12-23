@@ -64,57 +64,272 @@ pub fn btree_empty_leaf() -> std.bytes.Bytes {
     p
 }
 
-fn leaf_size(entries: Vec<LeafEntry>) -> u64 {
+/// Values at most this many bytes are stored inline in a leaf entry; larger
+/// values live in an overflow page chain and the leaf stores a 12-byte pointer
+/// (`u64 head_page`, `u32 total_len`) with the high bit set in its length field.
+pub const INLINE_MAX: u64 = 1024
+
+priv const OVERFLOW_BIT: u32 = 0x8000_0000
+priv const PAYLOAD_MASK: u32 = 0x7fff_ffff
+priv const OVERFLOW_PTR_LEN: u64 = 12
+/// Little-endian u32 for the ASCII bytes `OVR1`.
+priv const OVF_MAGIC: u32 = 0x3152_564f
+/// Overflow page header: u32 magic, u32 chunk_len, u64 next page id.
+priv const OVF_HEADER: u64 = 16
+priv const OVF_CHUNK: u64 = PAGE_SIZE - OVF_HEADER
+
+/// Raw leaf entry as stored on disk: inline bytes or an overflow pointer.
+struct StoredEntry {
+    key: u64
+    raw_len: u32
+    bytes: Vec<u8>
+}
+
+priv struct SeqStored {
+    entry: StoredEntry
+    next_id: u64
+}
+
+/// Size of stored leaf entries, including the 16-byte page header.
+priv fn stored_leaf_size(entries: Vec<StoredEntry>) -> u64 {
     let total: u64 = NODE_HEADER
     for e in entries {
-        total += 12 + e.value.len()
+        total += 12 + e.bytes.len()
     }
     total
 }
 
-/// Encodes sorted leaf entries into a fresh page; fails `Error.Sql` on overflow.
-pub fn btree_encode_leaf(entries: Vec<LeafEntry>) -> std.bytes.Bytes fails { Error } {
-    if leaf_size(entries) > PAGE_SIZE { fail Error.Sql { msg: "btree leaf page is full" } }
+/// Leaf footprint of a logical value (inline bytes or 12-byte overflow pointer).
+priv fn logical_entry_need(value_len: u64) -> u64 {
+    if value_len > INLINE_MAX {
+        12 + OVERFLOW_PTR_LEN
+    } else {
+        12 + value_len
+    }
+}
+
+/// Encodes sorted stored leaf entries into a fresh page; fails `Error.Sql` when
+/// the entries do not fit 4096 bytes.
+priv fn encode_leaf_stored(entries: Vec<StoredEntry>) -> std.bytes.Bytes fails { Error } {
+    if stored_leaf_size(entries) > PAGE_SIZE { fail Error.Sql { msg: "btree leaf page is full" } }
     let p = std.bytes.Bytes.zeroed(PAGE_SIZE)
     p.set(0, NODE_LEAF)
     p.put_u16_le(2, entries.len().to_u16())
     let at: u64 = NODE_HEADER
     for e in entries {
-        let need = at + 12 + e.value.len()
         p.put_u64_le(at, e.key)
-        p.put_u32_le(at + 8, e.value.len().to_u32())
+        p.put_u32_le(at + 8, e.raw_len)
         let i: u64 = 0
-        while i < e.value.len() {
-            p.set(at + 12 + i, e.value[i])
+        while i < e.bytes.len() {
+            p.set(at + 12 + i, e.bytes[i])
             i += 1
         }
-        at = need
+        at += 12 + e.bytes.len()
     }
     p
 }
 
-pub fn btree_decode_leaf(p: std.bytes.Bytes) -> Vec<LeafEntry> fails { Error } {
+/// Decodes a leaf page into stored entries without resolving overflow chains.
+priv fn decode_leaf_stored(p: std.bytes.Bytes) -> Vec<StoredEntry> fails { Error } {
     if btree_page_kind(p) != NODE_LEAF { fail Error.Corrupt }
     let count = b_u16(p, 2).to_u64()
-    let out: Vec<LeafEntry> = []
+    let out: Vec<StoredEntry> = []
     let at: u64 = NODE_HEADER
     let i: u64 = 0
     while i < count {
         if at + 12 > PAGE_SIZE { fail Error.Corrupt }
         let key = b_u64(p, at)
-        let len = b_u32(p, at + 8).to_u64()
-        if at + 12 + len > PAGE_SIZE { fail Error.Corrupt }
+        let raw_len = b_u32(p, at + 8)
+        let is_ovf = (raw_len & OVERFLOW_BIT) != 0
+        let payload_len = (raw_len & PAYLOAD_MASK).to_u64()
+        if is_ovf && payload_len != OVERFLOW_PTR_LEN { fail Error.Corrupt }
+        if !is_ovf && payload_len > INLINE_MAX { fail Error.Corrupt }
+        if at + 12 + payload_len > PAGE_SIZE { fail Error.Corrupt }
         let value: Vec<u8> = []
         let j: u64 = 0
-        while j < len {
+        while j < payload_len {
             value.push(p.byte(at + 12 + j))
             j += 1
         }
-        out.push(LeafEntry { key, value })
-        at += 12 + len
+        out.push(StoredEntry { key, raw_len, bytes: value })
+        at += 12 + payload_len
         i += 1
     }
     out
+}
+
+/// Builds one overflow page carrying chunk `[start, end)` of `src`.
+priv fn overflow_page_from(src: [u8], start: u64, end: u64, next: u64) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    p.put_u32_le(0, OVF_MAGIC)
+    p.put_u32_le(4, (end - start).to_u32())
+    p.put_u64_le(8, next)
+    let i: u64 = 0
+    while start + i < end {
+        p.set(OVF_HEADER + i, src[start + i])
+        i += 1
+    }
+    p
+}
+
+priv fn overflow_pointer(head: u64, total_len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(OVERFLOW_PTR_LEN)
+    b.push_u64_le(head)
+    b.push_u32_le(total_len.to_u32())
+    b.into_vec()
+}
+
+/// Allocates overflow pages for `value` and writes its chain, answering the
+/// head page id. Pages come from `btree_alloc_page` (freelist first).
+priv fn write_overflow(e: view Engine, mut tx: WriteTx, value: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let n = value.len()
+    if n > 0x7fff_ffff { fail Error.Sql { msg: "value too large" } }
+    let chunks = (n + OVF_CHUNK - 1) / OVF_CHUNK
+    let pages: Vec<u64> = []
+    let placeholder = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    let c: u64 = 0
+    while c < chunks {
+        let pid = btree_alloc_page(e, mut tx)?
+        pages.push(pid)
+        // Reserve the id immediately so the next allocation does not pick the
+        // same extension page; the loop below overwrites the placeholder.
+        tx.write(pid, placeholder.view_of())?
+        c += 1
+    }
+    let w: u64 = 0
+    while w < chunks {
+        let start = w * OVF_CHUNK
+        let end = if start + OVF_CHUNK < n { start + OVF_CHUNK } else { n }
+        let next_id = if w + 1 < chunks { pages[w + 1] } else { NONE_PAGE }
+        let p = overflow_page_from(value, start, end, next_id)
+        tx.write(pages[w], p.view_of())?
+        w += 1
+    }
+    pages[0]
+}
+
+/// Materializes an overflow chain starting at `head` and verifies its length.
+priv fn read_overflow(e: view Engine, mut tx: WriteTx, head: u64, total_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if head == NONE_PAGE || head == 0 { fail Error.Corrupt }
+    let out: Vec<u8> = []
+    let cur = head
+    let max_chunks = (total_len + OVF_CHUNK - 1) / OVF_CHUNK
+    let guard: u64 = 0
+    while cur != NONE_PAGE {
+        if guard > max_chunks { fail Error.Corrupt }
+        let pv = tx.read(e, cur)?
+        let page = std.bytes.Bytes.from_vec(move pv)
+        if b_u32(page, 0) != OVF_MAGIC { fail Error.Corrupt }
+        let chunk_len = b_u32(page, 4).to_u64()
+        if chunk_len == 0 || chunk_len > OVF_CHUNK { fail Error.Corrupt }
+        let i: u64 = 0
+        while i < chunk_len {
+            out.push(page.byte(OVF_HEADER + i))
+            i += 1
+        }
+        if out.len() > total_len { fail Error.Corrupt }
+        cur = b_u64(page, 8)
+        guard += 1
+    }
+    if out.len() != total_len { fail Error.Corrupt }
+    out
+}
+
+/// Frees every page of an overflow chain onto the catalog freelist.
+priv fn free_overflow_chain(e: view Engine, mut tx: WriteTx, head: u64) -> () needs { std.sys.Fs } fails { Error } {
+    let cur = head
+    let guard: u64 = 0
+    while cur != NONE_PAGE {
+        if cur == 0 || guard > 1_000_000 { fail Error.Corrupt }
+        let pv = tx.read(e, cur)?
+        let page = std.bytes.Bytes.from_vec(move pv)
+        if b_u32(page, 0) != OVF_MAGIC { fail Error.Corrupt }
+        let next = b_u64(page, 8)
+        free_btree_page(e, mut tx, cur)?
+        cur = next
+        guard += 1
+    }
+}
+
+/// Wraps a logical value for storage: inline when `<= INLINE_MAX`, otherwise
+/// writes an overflow chain and stores its 12-byte pointer.
+priv fn store_value(e: view Engine, mut tx: WriteTx, key: u64, value: [u8]) -> StoredEntry needs { std.sys.Fs } fails { Error } {
+    if value.len() <= INLINE_MAX {
+        let copy: Vec<u8> = []
+        copy.push_bytes(value)
+        StoredEntry { key, raw_len: value.len().to_u32(), bytes: copy }
+    } else {
+        if value.len() > 0x7fff_ffff { fail Error.Sql { msg: "value too large" } }
+        let head = write_overflow(e, mut tx, value)?
+        StoredEntry {
+            key,
+            raw_len: OVERFLOW_BIT | OVERFLOW_PTR_LEN.to_u32(),
+            bytes: overflow_pointer(head, value.len()),
+        }
+    }
+}
+
+/// Turns a stored entry into a logical `LeafEntry`, resolving overflow if any.
+priv fn materialize_stored(e: view Engine, mut tx: WriteTx, move se: StoredEntry) -> LeafEntry needs { std.sys.Fs } fails { Error } {
+    let StoredEntry { key, raw_len, bytes } = se
+    if (raw_len & OVERFLOW_BIT) == 0 {
+        return LeafEntry { key, value: bytes }
+    }
+    if bytes.len() != OVERFLOW_PTR_LEN { fail Error.Corrupt }
+    let b = std.bytes.Bytes.from_vec(move bytes)
+    let head = b_u64(b, 0)
+    let total = b_u32(b, 8).to_u64()
+    let value = read_overflow(e, mut tx, head, total)?
+    LeafEntry { key, value }
+}
+
+/// Frees the overflow chain (if any) owned by a stored entry being deleted or
+/// replaced. Inline entries need no extra work.
+priv fn free_stored_entry(e: view Engine, mut tx: WriteTx, move se: StoredEntry) -> () needs { std.sys.Fs } fails { Error } {
+    let StoredEntry { key, raw_len, bytes } = se
+    let _ = key
+    if (raw_len & OVERFLOW_BIT) != 0 {
+        if bytes.len() != OVERFLOW_PTR_LEN { fail Error.Corrupt }
+        let b = std.bytes.Bytes.from_vec(move bytes)
+        let head = b_u64(b, 0)
+        free_overflow_chain(e, mut tx, head)?
+    }
+}
+
+/// Sequentially writes an overflow chain at `next_id...` for compact
+/// `btree_bulk_build` layouts without touching the catalog or freelist.
+priv fn store_value_seq(mut tx: WriteTx, key: u64, value: Vec<u8>, mut next_id: u64) -> SeqStored fails { Error } {
+    let n = value.len()
+    if n <= INLINE_MAX {
+        let copy: Vec<u8> = []
+        copy.push_bytes(value.view_of())
+        return SeqStored {
+            entry: StoredEntry { key, raw_len: n.to_u32(), bytes: copy },
+            next_id,
+        }
+    }
+    if n > 0x7fff_ffff { fail Error.Sql { msg: "value too large" } }
+    let chunks = (n + OVF_CHUNK - 1) / OVF_CHUNK
+    let head = next_id
+    let c: u64 = 0
+    while c < chunks {
+        let start = c * OVF_CHUNK
+        let end = if start + OVF_CHUNK < n { start + OVF_CHUNK } else { n }
+        let page_id = next_id + c
+        let next_pid = if c + 1 < chunks { page_id + 1 } else { NONE_PAGE }
+        let p = overflow_page_from(value.view_of(), start, end, next_pid)
+        tx.write(page_id, p.view_of())?
+        c += 1
+    }
+    next_id += chunks
+    SeqStored {
+        entry: StoredEntry {
+            key,
+            raw_len: OVERFLOW_BIT | OVERFLOW_PTR_LEN.to_u32(),
+            bytes: overflow_pointer(head, n),
+        },
+        next_id,
+    }
 }
 
 priv fn encode_internal(entries: Vec<InternalEntry>, rightmost: u64) -> std.bytes.Bytes fails { Error } {
@@ -255,7 +470,7 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
-        let entries = btree_decode_leaf(page)?
+        let entries = decode_leaf_stored(page)?
         let pos: u64 = entries.len()
         let found = false
         let i: u64 = 0
@@ -272,46 +487,49 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
             }
             i += 1
         }
-        let copy: Vec<u8> = []
-        copy.push_bytes(value)
-        let merged: Vec<LeafEntry> = []
+        let merged: Vec<StoredEntry> = []
         let idx: u64 = 0
         let placed = false
         for ent in move entries {
-            if idx == pos {
-                merged.push(LeafEntry { key, value: copy.clone() })
+            if idx == pos && !placed {
                 placed = true
-            }
-            if !(found && idx == pos) {
+                if found {
+                    free_stored_entry(e, mut tx, move ent)?
+                    merged.push(store_value(e, mut tx, key, value)?)
+                } else {
+                    merged.push(store_value(e, mut tx, key, value)?)
+                    merged.push(ent)
+                }
+            } else {
                 merged.push(ent)
             }
             idx += 1
         }
         if !placed {
-            merged.push(LeafEntry { key, value: copy })
+            merged.push(store_value(e, mut tx, key, value)?)
         }
-        if leaf_size(merged) <= PAGE_SIZE {
-            let out = btree_encode_leaf(merged)?
+        if stored_leaf_size(merged) <= PAGE_SIZE {
+            let out = encode_leaf_stored(merged)?
             tx.write(page_id, out.view_of())?
             return .None
         }
         // Split: left leaf keeps the same page id, right gets a fresh page.
         let mid = merged.len() / 2
-        let left: Vec<LeafEntry> = []
-        let right: Vec<LeafEntry> = []
+        let left: Vec<StoredEntry> = []
+        let right: Vec<StoredEntry> = []
         let k: u64 = 0
         for ent in move merged {
             if k < mid { left.push(ent) } else { right.push(ent) }
             k += 1
         }
-        if leaf_size(left) > PAGE_SIZE || leaf_size(right) > PAGE_SIZE {
+        if stored_leaf_size(left) > PAGE_SIZE || stored_leaf_size(right) > PAGE_SIZE {
             fail Error.Sql { msg: "row too large for a page" }
         }
         let sep = right[0].key
         let right_id = btree_alloc_page(e, mut tx)?
-        let right_page = btree_encode_leaf(right)?
+        let right_page = encode_leaf_stored(right)?
         tx.write(right_id, right_page.view_of())?
-        let left_page = btree_encode_leaf(left)?
+        let left_page = encode_leaf_stored(left)?
         tx.write(page_id, left_page.view_of())?
         return .Some(SplitInfo { sep, right: right_id })
     }
@@ -390,15 +608,14 @@ pub fn btree_get(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> Option
         let page = std.bytes.Bytes.from_vec(move pv)
         let kind = btree_page_kind(page)
         if kind == NODE_LEAF {
-            let entries = btree_decode_leaf(page)?
-            let i: u64 = 0
-            while i < entries.len() {
-                if entries[i].key == key {
-                    found = .Some(entries[i].value.clone())
+            let entries = decode_leaf_stored(page)?
+            for ent in move entries {
+                if ent.key == key {
+                    let le = materialize_stored(e, mut tx, move ent)?
+                    found = .Some(le.value)
                     break
                 }
-                if entries[i].key > key { break }
-                i += 1
+                if ent.key > key { break }
             }
             done = true
         } else if kind == NODE_INTERNAL {
@@ -434,11 +651,11 @@ priv fn scan_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bounds: KeyBound
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
-        let entries = btree_decode_leaf(page)?
+        let entries = decode_leaf_stored(page)?
         for ent in move entries {
             if bounds.has_lo && ent.key < bounds.lo { continue }
             if bounds.has_hi && ent.key > bounds.hi { break }
-            out.push(ent)
+            out.push(materialize_stored(e, mut tx, move ent)?)
         }
         return
     }
@@ -470,9 +687,9 @@ priv fn collect_rec(e: view Engine, mut tx: WriteTx, page_id: u64, mut out: Vec<
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
-        let entries = btree_decode_leaf(page)?
+        let entries = decode_leaf_stored(page)?
         for ent in move entries {
-            out.push(ent)
+            out.push(materialize_stored(e, mut tx, move ent)?)
         }
         return
     }
@@ -495,7 +712,7 @@ priv fn max_rec(e: view Engine, mut tx: WriteTx, page_id: u64) -> Option<u64> ne
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
-        let entries = btree_decode_leaf(page)?
+        let entries = decode_leaf_stored(page)?
         if entries.len() == 0 { return .None }
         return .Some(entries[entries.len() - 1].key)
     }
@@ -544,28 +761,27 @@ pub fn btree_bulk_build(e: view Engine, mut tx: WriteTx, move entries: Vec<LeafE
         return BulkBuildResult { root: next_id, next_page: next_id + 1 }
     }
     let level: Vec<BuiltChild> = []
-    let leaf_entries: Vec<LeafEntry> = []
+    let leaf_entries: Vec<StoredEntry> = []
     let leaf_bytes: u64 = NODE_HEADER
     for ent in move entries {
-        let need = 12 + ent.value.len()
+        let need = logical_entry_need(ent.value.len())
         if leaf_entries.len() > 0 && leaf_bytes + need > PAGE_SIZE {
             let first_key = leaf_entries[0].key
-            let lp = btree_encode_leaf(leaf_entries)?
+            let lp = encode_leaf_stored(leaf_entries)?
             tx.write(next_id, lp.view_of())?
             level.push(BuiltChild { page: next_id, min_key: first_key })
             next_id += 1
             leaf_entries.clear()
             leaf_bytes = NODE_HEADER
         }
-        if NODE_HEADER + need > PAGE_SIZE {
-            fail Error.Sql { msg: "row too large for a page" }
-        }
-        leaf_entries.push(ent)
+        let ss = store_value_seq(mut tx, ent.key, ent.value, mut next_id)?
+        next_id = ss.next_id
+        leaf_entries.push(ss.entry)
         leaf_bytes += need
     }
     if leaf_entries.len() > 0 {
         let first_key = leaf_entries[0].key
-        let lp = btree_encode_leaf(leaf_entries)?
+        let lp = encode_leaf_stored(leaf_entries)?
         tx.write(next_id, lp.view_of())?
         level.push(BuiltChild { page: next_id, min_key: first_key })
         next_id += 1
@@ -599,6 +815,7 @@ pub fn btree_bulk_build(e: view Engine, mut tx: WriteTx, move entries: Vec<LeafE
         level = next_level
     }
     let root = level[0].page
+    let _ = e
     BulkBuildResult { root, next_page: next_id }
 }
 
@@ -646,15 +863,15 @@ priv fn try_merge_leaves(e: view Engine, mut tx: WriteTx, left_id: u64, right_id
     let rpv = tx.read(e, right_id)?
     let rpage = std.bytes.Bytes.from_vec(move rpv)
     if btree_page_kind(rpage) != NODE_LEAF { return false }
-    let lentries = btree_decode_leaf(lpage)?
-    let rentries = btree_decode_leaf(rpage)?
-    let lsize = leaf_size(lentries)
-    let rsize = leaf_size(rentries)
+    let lentries = decode_leaf_stored(lpage)?
+    let rentries = decode_leaf_stored(rpage)?
+    let lsize = stored_leaf_size(lentries)
+    let rsize = stored_leaf_size(rentries)
     if lsize + rsize - NODE_HEADER > PAGE_SIZE { return false }
-    let merged: Vec<LeafEntry> = []
+    let merged: Vec<StoredEntry> = []
     for ent in move lentries { merged.push(ent) }
     for ent in move rentries { merged.push(ent) }
-    let mp = btree_encode_leaf(merged)?
+    let mp = encode_leaf_stored(merged)?
     tx.write(left_id, mp.view_of())?
     free_btree_page(e, mut tx, right_id)?
     true
@@ -665,8 +882,8 @@ priv fn try_merge_leaves(e: view Engine, mut tx: WriteTx, left_id: u64, right_id
 /// page and the combined entries fit. Updates `node`'s entries/rightmost to
 /// keep separators attached to the surviving children.
 priv fn rebalance_leaf(e: view Engine, mut tx: WriteTx, mut node: InternalNode, is_entry: bool, idx: u64, child_id: u64, child_page: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
-    let centries = btree_decode_leaf(child_page)?
-    let csize = leaf_size(centries)
+    let centries = decode_leaf_stored(child_page)?
+    let csize = stored_leaf_size(centries)
     if centries.len() > 0 && csize * 2 >= PAGE_SIZE { return false }
     if is_entry {
         let right_is_entry = idx + 1 < node.entries.len()
@@ -741,18 +958,19 @@ priv fn delete_node(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64) -> 
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
-        let entries = btree_decode_leaf(page)?
-        let out: Vec<LeafEntry> = []
+        let entries = decode_leaf_stored(page)?
+        let out: Vec<StoredEntry> = []
         let removed = false
         for ent in move entries {
             if ent.key == key {
                 removed = true
+                free_stored_entry(e, mut tx, move ent)?
             } else {
                 out.push(ent)
             }
         }
         if !removed { return NodeDelete { removed: false, has_replacement: false, replacement: 0 } }
-        let newp = btree_encode_leaf(out)?
+        let newp = encode_leaf_stored(out)?
         tx.write(page_id, newp.view_of())?
         return NodeDelete { removed: true, has_replacement: false, replacement: 0 }
     }

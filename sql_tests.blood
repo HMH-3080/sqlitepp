@@ -947,3 +947,163 @@ test "SQL CREATE INDEX backfills duplicates and UPDATE moves duplicate index gro
         assert rsz.len() == 1 && t_is_int(rsz[0][0], 5)
     }
 }
+
+priv fn t_is_text_len(v: Value, want: u64) -> bool {
+    match v {
+        .Text(s) => s.len() == want,
+        _ => false,
+    }
+}
+
+test "SQL rows larger than pages overflow transparently across CRUD and VACUUM" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-ovf-sql")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+
+        let big12 = t_long_text(12000)
+        let big5 = t_long_text(5000)
+        let big20 = t_long_text(20000)
+        let big8 = t_long_text(8000)
+        t_changed(db.exec("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT, tag TEXT)")?)?
+        t_changed(db.exec("CREATE INDEX docs_tag ON docs (tag)")?)?
+        t_changed(db.exec("INSERT INTO docs VALUES (1, '${big12}', 'alpha')")?)?
+        t_changed(db.exec("INSERT INTO docs VALUES (2, '${big5}', 'beta')")?)?
+        t_changed(db.exec("INSERT INTO docs VALUES (3, 'small', 'alpha')")?)?
+        t_changed(db.exec("INSERT INTO docs VALUES (4, NULL, NULL)")?)?
+        t_changed(db.exec("INSERT INTO docs VALUES (5, '${big20}', 'alpha')")?)?
+
+        let (_, r1) = t_rows(db.exec("SELECT body FROM docs WHERE id = 1")?)?
+        assert r1.len() == 1 && t_is_text(r1[0][0], big12)
+        let (_, r5) = t_rows(db.exec("SELECT body FROM docs WHERE id = 5")?)?
+        assert r5.len() == 1 && t_is_text_len(r5[0][0], 20000)
+        let (_, r4) = t_rows(db.exec("SELECT body FROM docs WHERE id = 4")?)?
+        assert r4.len() == 1 && t_is_null(r4[0][0])
+        let (_, ralpha) = t_rows(db.exec("SELECT id FROM docs WHERE tag = 'alpha'")?)?
+        assert ralpha.len() == 3
+        assert t_is_int(ralpha[0][0], 1) && t_is_int(ralpha[1][0], 3) && t_is_int(ralpha[2][0], 5)
+
+        t_changed(db.exec("INSERT INTO docs VALUES (6, '${big8}', 'alpha')")?)?
+        let (_, r6) = t_rows(db.exec("SELECT body FROM docs WHERE id = 6")?)?
+        assert r6.len() == 1 && t_is_text(r6[0][0], big8)
+        let (_, ralpha2) = t_rows(db.exec("SELECT id FROM docs WHERE tag = 'alpha'")?)?
+        assert ralpha2.len() == 4 && t_is_int(ralpha2[3][0], 6)
+
+        // Replacing an overflow body with a tiny value frees its chain; growing a
+        // tiny body into an overflow chain works; moving an indexed tag updates.
+        assert t_affected(db.exec("UPDATE docs SET body = 'tiny' WHERE id = 5")?)? == 1
+        let (_, r5b) = t_rows(db.exec("SELECT body FROM docs WHERE id = 5")?)?
+        assert r5b.len() == 1 && t_is_text(r5b[0][0], "tiny")
+        let (_, ralpha3) = t_rows(db.exec("SELECT id FROM docs WHERE tag = 'alpha'")?)?
+        assert ralpha3.len() == 4 && t_is_int(ralpha3[2][0], 5)
+        assert t_affected(db.exec("UPDATE docs SET body = '${big5}' WHERE id = 3")?)? == 1
+        let (_, r3) = t_rows(db.exec("SELECT body FROM docs WHERE id = 3")?)?
+        assert r3.len() == 1 && t_is_text(r3[0][0], big5)
+        assert t_affected(db.exec("UPDATE docs SET tag = 'gamma' WHERE id = 5")?)? == 1
+        let (_, ralpha4) = t_rows(db.exec("SELECT id FROM docs WHERE tag = 'alpha'")?)?
+        assert ralpha4.len() == 3 && t_is_int(ralpha4[2][0], 6)
+        let (_, rgamma) = t_rows(db.exec("SELECT id FROM docs WHERE tag = 'gamma'")?)?
+        assert rgamma.len() == 1 && t_is_int(rgamma[0][0], 5)
+
+        // Deleting via an index predicate removes large overflow rows.
+        assert t_affected(db.exec("DELETE FROM docs WHERE tag = 'alpha'")?)? == 3
+        let (_, rleft) = t_rows(db.exec("SELECT id FROM docs")?)?
+        assert rleft.len() == 3
+        assert t_is_int(rleft[0][0], 2) && t_is_int(rleft[1][0], 4) && t_is_int(rleft[2][0], 5)
+        let (_, r2) = t_rows(db.exec("SELECT body FROM docs WHERE id = 2")?)?
+        assert r2.len() == 1 && t_is_text(r2[0][0], big5)
+        let (_, r5c) = t_rows(db.exec("SELECT body FROM docs WHERE id = 5")?)?
+        assert r5c.len() == 1 && t_is_text(r5c[0][0], "tiny")
+
+        t_changed(db.exec("INSERT INTO docs VALUES (7, '${big12}', 'alpha')")?)?
+        let (_, r7) = t_rows(db.exec("SELECT body FROM docs WHERE id = 7")?)?
+        assert r7.len() == 1 && t_is_text(r7[0][0], big12)
+        let (_, ra7) = t_rows(db.exec("SELECT id FROM docs WHERE tag = 'alpha'")?)?
+        assert ra7.len() == 1 && t_is_int(ra7[0][0], 7)
+        assert t_affected(db.exec("DELETE FROM docs WHERE id = 7")?)? == 1
+
+        // VACUUM compacts table, index and overflow pages, preserving big values.
+        let pages_before_vac = Db.page_count(db)
+        t_changed(db.exec("VACUUM")?)?
+        let pages_after_vac = Db.page_count(db)
+        assert pages_after_vac < pages_before_vac
+        let (_, rv2) = t_rows(db.exec("SELECT body FROM docs WHERE id = 2")?)?
+        assert rv2.len() == 1 && t_is_text(rv2[0][0], big5)
+        let (_, rvg) = t_rows(db.exec("SELECT id FROM docs WHERE tag = 'gamma'")?)?
+        assert rvg.len() == 1 && t_is_int(rvg[0][0], 5)
+        match Db.checkpoint(mut db)? {
+            .Done { pages, .. } => assert pages == pages_after_vac,
+            .Busy => assert false,
+        }
+        Db.close(move db)
+
+        let db2 = Db.open(path)?
+        defer Db.close(move db2)
+        let (_, rr2) = t_rows(db2.exec("SELECT body FROM docs WHERE id = 2")?)?
+        assert rr2.len() == 1 && t_is_text(rr2[0][0], big5)
+        let (_, rrg) = t_rows(db2.exec("SELECT id FROM docs WHERE tag = 'gamma'")?)?
+        assert rrg.len() == 1 && t_is_int(rrg[0][0], 5)
+        t_changed(db2.exec("INSERT INTO docs VALUES (8, '${big8}', 'alpha')")?)?
+        let (_, r8) = t_rows(db2.exec("SELECT body FROM docs WHERE id = 8")?)?
+        assert r8.len() == 1 && t_is_text(r8[0][0], big8)
+        let (_, ra8) = t_rows(db2.exec("SELECT id FROM docs WHERE tag = 'alpha'")?)?
+        assert ra8.len() == 1 && t_is_int(ra8[0][0], 8)
+    }
+}
+
+test "SQL large secondary index rowid list overflows, shrinks and reuses pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-ovf-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE dups (id INTEGER PRIMARY KEY, g INTEGER)")?)?
+        t_changed(db.exec("CREATE INDEX dups_g ON dups (g)")?)?
+        let tx = db.begin_tx(.Snapshot)?
+        let i: u64 = 1
+        while i <= 520 {
+            let sql: str = "INSERT INTO dups VALUES (${i}, 1)"
+            t_changed(tx.exec(db, sql)?)?
+            i += 1
+        }
+        let _ = t_committed(db.commit_tx(move tx)?)?
+        let pages_full = Db.page_count(db)
+
+        // 520 rowids * 8 = 4160 bytes > one overflow page -> 2-page chain.
+        let (_, rall) = t_rows(db.exec("SELECT id FROM dups WHERE g = 1")?)?
+        assert rall.len() == 520
+        assert t_is_int(rall[0][0], 1) && t_is_int(rall[519][0], 520)
+
+        // Deleting most rows shrinks the list back inline and frees overflow pages.
+        assert t_affected(db.exec("DELETE FROM dups WHERE id > 20")?)? == 500
+        let (_, rleft) = t_rows(db.exec("SELECT id FROM dups WHERE g = 1")?)?
+        assert rleft.len() == 20 && t_is_int(rleft[19][0], 20)
+
+        // Reinserting a large duplicate group grows the list back to two chunks,
+        // reusing freed pages without growing the file past the initial size.
+        let tx2 = db.begin_tx(.Snapshot)?
+        let j: u64 = 521
+        while j <= 1020 {
+            let sql: str = "INSERT INTO dups VALUES (${j}, 1)"
+            t_changed(tx2.exec(db, sql)?)?
+            j += 1
+        }
+        let _ = t_committed(db.commit_tx(move tx2)?)?
+        assert Db.page_count(db) <= pages_full
+        let (_, rall2) = t_rows(db.exec("SELECT id FROM dups WHERE g = 1")?)?
+        assert rall2.len() == 520
+        assert t_is_int(rall2[0][0], 1) && t_is_int(rall2[19][0], 20)
+        assert t_is_int(rall2[20][0], 521) && t_is_int(rall2[519][0], 1020)
+
+        // DELETE with no WHERE drains the list/entry and frees its overflow chain.
+        assert t_affected(db.exec("DELETE FROM dups")?)? == 520
+        let (_, rempty) = t_rows(db.exec("SELECT id FROM dups WHERE g = 1")?)?
+        assert rempty.len() == 0
+        t_changed(db.exec("INSERT INTO dups VALUES (1, 1)")?)?
+        let (_, rone) = t_rows(db.exec("SELECT id FROM dups WHERE g = 1")?)?
+        assert rone.len() == 1 && t_is_int(rone[0][0], 1)
+    }
+}
