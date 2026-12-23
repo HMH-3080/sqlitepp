@@ -36,6 +36,9 @@ SQLPP_REAL = 2
 SQLPP_TEXT = 3
 SQLPP_BLOB = 4
 SQLPP_NULL = 5
+SQLPP_SYNC_FULL = 0
+SQLPP_SYNC_NORMAL = 1
+SQLPP_SYNC_OFF = 2
 SQLPP_OPEN_EXCLUSIVE = 0
 SQLPP_OPEN_SHARED = 1
 
@@ -172,6 +175,8 @@ def _get_lib() -> ctypes.CDLL:
     sig("sqlpp_checkpoint", ctypes.c_int32, [ctypes.c_uint64])
     sig("sqlpp_set_lane_quota", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint64])
     sig("sqlpp_lane_bytes", ctypes.c_uint64, [ctypes.c_uint64])
+    sig("sqlpp_set_sync_mode", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_int32])
+    sig("sqlpp_sync_mode", ctypes.c_int32, [ctypes.c_uint64])
     sig("sqlpp_backup", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t])
     _LIB = lib
     _LIB_PATH = path
@@ -329,6 +334,21 @@ class Connection:
         with self._lock:
             self._check_open()
             return int(self._lib.sqlpp_lane_bytes(self._conn))
+
+    @property
+    def sync_mode(self) -> int:
+        with self._lock:
+            self._check_open()
+            return int(self._lib.sqlpp_sync_mode(self._conn))
+
+    def set_sync_mode(self, mode: int) -> None:
+        if mode not in (SQLPP_SYNC_FULL, SQLPP_SYNC_NORMAL, SQLPP_SYNC_OFF):
+            raise InterfaceError("sync_mode must be SQLPP_SYNC_FULL, SQLPP_SYNC_NORMAL or SQLPP_SYNC_OFF")
+        with self._lock:
+            self._check_open()
+            rc = self._lib.sqlpp_set_sync_mode(self._conn, mode)
+            if rc != SQLPP_OK:
+                self._raise_conn(rc)
 
     def backup(self, destination: str) -> None:
         with self._lock:

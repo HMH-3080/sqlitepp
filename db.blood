@@ -88,6 +88,133 @@ pub fn Db.lane_bytes(db: Db) -> u64 {
     Engine.lane_bytes(db.engine)
 }
 
+pub fn Db.sync_mode(db: Db) -> SyncMode {
+    Engine.sync_mode(db.engine)
+}
+
+pub fn Db.set_sync_mode(mut db: Db, mode: SyncMode) {
+    Engine.set_sync_mode(mut db.engine, mode)
+}
+
+pub fn Db.wal_direct(db: Db) -> bool {
+    Engine.wal_direct(db.engine)
+}
+
+pub fn Db.set_wal_direct(mut db: Db, enabled: bool) {
+    Engine.set_wal_direct(mut db.engine, enabled)
+}
+
+pub fn Db.set_commit_profile(mut db: Db, enabled: bool) {
+    Engine.set_commit_profile(mut db.engine, enabled)
+}
+
+pub fn Db.reset_commit_profile(mut db: Db) {
+    Engine.reset_commit_profile(mut db.engine)
+}
+
+pub fn Db.commit_profile(db: Db) -> CommitProfile {
+    Engine.commit_profile(db.engine)
+}
+
+pub fn Db.stats_text(db: Db) -> str {
+    let sync_label: str = match Engine.sync_mode(db.engine) {
+        .Full => "FULL",
+        .Normal => "NORMAL",
+        .Off => "OFF",
+    }
+    let out: str = ""
+    out.push("latest_txid=${Engine.latest_txid(db.engine)}\n")
+    out.push("base_txid=${Engine.base_txid(db.engine)}\n")
+    out.push("pages=${Engine.committed_pages(db.engine)}\n")
+    out.push("wal_bytes=${Engine.wal_bytes(db.engine)}\n")
+    out.push("lane_bytes=${Engine.lane_bytes(db.engine)}\n")
+    out.push("lane_quota=${Engine.lane_quota(db.engine)}\n")
+    out.push("epoch=${Engine.epoch(db.engine)}\n")
+    out.push("sync_mode=${sync_label}\n")
+    out.push("wal_direct=${Engine.wal_direct(db.engine)}\n")
+    out.push("shared=${Engine.is_shared(db.engine)}\n")
+    out.push("poisoned=${Engine.is_poisoned(db.engine)}\n")
+    out
+}
+
+pub fn Db.integrity_check(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if Db.in_transaction(db) { fail Error.Sql { msg: "integrity_check requires no active transaction" } }
+    let wt = Engine.begin_write(mut db.engine, .Snapshot)?
+    let res: Result<(u64, u64, u64, u64), Error> = try {
+        let cat = load_catalog(db.engine, mut wt)?
+        let tables: u64 = cat.tables.len()
+        let indexes: u64 = cat.indexes.len()
+        let rows_total: u64 = 0
+        let index_entries: u64 = 0
+        let ti: u64 = 0
+        while ti < cat.tables.len() {
+            let tinfo = cat.tables[ti]
+            let ncols = tinfo.cols.len()
+            let entries = btree_collect(db.engine, mut wt, tinfo.root)?
+            for ent in move entries {
+                let cell = std.bytes.Bytes.from_vec(move ent.value)
+                let row = decode_row(cell)?
+                if row.len() != ncols { fail Error.Corrupt }
+                if tinfo.pk_col != NO_PK {
+                    match row[tinfo.pk_col] {
+                        .Int(n) => if btree_key_of_rowid(n) != ent.key { fail Error.Corrupt },
+                        _ => fail Error.Corrupt,
+                    }
+                }
+                let ci: u64 = 0
+                while ci < ncols {
+                    if tinfo.cols[ci].not_null && value_is_null(row[ci]) { fail Error.Corrupt }
+                    ci += 1
+                }
+                rows_total += 1
+            }
+            ti += 1
+        }
+        let ii: u64 = 0
+        while ii < cat.indexes.len() {
+            let iinfo = cat.indexes[ii]
+            let table_ti = table_index(cat.tables, iinfo.table)?
+            let tinfo = cat.tables[table_ti]
+            let entries = btree_collect(db.engine, mut wt, iinfo.root)?
+            for ent in move entries {
+                let ids = decode_rowid_list(ent.value)?
+                let j: u64 = 0
+                while j < ids.len() {
+                    let rid = ids[j]
+                    let raw: Option<Vec<u8>> = btree_get(db.engine, mut wt, tinfo.root, rid)?
+                    let rv = match raw { .Some(v) => v, .None => fail Error.Corrupt }
+                    let cell = std.bytes.Bytes.from_vec(move rv)
+                    let row = decode_row(cell)?
+                    if row.len() != tinfo.cols.len() { fail Error.Corrupt }
+                    let vals: Vec<Value> = []
+                    let k: u64 = 0
+                    let any_null = false
+                    while k < iinfo.cols.len() {
+                        let v = row[iinfo.cols[k]].clone()
+                        if value_is_null(v) { any_null = true }
+                        vals.push(v)
+                        k += 1
+                    }
+                    if any_null { fail Error.Corrupt }
+                    match index_key_values(iinfo.cols, tinfo.cols, vals) {
+                        .Some(expected) => if expected != ent.key { fail Error.Corrupt },
+                        .None => fail Error.Corrupt,
+                    }
+                    index_entries += 1
+                    j += 1
+                }
+            }
+            ii += 1
+        }
+        .Ok((tables, rows_total, indexes, index_entries))
+    } catch { err => .Err(err) }
+    Engine.rollback(mut db.engine, move wt)
+    match res {
+        .Ok((tables, rows_total, indexes, index_entries)) => "ok: tables=${tables} rows=${rows_total} indexes=${indexes} index_entries=${index_entries}\n",
+        .Err(err) => fail err,
+    }
+}
+
 /// Result of executing a CLI dot command (`Db.dot_command`).
 pub enum DotResult {
     Output { text: str }
@@ -509,7 +636,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLoc
     }
 }
 
-const DOT_HELP: str = ".help              show this help\n.tables            list table names\n.schema [TABLE]    show CREATE TABLE/INDEX statements\n.read FILE         execute SQL statements from FILE\n.dump [FILE]       SQL dump to stdout or FILE\n.backup FILE       checkpoint and write a binary backup\n.restore FILE      restore from a SQL dump or binary backup\n.checkpoint        checkpoint WAL into the main database file\n.quit / .exit      leave the shell\nSQL statements run when a line ends with ';' (multi-line accumulates).\n"
+const DOT_HELP: str = ".help              show this help\n.tables            list table names\n.schema [TABLE]    show CREATE TABLE/INDEX statements\n.stats             show engine stats (txids, bytes, sync mode)\n.integrity_check   scan tables/indexes and verify storage integrity\n.read FILE         execute SQL statements from FILE\n.dump [FILE]       SQL dump to stdout or FILE\n.backup FILE       checkpoint and write a binary backup\n.restore FILE      restore from a SQL dump or binary backup\n.checkpoint        checkpoint WAL into the main database file\n.quit / .exit      leave the shell\nSQL statements run when a line ends with ';' (multi-line accumulates).\n"
 
 /// Executes one CLI dot command line (starting with `.`), returning output or
 /// `.Quit`. Used by the interactive REPL and testable without stdio.
@@ -575,6 +702,14 @@ pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs, Sh
         if arg.len() == 0 { fail Error.Sql { msg: "usage: .restore FILE" } }
         Db.restore_from(mut db, arg)?
         return .Output { text: "restored: ${arg}\n" }
+    }
+    if cmd == ".stats" {
+        if arg.len() > 0 { fail Error.Sql { msg: "usage: .stats" } }
+        return .Output { text: Db.stats_text(db) }
+    }
+    if cmd == ".integrity_check" {
+        if arg.len() > 0 { fail Error.Sql { msg: "usage: .integrity_check" } }
+        return .Output { text: Db.integrity_check(mut db)? }
     }
     if cmd == ".checkpoint" {
         if arg.len() > 0 { fail Error.Sql { msg: "usage: .checkpoint" } }

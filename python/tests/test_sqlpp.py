@@ -259,5 +259,26 @@ class SqlppDBAPITest(unittest.TestCase):
             self.assertEqual(c.execute("SELECT COUNT(*) FROM t").fetchone(), (40,))
 
 
+    def test_sync_modes(self):
+        with sqlpp.connect(self.db, shared=True) as conn:
+            conn.execute("CREATE TABLE sm (id INTEGER PRIMARY KEY, v TEXT)")
+            self.assertEqual(conn.sync_mode, sqlpp.SQLPP_SYNC_FULL)
+            conn.set_sync_mode(sqlpp.SQLPP_SYNC_NORMAL)
+            self.assertEqual(conn.sync_mode, sqlpp.SQLPP_SYNC_NORMAL)
+            conn.execute("INSERT INTO sm VALUES (1, 'n')")
+            conn.set_sync_mode(sqlpp.SQLPP_SYNC_OFF)
+            self.assertEqual(conn.sync_mode, sqlpp.SQLPP_SYNC_OFF)
+            conn.execute("INSERT INTO sm VALUES (2, 'o')")
+            with self.assertRaises(sqlpp.InterfaceError):
+                conn.set_sync_mode(99)
+            conn.set_sync_mode(sqlpp.SQLPP_SYNC_FULL)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sm").fetchone(), (2,))
+            self.assertTrue(conn.checkpoint())
+        with sqlpp.connect(self.db, shared=True) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sm").fetchone(), (2,))
+        with self.assertRaises(sqlpp.InterfaceError):
+            sqlpp.connect(self.db).set_sync_mode(99)
+
+
 if __name__ == "__main__":
     unittest.main()

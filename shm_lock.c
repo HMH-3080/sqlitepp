@@ -18,7 +18,7 @@ typedef struct {
     uint64_t base_pages;
     uint64_t epoch;
     uint64_t gc_limit;
-    uint64_t snap_epochs[64];
+    uint64_t snap_epochs[256];
     /* Explicit cross-process WAL group commit state. */
     uint64_t sync_epoch;
     uint64_t sync_pending_end;
@@ -28,7 +28,7 @@ typedef struct {
     uint32_t sync_failed;
     uint32_t sync_pad;
 } SqlppShmLock;
-#define SQLPP_SHM_MAGIC 0x32504c505053484dULL
+#define SQLPP_SHM_MAGIC 0x33504c505053484dULL
 #define SQLPP_SHM_LEN 4096ULL
 uint64_t sqlpp_shm_map(int32_t fd, uint64_t len) { if (fd < 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; void *p = mmap(NULL, (size_t)len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0); if (p == MAP_FAILED) return 0; return (uint64_t)(uintptr_t)p; }
 int32_t sqlpp_shm_unmap(uint64_t ptr, uint64_t len) { if (ptr == 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; munmap((void *)(uintptr_t)ptr, (size_t)len); return 0; }
@@ -62,12 +62,12 @@ int32_t sqlpp_shm_set_gc_limit(uint64_t ptr, uint64_t gc_limit) {
     return 0;
 }
 int32_t sqlpp_shm_snap_epoch_set(uint64_t ptr, uint64_t slot, uint64_t epoch) {
-    if (ptr == 0 || slot >= 64) return -1;
+    if (ptr == 0 || slot >= 256) return -1;
     __atomic_store_n(&((SqlppShmLock *)(uintptr_t)ptr)->snap_epochs[slot], epoch, __ATOMIC_RELEASE);
     return 0;
 }
 int32_t sqlpp_shm_snap_epoch_clear(uint64_t ptr, uint64_t slot) {
-    if (ptr == 0 || slot >= 64) return -1;
+    if (ptr == 0 || slot >= 256) return -1;
     __atomic_store_n(&((SqlppShmLock *)(uintptr_t)ptr)->snap_epochs[slot], 0ULL, __ATOMIC_RELEASE);
     return 0;
 }
@@ -75,7 +75,7 @@ uint64_t sqlpp_shm_min_snap_epoch(uint64_t ptr) {
     if (ptr == 0) return 0;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
     uint64_t best = 0;
-    for (int i = 0; i < 64; ++i) {
+    for (int i = 0; i < 256; ++i) {
         uint64_t e = __atomic_load_n(&s->snap_epochs[i], __ATOMIC_ACQUIRE);
         if (e != 0 && (best == 0 || e < best)) best = e;
     }
@@ -264,4 +264,10 @@ int32_t sqlpp_shm_sync_wait(uint64_t ptr, uint32_t seq, int ms) {
     int32_t rc = futex_wait_ms(&s->sync_seq, seq, ms);
     if (rc == -1 && (errno == ETIMEDOUT || errno == EAGAIN)) return 0;
     return rc == 0 ? 0 : -1;
+}
+
+uint64_t sqlpp_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }

@@ -586,6 +586,8 @@ test "shared lanes grow beyond 16MiB per engine and checkpoint resets lane files
         let path = std.r#test.TempDir.join(tmp, "main.db")?
         let e = Engine.open_shared(path)?
         defer Engine.close(move e)
+        // Explicit lane-staging mode coverage (shared mode defaults to WAL pages).
+        Engine.set_wal_direct(mut e, false)
 
         let page = t_page(77)
         let i: u64 = 0
@@ -803,5 +805,98 @@ test "shm lock recovers from a dead owner pid" {
         let _ = std.sys.Fs.write_at(wfd, 8, fake.view_of())?
         assert ShmLockSys.lock(ptr) == 0
         assert ShmLockSys.unlock(ptr) == 0
+    }
+}
+
+
+test "shared sync modes and WAL-direct commit path" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-syncmode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+
+        // Shared mode defaults to WAL-direct full-page commits and SyncMode.Full.
+        assert Engine.wal_direct(e)
+        assert Engine.sync_mode(e) is .Full
+        Engine.set_commit_profile(mut e, true)
+        Engine.reset_commit_profile(mut e)
+
+        let p1 = t_page(11)
+        let tx1 = e.begin_write(.Snapshot)?
+        tx1.write(1, p1.view_of())?
+        match e.commit(move tx1)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        let cp1 = Engine.commit_profile(e)
+        assert cp1.attempts == 1 && cp1.lane_write_ns == 0 && cp1.lane_sync_ns == 0
+
+        // Normal skips per-commit WAL fsync (lane payload is in WAL pages now
+        // with WAL-direct, so consistency is preserved by recovery).
+        Engine.set_sync_mode(mut e, .Normal)
+        assert Engine.sync_mode(e) is .Normal
+        Engine.reset_commit_profile(mut e)
+        let p2 = t_page(12)
+        let tx2 = e.begin_write(.Snapshot)?
+        tx2.write(2, p2.view_of())?
+        match e.commit(move tx2)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        let cp2 = Engine.commit_profile(e)
+        assert cp2.attempts == 1 && cp2.wal_sync_ns == 0
+
+        Engine.set_sync_mode(mut e, .Off)
+        let p3 = t_page(13)
+        let tx3 = e.begin_write(.Snapshot)?
+        tx3.write(3, p3.view_of())?
+        match e.commit(move tx3)? {
+            .Committed { txid } => assert txid == 3,
+            .Conflict => assert false,
+        }
+        Engine.set_sync_mode(mut e, .Full)
+        Engine.set_commit_profile(mut e, false)
+        match e.checkpoint()? {
+            .Done { txid, .. } => assert txid == 3,
+            .Busy => assert false,
+        }
+
+        // Reopen recovers all committed pages.
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+        let r = e2.begin_read()?
+        assert r.read(e2, 1)? == p1
+        assert r.read(e2, 2)? == p2
+        assert r.read(e2, 3)? == p3
+        e2.end_read(move r)
+    }
+}
+
+
+test "shared snapshot registry supports more than 64 active snapshots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-many-snaps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+        let readers: Vec<ReadTx> = []
+        let i: u64 = 0
+        while i < 96 {
+            readers.push(e.begin_read()?)
+            i += 1
+        }
+        // Release all pinned snapshots so checkpoint can complete.
+        let j: u64 = 0
+        while j < readers.len() {
+            e.end_read(readers[j])
+            j += 1
+        }
+        match e.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
     }
 }

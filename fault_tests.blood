@@ -748,6 +748,7 @@ test "SimFs lane payload CRC detects corruption on runtime read and reopen" {
         provide { std.sys.SimFs, ShmLockSys } {
             try {
                 let e = Engine.open_shared("/lane-crc.db")?
+                Engine.set_wal_direct(mut e, false)
                 let p1 = ft_page(71)
                 let tx = e.begin_write(.Snapshot)?
                 tx.write(1, p1.view_of())?

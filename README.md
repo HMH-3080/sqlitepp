@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-112%20Blood%20%2B%2026%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-115%20Blood%20%2B%2027%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="Status" src="https://img.shields.io/badge/status-prototype%20%E2%86%92%20v1.0-orange">
 </p>
@@ -165,8 +165,8 @@ node --test node/test/sqlpp.test.mjs
 - Optimistic multi-writer commits (`Snapshot` / `Serializable`), first-committer page validation, Snapshot leaf merge for disjoint inline row updates on a shared leaf.
 - Main-file checksum sidecar (`-sum`, per-page CRC), poisoned-handle state on IO failures, directory fsync on open.
 - Online/incremental checkpoint at the oldest active snapshot horizon, compact WAL tail + consolidated lane file, snapshot-epoch lane GC, lane quota with automatic checkpoint (default 64 MiB).
-- Per-writer append-only lane files (`-lane-<id>`) with CRC-32 page payloads verified on open/recovery/runtime reads; process-shared hybrid spin/futex lock (`-shm`) with flock fallback on virtual FS; file-backed `-meta` epoch state fallback for SimFs tests.
-- **Explicit cross-process leader/follower WAL group commit**: writers register WAL ends under the publish lock; one elected process fsyncs for all pending writers and wakes followers via a shm futex; sync failures poison callers; checkpoints flush pending WAL durability before rotating the WAL inode. Dead-owner recovery treats zombie PIDs as dead (`/proc/<pid>/stat` state `Z`), and merged-leaf commits write final pages as full WAL page records.
+- **Shared WAL-direct commits** (default): dirty pages are appended as full WAL page records under the publish lock and covered by one group WAL fsync, eliminating per-writer lane fsync; legacy per-writer append-only lane files (`-lane-<id>`) remain supported opt-in (`Engine.set_wal_direct/e,false`) with CRC-32 payloads verified on open/recovery/runtime reads. Process-shared hybrid spin/futex lock (`-shm`) with flock fallback on virtual FS; 256-slot snapshot registry + file-backed `-meta` (v2) fallback for SimFs tests.
+- **Explicit cross-process leader/follower WAL group commit**: writers register WAL ends under the publish lock; one elected process fsyncs for all pending writers and wakes followers via a shm futex; sync failures poison callers; checkpoints flush pending WAL durability before rotating the WAL inode. Dead-owner recovery treats zombie PIDs as dead (`/proc/<pid>/stat` state `Z`). Sync modes are configurable via Engine/Db/C ABI/Python (`FULL` default, `NORMAL` skips per-commit WAL fsync, `OFF` skips commit fsyncs; checkpoints still sync main/WAL/sum); `--bench-profile` reports per-stage commit breakdown (lane write/sync, lock, refresh, publish, WAL sync).
 
 ### SQL layer
 - B+tree tables keyed by hidden rowid / `INTEGER PRIMARY KEY`; per-table/per-index `TMET` root metadata pages; overflow chains; leaf merges; freelist reuse; `VACUUM`.
@@ -178,11 +178,11 @@ node --test node/test/sqlpp.test.mjs
 - Constraints: `NOT NULL`, `UNIQUE` (auto single-column indexes), `DEFAULT`, `AUTOINCREMENT` (persistent monotonic sequence), column/table `CHECK`, immediate `FOREIGN KEY`/`REFERENCES` restrict enforcement.
 
 ### Embedding & tooling
-- **Stateful C ABI** (`c_api_state.blood`, declarations in `include/sqlpp.h`): opaque connection/statement handles, `prepare/bind/step/reset/columns`, transactions, error codes/messages, checkpoint/backup, lane quota config.
-- **Python** DB-API 2.0 driver (`python/sqlpp/`): connections/cursors, qmark bindings, transactions, `executemany`/`executescript`, fetch/iteration, exception hierarchy, context manager.
+- **Stateful C ABI** (`c_api_state.blood`, declarations in `include/sqlpp.h`): opaque connection/statement handles, `prepare/bind/step/reset/columns`, transactions, error codes/messages, checkpoint/backup, lane quota and sync-mode config (`sqlpp_set_sync_mode`/`sqlpp_sync_mode`).
+- **Python** DB-API 2.0 driver (`python/sqlpp/`): connections/cursors, qmark bindings, transactions, `executemany`/`executescript`, fetch/iteration, exception hierarchy, context manager, `sync_mode`/`set_sync_mode`.
 - **Node** N-API addon + synchronous wrapper (`node/sqlpp.js`): `connect`, prepared statements, transactions, backup/checkpoint, error classes.
 - **Go** cgo package (`go/sqlpp`): `Open/Run/Query/Prepare`, transactions, materialized `Rows`/`Scan`, typed errors.
-- Interactive CLI/REPL with `.tables`, `.schema`, `.dump`, `.backup`, `.restore`, `.checkpoint`.
+- Interactive CLI/REPL with `.tables`, `.schema`, `.stats`, `.integrity_check`, `.dump`, `.backup`, `.restore`, `.checkpoint`.
 - Benchmark harnesses + differential SQL test + web samples with k6 + multi-process kill/respawn soak harness (`examples/soak_test.py`).
 
 <details>
@@ -191,7 +191,7 @@ node --test node/test/sqlpp.test.mjs
 - **Types:** `NULL`, `INTEGER`, `TEXT`, `REAL` (f64; integer literals/params are coerced to REAL in REAL columns), `BLOB` (hex `X'...'` literals + bind APIs), including REAL/BLOB compare/order/aggregate (SUM/AVG numeric; integer AVG remains integer division) and hash-based secondary/unique index maintenance (planner falls back to table scan for REAL/BLOB predicates).
 - **Not supported yet:** recursive CTEs; `CREATE VIEW` column lists; `INSERT OR REPLACE`/`INSERT OR IGNORE`/`RETURNING`/`INSERT ... SELECT`; foreign-key actions (`ON DELETE CASCADE`/`SET NULL`, deferred FKs — only immediate restrict), table-level composite `UNIQUE(...)`/`PRIMARY KEY(...)` declarations (use `CREATE UNIQUE INDEX` / single-column PK); aggregate calls over expressions (`SUM(x * y)` — arguments remain column refs/`*`); correlated compound/set-operation subqueries; `alias.*`; `ALTER TABLE DROP COLUMN`; placeholders in identifiers/DDL; SAVEPOINT; SQLite byte-format compatibility; multi-node/distributed.
 - **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go driver statements parse/prepare per execution unless caller reuses prepared statements; no JSON/date types; UPDATE expressions/aggregate expression rules follow the SQL subset above.
-- **Durability/performance:** tmpfs benchmark numbers; real-disk fsync cost still being optimized (further group commit, plan/schema/page caches); `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active).
+- **Durability/performance:** benchmarks include tmpfs and cautious local encrypted-btrfs NVMe (single-sample); `NORMAL`/`OFF` sync modes trade power-loss durability for speed (only `FULL` is power-loss-safe; checkpoints still sync), and `WAL-direct` shared commits grow the WAL by full pages until checkpoint (64 MiB default quota). `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active). `.integrity_check` verifies catalog/table-row/index-tree consistency but is not a full page-fault/checkpoint staleness audit; 256 fixed snapshot slots remain; plan/schema caches still roadmap.
 - **Scope:** single-server embedded database. See [DESIGN.md](DESIGN.md) for architecture, file formats, protocol and detailed limitations; [BENCHMARKS.md](BENCHMARKS.md) for full results and caveats.
 
 </details>

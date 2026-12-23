@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **112 tests passing**. All benchmark databases are temporary and
+findings**, **115 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -537,6 +537,29 @@ leads `disjoint`/`ranges` by ~5–6%.
   runs vary with scheduler.
 - Not measured: RSS/memory, WAL/main-file size, disk I/O bytes, concurrent
   reads, SQL feature coverage, crash safety during benchmark.
+
+### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
+
+NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200
+committed tx, 16 worker processes, 0 conflicts):
+
+- **WAL-direct default**: 1,276 tx/s; commit 10.45 ms avg (`lane_write=0`,
+  `lane_sync=0`, `lock=0.66 ms`, `refresh=0.01 ms`, `publish=0.09 ms`,
+  `wal_sync=9.69 ms`); begin 1.49 ms, exec 0.06 ms.
+- **Lane mode (`SQLPP_WAL_DIRECT=0`)**: 710 tx/s; commit 20.77 ms avg
+  (`lane_write=0.011 ms`, `lane_sync=9.29 ms`, `lock=0.39 ms`,
+  `refresh=0.02 ms`, `publish=0.07 ms`, `wal_sync=10.98 ms`).
+
+Heavy writes `--bench-heavy 4 60 16` (240 tx × 16 rows per phase, NVMe):
+WAL-direct **410 / 433 / 427 tx/s** (batch_tables/shared/insert) vs lane mode
+250 / 282 / 249 tx/s, 0 conflicts.
+
+Longer kill/respawn soak (`examples/soak_test.py`):
+- tmpfs 16 workers × 15 s (32 accounts, kill every 0.5 s, checkpoint every
+  0.1 s): **33,016 commits**, 10,110 conflicts, 29 kills, 145 checkpoints done,
+  exact balance sum `32000`.
+- local NVMe 8 workers × 8 s: **755 commits**, 141 conflicts, 15 kills, 74
+  checkpoints done, exact sum `32000`, 0 leftover temp files.
 
 ### M5d: local NVMe cautious benchmark (below-medium to medium workloads)
 

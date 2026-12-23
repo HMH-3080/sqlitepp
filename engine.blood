@@ -46,11 +46,12 @@ pub shareable extern service ShmLockSys {
     fn sync_complete_all(ptr: u64, epoch: u64, end: u64) -> i32 = "sqlpp_shm_sync_complete_all";
     fn sync_wait(ptr: u64, seq: u32, ms: i32) -> i32 = "sqlpp_shm_sync_wait";
     fn pid_alive(pid: u32) -> i32 = "sqlpp_pid_alive";
+    fn now_ns() -> u64 = "sqlpp_now_ns";
 }
 
 /// File-backed snapshot registry geometry (slots of 24 bytes: active u32,
 /// reserved u32, txid u64, token u64).
-priv const SNAP_SLOTS: u64 = 64
+priv const SNAP_SLOTS: u64 = 256
 priv const SNAP_SLOT_SIZE: u64 = 24
 priv const SNAP_FILE_SIZE: u64 = SNAP_SLOTS * SNAP_SLOT_SIZE
 /// Per-transaction FIFO page cache capacity (snapshot pages, writes bypass it).
@@ -74,8 +75,8 @@ priv const LANE_VERSION: u64 = 2
 priv const LANE_HEADER_SIZE: u64 = 64
 priv const SHM_FILE_SIZE: u64 = 4096
 priv const SHM_META_MAGIC: u64 = 0x3154_454d_5050_5153
-priv const SHM_META_VERSION: u64 = 1
-priv const SHM_META_FILE_SIZE: u64 = 576
+priv const SHM_META_VERSION: u64 = 2
+priv const SHM_META_FILE_SIZE: u64 = 2096
 priv const SHM_META_SNAP_OFF: u64 = 48
 
 /// Main-file checksum sidecar (`<path>-sum`): header 24 bytes (magic, reserved,
@@ -109,6 +110,25 @@ pub enum CheckpointOutcome {
 }
 
 /// A pinned read snapshot of the database.
+@derive(Copy, Eq)
+pub enum SyncMode {
+    Full
+    Normal
+    Off
+}
+
+@derive(Copy)
+pub struct CommitProfile {
+    pub attempts: u64
+    pub lane_write_ns: u64
+    pub lane_sync_ns: u64
+    pub lock_ns: u64
+    pub refresh_ns: u64
+    pub publish_ns: u64
+    pub wal_sync_ns: u64
+}
+
+
 @derive(Copy)
 pub struct ReadTx {
     priv snapshot: u64
@@ -175,6 +195,16 @@ pub struct Engine {
     /// Set when an IO failure leaves on-disk vs in-memory state ambiguous;
     /// all further state touches fail `Error.Io` until reopen.
     priv poisoned: bool
+    priv prof_enabled: bool
+    priv prof_attempts: u64
+    priv prof_lane_write_ns: u64
+    priv prof_lane_sync_ns: u64
+    priv prof_lock_ns: u64
+    priv prof_refresh_ns: u64
+    priv prof_publish_ns: u64
+    priv prof_wal_sync_ns: u64
+    priv sync_mode: SyncMode
+    priv wal_direct: bool
 }
 
 // ---------------------------------------------------------------------------
@@ -444,7 +474,7 @@ priv fn shm_snap_epoch_clear_quiet(e: view Engine, slot: u64) needs { std.sys.Fs
 
 priv fn shm_min_snap_epoch(e: view Engine) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.shm_ptr != 0 { return ShmLockSys.min_snap_epoch(e.shm_ptr) }
-    let raw = std.bytes.Bytes.from_vec(read_exact_raw(e.meta_raw, SHM_META_SNAP_OFF, 512)?)
+    let raw = std.bytes.Bytes.from_vec(read_exact_raw(e.meta_raw, SHM_META_SNAP_OFF, 2048)?)
     let v = raw.view_of()
     let best: u64 = 0
     let i: u64 = 0
@@ -1532,6 +1562,16 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         next_handle: 1,
         wal_end: WAL_HEADER_SIZE,
         poisoned: false,
+        prof_enabled: false,
+        prof_attempts: 0,
+        prof_lane_write_ns: 0,
+        prof_lane_sync_ns: 0,
+        prof_lock_ns: 0,
+        prof_refresh_ns: 0,
+        prof_publish_ns: 0,
+        prof_wal_sync_ns: 0,
+        sync_mode: SyncMode.Full,
+        wal_direct: shared,
     }
     let setup: Result<(), Error> = try {
         if shared {
@@ -1675,6 +1715,52 @@ pub fn Engine.lane_quota(e: view Engine) -> u64 { e.lane_quota }
 /// Changes the per-engine lane quota; the next shared write checks it and
 /// starts a checkpoint when the lane has reached the budget.
 pub fn Engine.set_lane_quota(mut e: Engine, bytes: u64) { e.lane_quota = bytes }
+
+pub fn Engine.sync_mode(e: view Engine) -> SyncMode {
+    e.sync_mode
+}
+
+pub fn Engine.set_sync_mode(mut e: Engine, mode: SyncMode) {
+    e.sync_mode = mode
+}
+
+pub fn Engine.wal_direct(e: view Engine) -> bool {
+    e.wal_direct
+}
+
+pub fn Engine.set_wal_direct(mut e: Engine, enabled: bool) {
+    e.wal_direct = enabled
+}
+
+pub fn Engine.set_commit_profile(mut e: Engine, enabled: bool) {
+    e.prof_enabled = enabled
+}
+
+pub fn Engine.reset_commit_profile(mut e: Engine) {
+    e.prof_attempts = 0
+    e.prof_lane_write_ns = 0
+    e.prof_lane_sync_ns = 0
+    e.prof_lock_ns = 0
+    e.prof_refresh_ns = 0
+    e.prof_publish_ns = 0
+    e.prof_wal_sync_ns = 0
+}
+
+pub fn Engine.commit_profile(e: view Engine) -> CommitProfile {
+    CommitProfile {
+        attempts: e.prof_attempts,
+        lane_write_ns: e.prof_lane_write_ns,
+        lane_sync_ns: e.prof_lane_sync_ns,
+        lock_ns: e.prof_lock_ns,
+        refresh_ns: e.prof_refresh_ns,
+        publish_ns: e.prof_publish_ns,
+        wal_sync_ns: e.prof_wal_sync_ns,
+    }
+}
+
+pub fn Engine.wal_bytes(e: view Engine) -> u64 { e.wal_end }
+pub fn Engine.epoch(e: view Engine) -> u64 { e.epoch }
+pub fn Engine.is_shared(e: view Engine) -> bool { e.shared }
 
 /// Whether an IO failure left this handle poisoned (reopen to recover).
 pub fn Engine.is_poisoned(e: view Engine) -> bool { e.poisoned }
@@ -2180,7 +2266,7 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
 
     let publish: Option<Error> = try {
         write_at_raw(e.wal_raw, start, batch.view_of())?
-        sync_raw(e.wal_raw)?
+        if e.sync_mode is .Full { sync_raw(e.wal_raw)? }
         .None
     } catch { err => .Some(err) }
     match publish {
@@ -2228,10 +2314,15 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         // slot (parallel with other writers), sync them, then take the lock only
         // for conflict validation, compact WAL references, and index publish.
         let epoch_before = e.epoch
+        if e.prof_enabled { e.prof_attempts += 1 }
+        let t_stage0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
         let dirty_pages: Vec<u64> = tx.dirty.keys()
         let page_bytes: u64 = dirty_pages.len() * PAGE_SIZE
         let lane_start = e.lane_cursor
         let crcs: Vec<u32> = []
+        let offsets: Vec<u64> = []
+        let mut_t_after_write = t_stage0
+        if !e.wal_direct {
         if page_bytes > 0 {
             let stage = std.bytes.Bytes.with_capacity(page_bytes)
             for i in 0..dirty_pages.len() {
@@ -2245,9 +2336,13 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             }
             let staged: Option<Error> = try {
                 write_at_raw(e.lanes_raw, lane_start, stage.view_of())?
-                sync_raw(e.lanes_raw)?
                 .None
             } catch { err => .Some(err) }
+            if e.prof_enabled {
+                let tw = ShmLockSys.now_ns()
+                e.prof_lane_write_ns += tw - t_stage0
+                mut_t_after_write = tw
+            }
             match staged {
                 .Some(err) => {
                     e.poisoned = true
@@ -2255,18 +2350,41 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
                 },
                 .None => {},
             }
+            if e.sync_mode is .Full || e.sync_mode is .Normal {
+                let synced_lane: Option<Error> = try {
+                    sync_raw(e.lanes_raw)?
+                    .None
+                } catch { err => .Some(err) }
+                if e.prof_enabled {
+                    let ts_end = ShmLockSys.now_ns()
+                    e.prof_lane_sync_ns += ts_end - mut_t_after_write
+                }
+                match synced_lane {
+                    .Some(err) => {
+                        e.poisoned = true
+                        fail err
+                    },
+                    .None => {},
+                }
+            } else if e.prof_enabled {
+                e.prof_lane_sync_ns += ShmLockSys.now_ns() - mut_t_after_write
+            }
         }
-        let offsets: Vec<u64> = []
         for i in 0..dirty_pages.len() {
             offsets.push(lane_start + i * PAGE_SIZE)
         }
+        }
+        let t_lock0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
         shared_lock(e)?
+        if e.prof_enabled { e.prof_lock_ns += ShmLockSys.now_ns() - t_lock0 }
         let slot = tx.snap_slot
         let token = tx.snap_token
+        let t_ref0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
         let refresh_failed: Option<Error> = try {
             refresh_locked(mut e)?
             .None
         } catch { err => .Some(err) }
+        if e.prof_enabled { e.prof_refresh_ns += ShmLockSys.now_ns() - t_ref0 }
         match refresh_failed {
             .Some(err) => {
                 e.poisoned = true
@@ -2280,8 +2398,9 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             .Some(n) => n,
             .None => if tx.max_page > e.page_count { tx.max_page } else { e.page_count },
         }
-        let force_wal_pages = e.epoch != epoch_before
+        let force_wal_pages = e.wal_direct || e.epoch != epoch_before
         let prev_end = e.wal_end
+        let t_pub0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
         let outcome_res: Result<CommitOutcome, Error> = try {
             .Ok(publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, crcs, new_pages, force_wal_pages)?)
         } catch { err => {
@@ -2292,27 +2411,35 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let outcome: CommitOutcome = match outcome_res { .Ok(o) => o, .Err(err) => fail err }
         let commit_epoch = e.epoch
         let commit_end = e.wal_end
-        if outcome is .Committed { let _ = ShmLockSys.sync_register(e.shm_ptr, commit_epoch, prev_end, commit_end) }
+        if outcome is .Committed {
+            if e.wal_direct { e.lane_cursor += page_bytes }
+            if e.sync_mode is .Full { let _ = ShmLockSys.sync_register(e.shm_ptr, commit_epoch, prev_end, commit_end) }
+        }
         let _ = snap_release(e, slot, token)
         maybe_gc_lanes(e)
+        if e.prof_enabled { e.prof_publish_ns += ShmLockSys.now_ns() - t_pub0 }
         shared_unlock(e)
         // Explicit leader/follower group commit outside the publish lock.
         match outcome {
             .Committed { txid } => {
-                if e.shm_ptr != 0 {
-                    group_sync_wal(mut e, commit_epoch, commit_end)?
-                } else {
-                    let synced: Option<Error> = try {
-                        sync_raw(e.wal_raw)?
-                        .None
-                    } catch { err => .Some(err) }
-                    match synced {
-                        .Some(err) => {
-                            e.poisoned = true
-                            fail err
-                        },
-                        .None => {},
+                if e.sync_mode is .Full {
+                    let t_wal0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
+                    if e.shm_ptr != 0 {
+                        group_sync_wal(mut e, commit_epoch, commit_end)?
+                    } else {
+                        let synced: Option<Error> = try {
+                            sync_raw(e.wal_raw)?
+                            .None
+                        } catch { err => .Some(err) }
+                        match synced {
+                            .Some(err) => {
+                                e.poisoned = true
+                                fail err
+                            },
+                            .None => {},
+                        }
                     }
+                    if e.prof_enabled { e.prof_wal_sync_ns += ShmLockSys.now_ns() - t_wal0 }
                 }
                 return .Committed { txid }
             },

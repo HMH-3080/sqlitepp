@@ -217,6 +217,13 @@ priv fn mw_expect_one(res: ExecResult) fails { Error } {
     }
 }
 
+priv fn bench_wal_direct_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("SQLPP_WAL_DIRECT") {
+        .Some(v) => !(v == "0") && !(std.text.ascii_lower_str(v) == "off") && !(std.text.ascii_lower_str(v) == "false"),
+        .None => true,
+    }
+}
+
 priv fn mw_cleanup_db(path: str) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     cleanup_lane_files(path)
     let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum", "$path-idx", "$path-alloc", "$path-lanes", "$path-shm", "$path-meta"]
@@ -285,7 +292,8 @@ priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.
     }
 }
 
-priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
+priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
+    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -339,7 +347,7 @@ priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str n
 }
 
 /// Runs one multi-writer worker process entry point and returns its stats line.
-pub fn bench_worker_main(path: str, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
+pub fn bench_worker_main(path: str, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
     let db = Db.open_shared(path)?
     let res: Result<str, Error> = try {
         .Ok(mw_worker_run(mut db, mode, worker_id, txns)?)
@@ -598,7 +606,8 @@ priv fn app_setup(path: str, workers: u64) needs { std.sys.Fs, ShmLockSys } fail
     match res { .Ok(_) => {}, .Err(err) => fail err }
 }
 
-priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
+priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
+    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -666,7 +675,7 @@ priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> 
 }
 
 /// Worker process entry point for `--bench-app`.
-pub fn app_worker_main(path: str, worker_id: u64, txns: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
+pub fn app_worker_main(path: str, worker_id: u64, txns: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
     let db = Db.open_shared(path)?
     let res: Result<str, Error> = try {
         .Ok(app_worker_run(mut db, worker_id, txns, think_us)?)
@@ -781,7 +790,6 @@ priv fn run_app_batch(cmds: Vec<std.sys.Command>, path: str, workers: u64, txns:
 // exec_prepared and commit_tx separately inside explicit disjoint transactions.
 // ---------------------------------------------------------------------------
 
-@derive(Copy)
 priv struct ProfileStats {
     committed: u64
     conflicts: u64
@@ -790,6 +798,13 @@ priv struct ProfileStats {
     begin_ns: u64
     exec_ns: u64
     commit_ns: u64
+    lane_write_ns: u64
+    lane_sync_ns: u64
+    lock_ns: u64
+    refresh_ns: u64
+    publish_ns: u64
+    wal_sync_ns: u64
+    prof_attempts: u64
 }
 
 priv fn profile_parse_stats(text: str) -> Option<ProfileStats> {
@@ -801,6 +816,13 @@ priv fn profile_parse_stats(text: str) -> Option<ProfileStats> {
     let begin_ns: u64 = 0
     let exec_ns: u64 = 0
     let commit_ns: u64 = 0
+    let lane_write_ns: u64 = 0
+    let lane_sync_ns: u64 = 0
+    let lock_ns: u64 = 0
+    let refresh_ns: u64 = 0
+    let publish_ns: u64 = 0
+    let wal_sync_ns: u64 = 0
+    let prof_attempts: u64 = 0
     if !mw_parse_u64(text, mut at, mut committed) { return .None }
     if !mw_parse_u64(text, mut at, mut conflicts) { return .None }
     if !mw_parse_u64(text, mut at, mut attempts) { return .None }
@@ -808,10 +830,18 @@ priv fn profile_parse_stats(text: str) -> Option<ProfileStats> {
     if !mw_parse_u64(text, mut at, mut begin_ns) { return .None }
     if !mw_parse_u64(text, mut at, mut exec_ns) { return .None }
     if !mw_parse_u64(text, mut at, mut commit_ns) { return .None }
-    .Some(ProfileStats { committed, conflicts, attempts, elapsed_ns, begin_ns, exec_ns, commit_ns })
+    if !mw_parse_u64(text, mut at, mut lane_write_ns) { return .None }
+    if !mw_parse_u64(text, mut at, mut lane_sync_ns) { return .None }
+    if !mw_parse_u64(text, mut at, mut lock_ns) { return .None }
+    if !mw_parse_u64(text, mut at, mut refresh_ns) { return .None }
+    if !mw_parse_u64(text, mut at, mut publish_ns) { return .None }
+    if !mw_parse_u64(text, mut at, mut wal_sync_ns) { return .None }
+    if !mw_parse_u64(text, mut at, mut prof_attempts) { return .None }
+    .Some(ProfileStats { committed, conflicts, attempts, elapsed_ns, begin_ns, exec_ns, commit_ns, lane_write_ns, lane_sync_ns, lock_ns, refresh_ns, publish_ns, wal_sync_ns, prof_attempts })
 }
 
-priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
+priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
+    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
     let t_start = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -819,6 +849,8 @@ priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs {
     let exec_ns: u64 = 0
     let commit_ns: u64 = 0
     let wid: u64 = worker_id + 1
+    Db.set_commit_profile(mut db, true)
+    Db.reset_commit_profile(mut db)
     let prepared = prepare_sql("UPDATE bench_mw_w${wid} SET val = ? WHERE id = 1")?
     let done: u64 = 0
     while done < txns {
@@ -848,11 +880,12 @@ priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs {
         }
     }
     let t_end = bench_now()
-    "${txns} ${conflicts} ${attempts} ${t_end - t_start} ${begin_ns} ${exec_ns} ${commit_ns}\n"
+    let cp = Db.commit_profile(db)
+    "${txns} ${conflicts} ${attempts} ${t_end - t_start} ${begin_ns} ${exec_ns} ${commit_ns} ${cp.lane_write_ns} ${cp.lane_sync_ns} ${cp.lock_ns} ${cp.refresh_ns} ${cp.publish_ns} ${cp.wal_sync_ns} ${cp.attempts}\n"
 }
 
 /// Worker entry point for `--bench-profile`.
-pub fn profile_worker_main(path: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
+pub fn profile_worker_main(path: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
     let db = Db.open_shared(path)?
     let res: Result<str, Error> = try {
         .Ok(profile_worker_run(mut db, worker_id, txns)?)
@@ -894,6 +927,13 @@ pub fn profile_report(path: str, workers_input: u64, txns_input: u64) -> str nee
     let begin_ns: u64 = 0
     let exec_ns: u64 = 0
     let commit_ns: u64 = 0
+    let lane_write_ns: u64 = 0
+    let lane_sync_ns: u64 = 0
+    let lock_ns: u64 = 0
+    let refresh_ns: u64 = 0
+    let publish_ns: u64 = 0
+    let wal_sync_ns: u64 = 0
+    let prof_attempts: u64 = 0
     let vi: u64 = 0
     while vi < outputs.len() {
         let outv = outputs[vi]
@@ -914,6 +954,13 @@ pub fn profile_report(path: str, workers_input: u64, txns_input: u64) -> str nee
                 begin_ns += st.begin_ns
                 exec_ns += st.exec_ns
                 commit_ns += st.commit_ns
+                lane_write_ns += st.lane_write_ns
+                lane_sync_ns += st.lane_sync_ns
+                lock_ns += st.lock_ns
+                refresh_ns += st.refresh_ns
+                publish_ns += st.publish_ns
+                wal_sync_ns += st.wal_sync_ns
+                prof_attempts += st.prof_attempts
             },
             .None => fail Error.Sql { msg: "invalid bench-profile worker stats" },
         }
@@ -959,6 +1006,20 @@ pub fn profile_report(path: str, workers_input: u64, txns_input: u64) -> str nee
     out.push(" us (")
     std.text.push_u64(mut out, cpct)
     out.push("%)\n")
+    let cdenom = if prof_attempts == 0 { 1 } else { prof_attempts }
+    out.push("  commit breakdown: lane_write=")
+    std.text.push_u64(mut out, (lane_write_ns / cdenom) / 1000)
+    out.push(" us, lane_sync=")
+    std.text.push_u64(mut out, (lane_sync_ns / cdenom) / 1000)
+    out.push(" us, lock=")
+    std.text.push_u64(mut out, (lock_ns / cdenom) / 1000)
+    out.push(" us, refresh=")
+    std.text.push_u64(mut out, (refresh_ns / cdenom) / 1000)
+    out.push(" us, publish=")
+    std.text.push_u64(mut out, (publish_ns / cdenom) / 1000)
+    out.push(" us, wal_sync=")
+    std.text.push_u64(mut out, (wal_sync_ns / cdenom) / 1000)
+    out.push(" us\n")
     out
 }
 
@@ -1032,7 +1093,8 @@ priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) n
     match res { .Ok(_) => {}, .Err(err) => fail err }
 }
 
-priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
+priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
+    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -1097,7 +1159,7 @@ priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch
     "${txns} ${conflicts} ${attempts} ${t1 - t0}\n"
 }
 
-pub fn heavy_worker_main(path: str, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock, ShmLockSys } fails { Error } {
+pub fn heavy_worker_main(path: str, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
     let db = Db.open_shared(path)?
     let res: Result<str, Error> = try {
         .Ok(heavy_worker_run(mut db, mode, worker_id, txns, batch)?)

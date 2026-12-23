@@ -37,6 +37,9 @@
 #define SQLPP_ROW 100
 #define SQLPP_SQL (-1)
 #define SQLPP_STALE (-13)
+#define SQLPP_SYNC_FULL 0
+#define SQLPP_SYNC_NORMAL 1
+#define SQLPP_SYNC_OFF 2
 #define SQLPP_TEXT 3
 #define SQLPP_UNSUPPORTED (-1001)
 
@@ -75,9 +78,11 @@ extern int64_t sqlpp_query(const uint8_t *db_path_ptr, size_t db_path_len, const
 extern int32_t sqlpp_reset(uint64_t stmt);
 extern int32_t sqlpp_rollback(uint64_t conn);
 extern int32_t sqlpp_set_lane_quota(uint64_t conn, uint64_t bytes);
+extern int32_t sqlpp_set_sync_mode(uint64_t conn, int32_t mode);
 extern int32_t sqlpp_step(uint64_t stmt);
 extern int32_t sqlpp_stmt_close(uint64_t stmt);
 extern int64_t sqlpp_stmt_errmsg(uint64_t stmt, uint8_t *out_ptr, size_t out_len);
+extern int32_t sqlpp_sync_mode(uint64_t conn);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

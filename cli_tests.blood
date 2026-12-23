@@ -259,3 +259,23 @@ test "CLI restore is atomic on invalid SQL and preserves existing data" {
         Db.close(move db)
     }
 }
+
+
+test "CLI .stats and .integrity_check" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-cli-stats")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open_shared(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE st (id INTEGER PRIMARY KEY, v TEXT UNIQUE)")?)?
+        t_changed(db.exec("INSERT INTO st VALUES (1, 'a'), (2, 'b')")?)?
+        let stats = ct_output(mut db, ".stats")?
+        assert stats.contains("latest_txid=") && stats.contains("pages=")
+        assert stats.contains("sync_mode=FULL") && stats.contains("wal_direct=true")
+        let ic = ct_output(mut db, ".integrity_check")?
+        assert ic.starts_with("ok:") && ic.contains("tables=1") && ic.contains("rows=2")
+        assert ct_sql_fails(mut db, ".stats extra")?
+        assert ct_sql_fails(mut db, ".integrity_check extra")?
+    }
+}

@@ -84,6 +84,15 @@ test "stateful C ABI: open exec prepare bind step columns tx errors close" {
         let emsg: [u8; 64] = [0u8; 64]
         assert c_errmsg(conn, mut emsg) > 0
 
+        assert c_sync_mode(conn) == CSQL_SYNC_FULL
+        assert c_set_sync_mode(conn, CSQL_SYNC_NORMAL) == CSQL_OK
+        assert c_sync_mode(conn) == CSQL_SYNC_NORMAL
+        assert c_set_sync_mode(conn, CSQL_SYNC_OFF) == CSQL_OK
+        assert c_sync_mode(conn) == CSQL_SYNC_OFF
+        assert c_set_sync_mode(conn, 99) == CSQL_RANGE
+        assert c_sync_mode(conn) == CSQL_SYNC_OFF
+        assert c_set_sync_mode(conn, CSQL_SYNC_FULL) == CSQL_OK
+        assert c_sync_mode(conn) == CSQL_SYNC_FULL
         assert c_set_lane_quota(conn, 64 * 1024) == CSQL_OK
         assert c_lane_bytes(conn) > 0
         let ck = c_checkpoint(conn)

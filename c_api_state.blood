@@ -49,6 +49,13 @@ pub const CSQL_BLOB: i32 = 4
 @export("SQLPP_NULL")
 pub const CSQL_NULL: i32 = 5
 
+@export("SQLPP_SYNC_FULL")
+pub const CSQL_SYNC_FULL: i32 = 0
+@export("SQLPP_SYNC_NORMAL")
+pub const CSQL_SYNC_NORMAL: i32 = 1
+@export("SQLPP_SYNC_OFF")
+pub const CSQL_SYNC_OFF: i32 = 2
+
 priv struct CConn {
     priv db: Db
     priv last_code: i32
@@ -729,6 +736,40 @@ pub fn c_set_lane_quota(conn: u64, bytes: u64) -> i32 {
         Db.set_lane_quota(mut c.data[0].db, bytes)
         put_conn(move c)
         CSQL_OK
+    }
+}
+
+@export("sqlpp_set_sync_mode")
+pub fn c_set_sync_mode(conn: u64, mode: i32) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        let sm: SyncMode = if mode == 0 {
+            SyncMode.Full
+        } else if mode == 1 {
+            SyncMode.Normal
+        } else if mode == 2 {
+            SyncMode.Off
+        } else {
+            put_conn(move c)
+            return CSQL_RANGE
+        }
+        Db.set_sync_mode(mut c.data[0].db, sm)
+        put_conn(move c)
+        CSQL_OK
+    }
+}
+
+@export("sqlpp_sync_mode")
+pub fn c_sync_mode(conn: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return CSQL_MISUSE }
+        let m = match Db.sync_mode(c.data[0].db) {
+            .Full => CSQL_SYNC_FULL,
+            .Normal => CSQL_SYNC_NORMAL,
+            .Off => CSQL_SYNC_OFF,
+        }
+        put_conn(move c)
+        m
     }
 }
 
