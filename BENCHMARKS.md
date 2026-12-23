@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **94 tests passing**. All benchmark databases are temporary and
+findings**, **96 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -551,6 +551,32 @@ temporary DB first (checkpoints it, swaps main+sum after closing the old
 engine, cleans target WAL/idx/alloc, reopens shared/non-shared mode), so an
 invalid restore script leaves the live database untouched; shared reopen also
 rejects checkpointed main-page checksum corruption.
+
+### M4zn: online incremental checkpoint + snapshot-epoch GC + lane quota (re-benchmark)
+
+Added active-snapshot online checkpoint (main materialized at oldest snapshot horizon; retained WAL tail compacted into a fresh WAL inode + consolidated lane file; old lane files preserved until old-epoch snapshots release, then GC'd) and a 64 MiB default per-engine lane quota that triggers auto-checkpoint on the next shared write (`Engine.lane_bytes/lane_quota/set_lane_quota`). Suite: **96 tests** (2 new shared tests for online checkpoint across generations + quota trigger).
+
+Re-benchmark after changes (same tmpfs host, paired runs):
+
+`examples/compare_sqlite3.py --workers 16 --txns 1000`:
+
+| phase | Sqlite++ now | Sqlite++ M4zm prior | SQLite3 now | ratio now | ratio prior | conflicts |
+|---|---:|---:|---:|---:|---:|---:|
+| disjoint | 41,328 | 38,903 | 28,959 | 1.43× | 1.36× | 0 |
+| ranges | 46,016 | 41,898 | 27,201 | 1.69× | 1.62× | 0 |
+| hot | 38,365 | 37,089 | 26,171 | 1.47× | 1.48× | 0 |
+
+`examples/compare_heavy.py --workers 16 --txns 300 --batch 32` vs M4zm/previous build:
+
+| phase | Sqlite++ now | SQLite3 now | ratio now | conflicts |
+|---|---:|---:|---:|---:|
+| batch_tables | 40,398 | 30,517 | 1.32× | 0 |
+| batch_shared | 37,509 | 23,270 | 1.61× | 0 |
+| batch_insert | 12,094 | 9,847 | 1.23× | 0 |
+
+`--bench-scaling 300`: 1w 50.1k (100%), 2w 60.3k (120%), 4w 61.7k (123%), 8w 52.0k (103%), 16w 43.4k (86%) — vs M4zm 1w 48.2k / 4w 59.8k / 16w 37.5k. Profile 16×300: 38.9k tx/s; begin 48 µs (17%), exec 28 µs (10%), commit 198 µs (72%). `--bench-writers 16 4500` (72k tx, >16 MiB per worker) still passes at 41,027/43,631/38,147 tx/s, 0 conflicts.
+
+Caveats: incremental checkpoint renames WAL and compacts/consolidates retained pages (not exercised in the steady-state worker benchmarks above; tested by unit tests); old-generation lane files remain until old snapshots release; SimFs/virtual FS fallback remains quiescent `.Busy` (incremental requires shared mmap state; crash/fault injection for the new rename protocol is a next step); quota auto-checkpoint is per engine and checked at write start; begin+commit still take one global metadata lock each; all files tmpfs; single sample.
 
 ### M4zm: per-engine dynamic lane files (no fixed 16 MiB cap)
 

@@ -27,6 +27,15 @@ pub shareable extern service ShmLockSys {
     fn init(ptr: u64) -> i32 = "sqlpp_shm_init";
     fn lock(ptr: u64) -> i32 = "sqlpp_shm_lock";
     fn unlock(ptr: u64) -> i32 = "sqlpp_shm_unlock";
+    fn base_txid(ptr: u64) -> u64 = "sqlpp_shm_base_txid";
+    fn base_pages(ptr: u64) -> u64 = "sqlpp_shm_base_pages";
+    fn epoch(ptr: u64) -> u64 = "sqlpp_shm_epoch";
+    fn gc_limit(ptr: u64) -> u64 = "sqlpp_shm_gc_limit";
+    fn set_checkpoint(ptr: u64, base_txid: u64, base_pages: u64, epoch: u64, gc_limit: u64) -> i32 = "sqlpp_shm_set_checkpoint";
+    fn set_gc_limit(ptr: u64, gc_limit: u64) -> i32 = "sqlpp_shm_set_gc_limit";
+    fn snap_epoch_set(ptr: u64, slot: u64, epoch: u64) -> i32 = "sqlpp_shm_snap_epoch_set";
+    fn snap_epoch_clear(ptr: u64, slot: u64) -> i32 = "sqlpp_shm_snap_epoch_clear";
+    fn min_snap_epoch(ptr: u64) -> u64 = "sqlpp_shm_min_snap_epoch";
 }
 
 /// File-backed snapshot registry geometry (slots of 24 bytes: active u32,
@@ -36,6 +45,9 @@ priv const SNAP_SLOT_SIZE: u64 = 24
 priv const SNAP_FILE_SIZE: u64 = SNAP_SLOTS * SNAP_SLOT_SIZE
 /// Per-transaction FIFO page cache capacity (snapshot pages, writes bypass it).
 pub const PAGE_CACHE_PAGES: u64 = 128
+/// Default per-engine lane growth budget before the next shared write starts
+/// an online/quiescent checkpoint (0 disables automatic checkpoints).
+pub const DEFAULT_LANE_QUOTA: u64 = 64 * 1024 * 1024
 priv const WAL_IDX_HEADER: u64 = 64
 priv const WAL_IDX_ENTRY: u64 = 48
 priv const WAL_IDX_MAGIC: u64 = 0x5844_4953_5050_4c53
@@ -128,6 +140,8 @@ pub struct Engine {
     priv lanes_raw: i32
     priv lane_id: u64
     priv lane_cursor: u64
+    priv lane_quota: u64
+    priv epoch: u64
     priv lane_fds: Map<u64, i32>
     priv path: str
     priv shm_raw: i32
@@ -565,6 +579,7 @@ priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs
             // Reclaim a slot left behind by a crashed process.
             let zero = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
             write_at_raw(e.snaps_raw, off, zero.view_of())?
+            if e.shm_ptr != 0 { let _ = ShmLockSys.snap_epoch_clear(e.shm_ptr, i) }
             slot = i
             found = true
             break
@@ -580,6 +595,7 @@ priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs
     slot_bytes.put_u64_le(8, txid)
     slot_bytes.put_u64_le(16, token)
     write_at_raw(e.snaps_raw, slot * SNAP_SLOT_SIZE, slot_bytes.view_of())?
+    if e.shm_ptr != 0 { let _ = ShmLockSys.snap_epoch_set(e.shm_ptr, slot, e.epoch) }
     (slot, token)
 }
 
@@ -602,6 +618,7 @@ priv fn snap_release(e: view Engine, slot: u64, token: u64) -> bool needs { std.
             } else {
                 let zero = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
                 let _ = std.sys.Fs.write_at(fd, slot * SNAP_SLOT_SIZE, zero.view_of())?
+                if e.shm_ptr != 0 { let _ = ShmLockSys.snap_epoch_clear(e.shm_ptr, slot) }
                 true
             }
         }
@@ -627,10 +644,41 @@ priv fn snap_any_active(e: view Engine) -> bool needs { std.sys.Fs, ShmLockSys }
             // Clear a crashed process's stale slot.
             let zero = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
             write_at_raw(e.snaps_raw, off, zero.view_of())?
+            if e.shm_ptr != 0 { let _ = ShmLockSys.snap_epoch_clear(e.shm_ptr, i) }
         }
         i += 1
     }
     any
+}
+
+/// Oldest snapshot txid among live processes, or `.None` when no snapshot is
+/// active. Clears stale crashed-process slots (and their shm epoch entries).
+priv fn snap_min_active(e: view Engine) -> Option<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let buf = std.bytes.Bytes.with_capacity(SNAP_FILE_SIZE)
+    let got = read_into_raw(e.snaps_raw, 0, SNAP_FILE_SIZE, mut buf)?
+    if got != SNAP_FILE_SIZE { fail Error.Corrupt }
+    let found = false
+    let best: u64 = 0
+    let i: u64 = 0
+    while i < SNAP_SLOTS {
+        let off = i * SNAP_SLOT_SIZE
+        if get_u32_le(buf.view_range(off, off + 4), 0) != 0 {
+            let owner = get_u32_le(buf.view_range(off + 4, off + 8), 0)
+            if pid_alive(owner) {
+                let txid = get_u64_le(buf.view_range(off + 8, off + 16), 0)
+                if !found || txid < best {
+                    best = txid
+                    found = true
+                }
+            } else {
+                let zero = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
+                write_at_raw(e.snaps_raw, off, zero.view_of())?
+                if e.shm_ptr != 0 { let _ = ShmLockSys.snap_epoch_clear(e.shm_ptr, i) }
+            }
+        }
+        i += 1
+    }
+    if found { .Some(best) } else { .None }
 }
 
 // ---------------------------------------------------------------------------
@@ -960,6 +1008,16 @@ priv fn apply_idx_entries(mut e: Engine, move raw: Vec<u8>) -> bool needs { std.
 /// the WAL, so the index is rebuilt from the new base; otherwise only newly
 /// appended records after `wal_end` are scanned. Caller must hold `<path>-lock`.
 priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let wal_reopened = false
+    if e.shared && e.shm_ptr != 0 && ShmLockSys.epoch(e.shm_ptr) != e.epoch {
+        // A checkpoint swapped/rewrote the WAL generation; reopen the path so
+        // this fd cannot keep reading the old inode.
+        let old_raw = e.wal_raw
+        let new_raw = open_file_raw("${e.path}-wal", .ReadWriteCreate)?
+        std.sys.close_quiet(std.os.from_raw(old_raw))
+        e.wal_raw = new_raw
+        wal_reopened = true
+    }
     let wal_size = file_size_raw(e.wal_raw)?
     if wal_size < WAL_HEADER_SIZE { fail Error.Corrupt }
     let hb = read_exact_raw(e.wal_raw, 0, WAL_HEADER_SIZE)?
@@ -977,8 +1035,13 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { E
         e.sizes.clear()
         e.wal_end = WAL_HEADER_SIZE
         e.lane_cursor = 0
+        close_lane_fds(mut e)
+        if e.shared && e.shm_ptr != 0 { e.epoch = ShmLockSys.epoch(e.shm_ptr) }
         let _ = scan_wal_headers_buffered(mut e, WAL_HEADER_SIZE, wal_size, true)?
         if e.shared { e.idx_end = file_size_raw(e.idx_raw)? }
+        if wal_reopened && e.shared && e.shm_ptr != 0 {
+            rotate_own_lane(mut e)?
+        }
     } else if wal_size > e.wal_end {
         let used_idx = false
         if e.shared {
@@ -1006,6 +1069,7 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { E
         let idx_size = file_size_raw(e.idx_raw)?
         if idx_size > e.idx_end { e.idx_end = idx_size }
     }
+    if e.shared && e.shm_ptr != 0 { e.epoch = ShmLockSys.epoch(e.shm_ptr) }
 }
 
 priv fn init_lanes(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -1050,6 +1114,95 @@ priv fn init_lanes(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error
     e.lanes_raw = own
     e.lane_id = lid
     e.lane_cursor = 0
+}
+
+/// Allocates the next monotonic lane id from `<path>-lanes` (caller holds the
+/// shared lock).
+priv fn alloc_lane_id(mut e: Engine) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let hfd = open_file_raw("${e.path}-lanes", .ReadWriteCreate)?
+    let r: Result<u64, Error> = try {
+        let hb = std.bytes.Bytes.from_vec(read_exact_raw(hfd, 0, 24)?)
+        let hv = hb.view_of()
+        if get_u64_le(hv, 0) != LANE_MAGIC || get_u64_le(hv, 8) != LANE_VERSION {
+            .Err(Error.Corrupt)
+        } else {
+            let cur = get_u64_le(hv, 16)
+            let lid: u64 = if cur == 0 { 1u64 } else { cur }
+            let nh = std.bytes.Bytes.zeroed(LANE_HEADER_SIZE)
+            nh.put_u64_le(0, LANE_MAGIC)
+            nh.put_u64_le(8, LANE_VERSION)
+            nh.put_u64_le(16, lid + 1)
+            write_at_raw(hfd, 0, nh.view_of())?
+            sync_raw(hfd)?
+            .Ok(lid)
+        }
+    } catch { err => .Err(err) }
+    std.sys.close_quiet(std.os.from_raw(hfd))
+    match r { .Ok(v) => v, .Err(err) => fail err }
+}
+
+priv fn close_lane_fds(mut e: Engine) needs { std.sys.Fs, ShmLockSys } {
+    let fds: Vec<i32> = e.lane_fds.values()
+    for fd in fds { std.sys.close_quiet(std.os.from_raw(fd)) }
+    e.lane_fds.clear()
+}
+
+/// Gives this engine a fresh append-only lane file after a checkpoint (caller
+/// holds the shared lock).
+priv fn rotate_own_lane(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let lid = alloc_lane_id(mut e)?
+    let lp: str = "${e.path}-lane-${lid}"
+    let fd = open_file_raw(lp, .ReadWriteCreate)?
+    truncate_raw(fd, 0)?
+    let old = e.lanes_raw
+    e.lanes_raw = fd
+    e.lane_id = lid
+    e.lane_cursor = 0
+    if old >= 0 { std.sys.close_quiet(std.os.from_raw(old)) }
+}
+
+/// Best-effort reclamation of old lane files once no snapshot from an older
+/// checkpoint epoch remains active.
+priv fn try_gc_lanes(e: view Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if !e.shared || e.shm_ptr == 0 { return }
+    let limit = ShmLockSys.gc_limit(e.shm_ptr)
+    if limit <= 1 { return }
+    let _ = snap_min_active(e)?  // clears stale slots + shm epoch entries
+    let min_ep = ShmLockSys.min_snap_epoch(e.shm_ptr)
+    let cur_ep = ShmLockSys.epoch(e.shm_ptr)
+    if min_ep != 0 && min_ep < cur_ep { return }
+    let id: u64 = 1
+    while id < limit {
+        let lp: str = "${e.path}-lane-${id}"
+        let exists: bool = try {
+            std.sys.Fs.exists(lp)?
+        } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let fd = open_file_raw(lp, .ReadWriteCreate)?
+            truncate_raw(fd, 0)?
+            std.sys.close_quiet(std.os.from_raw(fd))
+        }
+        id += 1
+    }
+    let _ = ShmLockSys.set_gc_limit(e.shm_ptr, 0)
+}
+
+priv fn maybe_gc_lanes(e: view Engine) needs { std.sys.Fs, ShmLockSys } {
+    let res: Result<(), Error> = try {
+        try_gc_lanes(e)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match res {
+        .Ok(_) => {},
+        .Err(err) => match err {
+            Error.Io => {},
+            Error.Corrupt => {},
+            Error.NotFound => {},
+            Error.StaleSnapshot => {},
+            Error.BadPageSize => {},
+            Error.Sql { .. } => {},
+        },
+    }
 }
 
 priv fn init_shared(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -1106,6 +1259,17 @@ priv fn init_shared(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Erro
         if asz < 8 { truncate_raw(e.alloc_raw, 8)? }
     }
     init_lanes(mut e)?
+    if e.shm_ptr != 0 {
+        let sbase = ShmLockSys.base_txid(e.shm_ptr)
+        let spages = ShmLockSys.base_pages(e.shm_ptr)
+        if sbase != e.base_txid || spages != e.base_pages {
+            let nep = ShmLockSys.epoch(e.shm_ptr) + 1
+            let _ = ShmLockSys.set_checkpoint(e.shm_ptr, e.base_txid, e.base_pages, nep, 0)
+            e.epoch = nep
+        } else {
+            e.epoch = ShmLockSys.epoch(e.shm_ptr)
+        }
+    }
 }
 
 priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -1192,6 +1356,8 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         lanes_raw,
         lane_id: 0,
         lane_cursor: 0,
+        lane_quota: DEFAULT_LANE_QUOTA,
+        epoch: 0,
         lane_fds: Map.new(),
         path: path.clone(),
         shm_raw,
@@ -1340,6 +1506,16 @@ pub fn Engine.base_txid(e: view Engine) -> u64 { e.base_txid }
 /// The latest committed page count.
 pub fn Engine.committed_pages(e: view Engine) -> u64 { e.page_count }
 
+/// Bytes staged in this engine's own lane file since its last checkpoint.
+pub fn Engine.lane_bytes(e: view Engine) -> u64 { e.lane_cursor }
+
+/// Current per-engine lane quota in bytes (0 disables auto-checkpoint).
+pub fn Engine.lane_quota(e: view Engine) -> u64 { e.lane_quota }
+
+/// Changes the per-engine lane quota; the next shared write checks it and
+/// starts a checkpoint when the lane has reached the budget.
+pub fn Engine.set_lane_quota(mut e: Engine, bytes: u64) { e.lane_quota = bytes }
+
 /// Whether an IO failure left this handle poisoned (reopen to recover).
 pub fn Engine.is_poisoned(e: view Engine) -> bool { e.poisoned }
 
@@ -1378,7 +1554,10 @@ pub fn Engine.end_read(mut e: Engine, move r: ReadTx) needs { std.sys.Fs, ShmLoc
     if e.shared {
         let locked: bool = shared_lock_quiet(e)
         let _ = snap_release(e, r.snap_slot, r.snap_token)
-        if locked { shared_unlock(e) }
+        if locked {
+            maybe_gc_lanes(e)
+            shared_unlock(e)
+        }
         return
     }
     let _ = e.active.remove(r.handle)
@@ -1419,6 +1598,17 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
                 fail err
             },
             .None => {},
+        }
+        if e.lane_quota > 0 && e.lane_cursor >= e.lane_quota {
+            let hopt = snap_min_active(e)?
+            if e.shm_ptr != 0 {
+                match hopt {
+                    .None => { let _ = checkpoint_locked(mut e)? },
+                    .Some(h) => { let _ = checkpoint_incremental_locked(mut e, h)? },
+                }
+            } else if hopt is .None {
+                let _ = checkpoint_locked(mut e)?;
+            }
         }
         let (slot, token) = snap_register(mut e, e.last_txid)?
         return WriteTx {
@@ -1846,6 +2036,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             .Conflict => {},
         }
         let _ = snap_release(e, slot, token)
+        maybe_gc_lanes(e)
         return outcome
     }
     let handle = tx.handle
@@ -1859,7 +2050,10 @@ pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) needs { std.sys.Fs, ShmL
     if e.shared {
         let locked: bool = shared_lock_quiet(e)
         let _ = snap_release(e, tx.snap_slot, tx.snap_token)
-        if locked { shared_unlock(e) }
+        if locked {
+            maybe_gc_lanes(e)
+            shared_unlock(e)
+        }
         return
     }
     let _ = e.active.remove(tx.handle)
@@ -1868,6 +2062,34 @@ pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) needs { std.sys.Fs, ShmL
 // ---------------------------------------------------------------------------
 // Checkpoint.
 // ---------------------------------------------------------------------------
+
+priv fn add_tx_page(mut m: Map<u64, Vec<u64>>, txid: u64, page: u64) {
+    match m.remove(txid) {
+        .Some(pg) => {
+            pg.push(page)
+            m.insert(txid, move pg)
+        },
+        .None => {
+            let pg: Vec<u64> = []
+            pg.push(page)
+            m.insert(txid, move pg)
+        },
+    }
+}
+
+priv fn find_version_offset(e: view Engine, page: u64, txid: u64) -> u64 fails { Error } {
+    match e.versions.get_view(page) {
+        .Some(vs) => {
+            let i: u64 = 0
+            while i < vs.len() {
+                if vs[i].txid == txid { return vs[i].offset }
+                i += 1
+            }
+            fail Error.Corrupt
+        },
+        .None => fail Error.Corrupt,
+    }
+}
 
 /// Truncates every allocated lane file to zero bytes while preserving the
 /// monotonic `<path>-lanes` header. Caller holds the shared lock and has
@@ -1936,7 +2158,184 @@ priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs
         reset_all_lanes(e)?
         e.lane_cursor = 0
     }
+    if e.shared && e.shm_ptr != 0 {
+        let nep = ShmLockSys.epoch(e.shm_ptr) + 1
+        let _ = ShmLockSys.set_checkpoint(e.shm_ptr, target, target_pages, nep, 0)
+        e.epoch = nep
+    }
     .Done { txid: target, pages: target_pages }
+}
+
+/// Online/incremental checkpoint at `horizon`: materializes the exact page
+/// state visible at `horizon` into the main file, compacts retained WAL records
+/// (`txid > horizon`) into a fresh WAL inode referencing a consolidated lane
+/// file, and rebuilds the WAL index. Old lane files stay intact until snapshots
+/// from older epochs finish (then `try_gc_lanes` truncates them). Caller holds
+/// the shared lock and refreshed `e`.
+priv fn checkpoint_incremental_locked(mut e: Engine, horizon: u64) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let horizon_pages = pages_at(e, horizon)
+    let page: u64 = 0
+    while page < horizon_pages {
+        if visible_version(e, horizon, page) is .Some(v) {
+            let vv = v
+            let data = read_version_page(e, vv)?
+            write_at_raw(e.db_raw, page * PAGE_SIZE, data.view_of())?
+        }
+        page += 1
+    }
+    truncate_raw(e.db_raw, horizon_pages * PAGE_SIZE)?
+    sync_raw(e.db_raw)?
+    write_main_checksum(mut e, horizon, horizon_pages)?
+
+    let new_lane_id = alloc_lane_id(mut e)?
+    let new_lane_path: str = "${e.path}-lane-${new_lane_id}"
+    let new_lane_fd = open_file_raw(new_lane_path, .ReadWriteCreate)?
+    truncate_raw(new_lane_fd, 0)?
+    let lane_buf = std.bytes.Bytes.with_capacity(0)
+    let tx_pages: Map<u64, Vec<u64>> = Map.new()
+    let retained: u64 = 0
+    let pages_vec: Vec<u64> = e.versions.keys()
+    let pi: u64 = 0
+    while pi < pages_vec.len() {
+        let pg = pages_vec[pi]
+        let vs_opt: Option<Vec<Version>> = e.versions.get_cloned(pg)
+        let vs: Vec<Version> = match vs_opt { .Some(v) => v, .None => [] }
+        let keep: Vec<Version> = []
+        let vi: u64 = 0
+        while vi < vs.len() {
+            let v = vs[vi]
+            if v.txid > horizon {
+                let data = read_version_page(e, v)?
+                let newoff = lane_buf.len()
+                lane_buf.push_bytes(data.view_of())
+                keep.push(Version { txid: v.txid, offset: newoff, lane_id: new_lane_id })
+                add_tx_page(mut tx_pages, v.txid, pg)
+                retained += 1
+            }
+            vi += 1
+        }
+        if keep.len() == 0 {
+            let _ = e.versions.remove(pg)
+        } else {
+            e.versions.insert(pg, move keep)
+        }
+        pi += 1
+    }
+    if lane_buf.len() > 0 {
+        write_at_raw(new_lane_fd, 0, lane_buf.view_of())?
+        sync_raw(new_lane_fd)?
+    }
+    std.sys.close_quiet(std.os.from_raw(new_lane_fd))
+
+    let new_salt = e.salt + 1
+    let batch = std.bytes.Bytes.with_capacity(WAL_HEADER_SIZE + e.sizes.len() * 96 + retained * 64)
+    let hdr = encode_wal_header(new_salt, horizon, horizon_pages)
+    batch.push_bytes(hdr.view_of())
+    let new_sizes: Vec<SizeMark> = []
+    let si: u64 = 0
+    while si < e.sizes.len() {
+        let m = e.sizes[si]
+        if m.txid > horizon {
+            new_sizes.push(m)
+            match tx_pages.get_view(m.txid) {
+                .Some(pglist) => {
+                    let j: u64 = 0
+                    while j < pglist.len() {
+                        let pg = pglist[j]
+                        let off = find_version_offset(e, pg, m.txid)?
+                        append_lane_record(mut batch, m.txid, pg, new_lane_id, off)
+                        j += 1
+                    }
+                },
+                .None => {},
+            }
+            append_commit_record(mut batch, m.txid, m.pages)
+        }
+        si += 1
+    }
+
+    let tmp_path: str = "${e.path}-wal-new"
+    let tmp_fd = open_file_raw(tmp_path, .ReadWriteCreate)?
+    let write_ok: Option<Error> = try {
+        truncate_raw(tmp_fd, 0)?
+        write_at_raw(tmp_fd, 0, batch.view_of())?
+        sync_raw(tmp_fd)?
+        .None
+    } catch { err => .Some(err) }
+    std.sys.close_quiet(std.os.from_raw(tmp_fd))
+    match write_ok {
+        .Some(err) => { e.poisoned = true; fail err },
+        .None => {},
+    }
+    let renamed: Option<Error> = try {
+        std.sys.Fs.rename(tmp_path, "${e.path}-wal")?
+        .None
+    } catch { std.sys.IoError { .. } => .Some(Error.Io) }
+    match renamed {
+        .Some(err) => { e.poisoned = true; fail err },
+        .None => {},
+    }
+    sync_parent_dir(e.path)?
+
+    let new_wal_fd = open_file_raw("${e.path}-wal", .ReadWriteCreate)?
+    std.sys.close_quiet(std.os.from_raw(e.wal_raw))
+    e.wal_raw = new_wal_fd
+    e.salt = new_salt
+    e.base_txid = horizon
+    e.base_pages = horizon_pages
+    e.sizes = new_sizes
+    e.wal_end = batch.len()
+    e.lane_cursor = 0
+
+    let idx_len = WAL_IDX_HEADER + (retained + e.sizes.len()) * WAL_IDX_ENTRY
+    let ib = std.bytes.Bytes.zeroed(idx_len)
+    ib.put_u64_le(0, WAL_IDX_MAGIC)
+    ib.put_u64_le(8, WAL_IDX_VERSION)
+    ib.put_u64_le(16, new_salt)
+    ib.put_u64_le(24, horizon)
+    ib.put_u64_le(32, horizon_pages)
+    let ia: u64 = WAL_IDX_HEADER
+    let sj: u64 = 0
+    while sj < e.sizes.len() {
+        let m = e.sizes[sj]
+        match tx_pages.get_view(m.txid) {
+            .Some(pglist) => {
+                let j: u64 = 0
+                while j < pglist.len() {
+                    let pg = pglist[j]
+                    let off = find_version_offset(e, pg, m.txid)?
+                    ib.put_u64_le(ia, WAL_IDX_KIND_LANE)
+                    ib.put_u64_le(ia + 8, m.txid)
+                    ib.put_u64_le(ia + 16, pg)
+                    ib.put_u64_le(ia + 24, off)
+                    ib.put_u64_le(ia + 32, new_lane_id)
+                    ia += WAL_IDX_ENTRY
+                    j += 1
+                }
+            },
+            .None => {},
+        }
+        ib.put_u64_le(ia, WAL_IDX_KIND_COMMIT)
+        ib.put_u64_le(ia + 8, m.txid)
+        ib.put_u64_le(ia + 16, m.pages)
+        ia += WAL_IDX_ENTRY
+        sj += 1
+    }
+    write_at_raw(e.idx_raw, 0, ib.view_of())?
+    truncate_raw(e.idx_raw, idx_len)?
+    e.idx_end = idx_len
+
+    close_lane_fds(mut e)
+    rotate_own_lane(mut e)?
+    if retained > 0 { ensure_lane_fd(mut e, new_lane_id)? }
+
+    if e.shm_ptr != 0 {
+        let nep = ShmLockSys.epoch(e.shm_ptr) + 1
+        let _ = ShmLockSys.set_checkpoint(e.shm_ptr, horizon, horizon_pages, nep, new_lane_id)
+        e.epoch = nep
+    }
+    maybe_gc_lanes(e)
+    .Done { txid: horizon, pages: horizon_pages }
 }
 
 /// In-process engines return `.Busy` while an active snapshot predates the
@@ -1949,10 +2348,18 @@ pub fn Engine.checkpoint(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs,
         defer { shared_unlock(e) }
         let res: Result<CheckpointOutcome, Error> = try {
             refresh_locked(mut e)?
-            if snap_any_active(e)? {
-                .Ok(.Busy)
+            let horizon_opt = snap_min_active(e)?
+            if e.shm_ptr == 0 {
+                if horizon_opt is .Some(_) {
+                    .Ok(.Busy)
+                } else {
+                    .Ok(checkpoint_locked(mut e)?)
+                }
             } else {
-                .Ok(checkpoint_locked(mut e)?)
+                match horizon_opt {
+                    .None => .Ok(checkpoint_locked(mut e)?),
+                    .Some(h) => .Ok(checkpoint_incremental_locked(mut e, h)?),
+                }
             }
         } catch { err => .Err(err) }
         match res {

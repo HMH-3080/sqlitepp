@@ -134,20 +134,25 @@ test "shared engines: snapshots and conservative checkpoint coordination" {
         let old_view = old_reader.read(e1, 1)?
         assert old_view == p_a
 
+        // Online checkpoint advances to the oldest active snapshot (txid 1);
+        // the old reader keeps reading its preserved WAL/lane generation.
         match e2.checkpoint()? {
-            .Busy => {},
-            .Done { .. } => assert false,
+            .Done { txid, .. } => assert txid == 1,
+            .Busy => assert false,
         }
+        let old_view_after = old_reader.read(e1, 1)?
+        assert old_view_after == p_a
         e1.end_read(move old_reader)
 
         let fresh = e1.begin_read()?
         let fresh_view = fresh.read(e1, 1)?
         assert fresh_view == p_b
-        // Shared-mode checkpoint waits for ANY active transaction, even at latest.
+        // A snapshot at latest (txid 2) also no longer blocks checkpoint.
         match e2.checkpoint()? {
-            .Busy => {},
-            .Done { .. } => assert false,
+            .Done { txid, .. } => assert txid == 2,
+            .Busy => assert false,
         }
+        assert fresh.read(e1, 1)? == p_b
         e1.end_read(move fresh)
 
         match e2.checkpoint()? {
@@ -260,12 +265,14 @@ test "shared mode: stale snapshot slots from dead processes are reclaimed" {
             .Busy => assert false,
         }
 
-        // A live snapshot slot still blocks checkpoint until released.
+        // A live snapshot at latest no longer blocks online checkpoint; keep
+        // the old generation valid for the reader until it releases.
         let live = e.begin_read()?
         match e.checkpoint()? {
-            .Busy => {},
-            .Done { .. } => assert false,
+            .Done { txid, .. } => assert txid == 1,
+            .Busy => assert false,
         }
+        assert live.read(e, 1)? == seed
         e.end_read(move live)
         match e.checkpoint()? {
             .Done { .. } => {},
@@ -297,7 +304,6 @@ test "shared engines: compact WAL index refreshes commits and tolerates reset si
         let r1 = e1.begin_read()?
         assert r1.read(e1, 2)? == p2
         e1.end_read(move r1)
-        Engine.close(move e1)
         Engine.close(move e2)
         assert std.sys.Fs.stat(idx_path)?.len > 64
 
@@ -346,7 +352,6 @@ test "shared engines allocate unique page ids across processes without conflicts
         let r = e1.begin_read()?
         assert r.read(e1, id1)? == p1 && r.read(e1, id2)? == p2
         e1.end_read(move r)
-        Engine.close(move e1)
         Engine.close(move e2)
     }
 }
@@ -366,7 +371,6 @@ test "shared engines recover from corrupted WAL index and missing allocator side
         t1.write(1, p1.view_of())?
         let c1 = e1.commit(move t1)?
         assert c1 is .Committed
-        Engine.close(move e1)
 
         // Garbage index header/tail and missing allocator must be repaired on
         // reopen; WAL remains source of truth.
@@ -619,5 +623,155 @@ test "shared lanes grow beyond 16MiB per engine and checkpoint resets lane files
         let r2 = e.begin_read()?
         assert r2.read(e, 1)? == page
         e.end_read(move r2)
+    }
+}
+
+test "online incremental checkpoint preserves old snapshots, compacts WAL/lanes and GCs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-online-ckpt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        defer Engine.close(move e1)
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+
+        let a = t_page(1)
+        let b = t_page(2)
+        let c = t_page(3)
+        let d = t_page(4)
+        let e_page = t_page(5)
+
+        let t1 = e1.begin_write(.Snapshot)?
+        t1.write(1, a.view_of())?
+        match e1.commit(move t1)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        let old_reader = e1.begin_read()?
+
+        let t2 = e2.begin_write(.Snapshot)?
+        t2.write(1, b.view_of())?
+        t2.write(2, c.view_of())?
+        match e2.commit(move t2)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        let t3 = e2.begin_write(.Snapshot)?
+        t3.write(3, d.view_of())?
+        match e2.commit(move t3)? {
+            .Committed { txid } => assert txid == 3,
+            .Conflict => assert false,
+        }
+
+        // Online checkpoint advances main to horizon txid 1 while retaining
+        // txid 2/3 in a compact WAL + consolidated lane file.
+        match e2.checkpoint()? {
+            .Done { txid, pages } => {
+                assert txid == 1
+                assert pages == 2
+            },
+            .Busy => assert false,
+        }
+        assert old_reader.read(e1, 1)? == a
+        let fresh = e2.begin_read()?
+        assert fresh.read(e2, 1)? == b
+        assert fresh.read(e2, 2)? == c
+        assert fresh.read(e2, 3)? == d
+        e2.end_read(move fresh)
+
+        // Another process opening the checkpointed state sees the retained tail.
+        let e3 = Engine.open_shared(path)?
+        defer Engine.close(move e3)
+        let r3 = e3.begin_read()?
+        assert r3.read(e3, 1)? == b
+        assert r3.read(e3, 2)? == c
+        assert r3.read(e3, 3)? == d
+        assert e3.latest_txid() == 3
+        e3.end_read(move r3)
+
+        // Commit after checkpoint uses e2's fresh lane; old reader still pins
+        // the old generation. A second online checkpoint reconsolidates.
+        let t4 = e2.begin_write(.Snapshot)?
+        t4.write(4, e_page.view_of())?
+        match e2.commit(move t4)? {
+            .Committed { txid } => assert txid == 4,
+            .Conflict => assert false,
+        }
+        match e2.checkpoint()? {
+            .Done { txid, .. } => assert txid == 1,
+            .Busy => assert false,
+        }
+        assert old_reader.read(e1, 1)? == a
+        e1.end_read(move old_reader)
+
+        // Old reader released: old lanes can be GC'd; idle e1 catches up on
+        // its next transaction and sees the latest state/new lane generation.
+        let r1 = e1.begin_read()?
+        assert e1.base_txid() == 1
+        assert r1.read(e1, 1)? == b
+        assert r1.read(e1, 2)? == c
+        assert r1.read(e1, 3)? == d
+        assert r1.read(e1, 4)? == e_page
+        e1.end_read(move r1)
+
+        // Close/reopen recovers compact WAL + consolidated lanes.
+        let t5 = e1.begin_write(.Snapshot)?
+        t5.write(1, a.view_of())?
+        match e1.commit(move t5)? {
+            .Committed { txid } => assert txid == 5,
+            .Conflict => assert false,
+        }
+        let e4 = Engine.open_shared(path)?
+        defer Engine.close(move e4)
+        let r4 = e4.begin_read()?
+        assert r4.read(e4, 1)? == a
+        assert r4.read(e4, 2)? == c
+        assert r4.read(e4, 3)? == d
+        assert r4.read(e4, 4)? == e_page
+        assert e4.latest_txid() == 5
+        e4.end_read(move r4)
+    }
+}
+
+test "shared lane quota triggers automatic checkpoint on next write" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-lane-quota")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+        assert Engine.lane_quota(e) == DEFAULT_LANE_QUOTA
+        Engine.set_lane_quota(mut e, 3 * PAGE_SIZE)
+        assert Engine.lane_quota(e) == 3 * PAGE_SIZE
+
+        let pages: Vec<Vec<u8>> = []
+        let q: u64 = 1
+        while q <= 5 {
+            let p = t_page(q.to_u8())
+            pages.push(p)
+            q += 1
+        }
+        let i: u64 = 1
+        while i <= 5 {
+            let tx = e.begin_write(.Snapshot)?
+            tx.write(i, pages[i - 1].view_of())?
+            match e.commit(move tx)? {
+                .Committed { txid } => assert txid == i,
+                .Conflict => assert false,
+            }
+            i += 1
+        }
+        // The fourth begin observed lane_cursor == quota and ran a full
+        // checkpoint through txid 3 before starting txid 4.
+        assert e.base_txid() == 3
+        assert Engine.lane_bytes(e) == 2 * PAGE_SIZE
+        let r = e.begin_read()?
+        let j: u64 = 1
+        while j <= 5 {
+            assert r.read(e, j)? == pages[j - 1]
+            j += 1
+        }
+        e.end_read(move r)
     }
 }
