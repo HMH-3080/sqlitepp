@@ -1,0 +1,271 @@
+package sqlpp
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func testDB(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	return dir, filepath.Join(dir, "main.db")
+}
+
+func mustOpen(t *testing.T, path string, opts ...Option) *Conn {
+	t.Helper()
+	c, err := Open(path, opts...)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return c
+}
+
+func TestCRUDAndQuery(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.Run("INSERT INTO users VALUES (?, ?)", 1, "alice")
+	if err != nil || res.Changes != 1 {
+		t.Fatalf("insert: %+v %v", res, err)
+	}
+	if _, err := c.Run("INSERT INTO users VALUES (?, ?)", 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c.Query("SELECT id, name FROM users ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if len(rows.Columns) != 2 || rows.Columns[0] != "id" || rows.Columns[1] != "name" {
+		t.Fatalf("columns: %v", rows.Columns)
+	}
+	type user struct {
+		id   int64
+		name any
+	}
+	var got []user
+	for rows.Next() {
+		var id int64
+		var name any
+		if err := rows.Scan(&id, &name); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, user{id, name})
+	}
+	if len(got) != 2 || got[0].id != 1 || got[0].name != "alice" || got[1].id != 2 || got[1].name != nil {
+		t.Fatalf("rows: %+v", got)
+	}
+	// Empty SELECT still exposes description columns.
+	erows, err := c.Query("SELECT id, name FROM users WHERE id = ?", 99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(erows.Columns) != 2 || len(erows.Data) != 0 {
+		t.Fatalf("empty rows: cols=%v data=%v", erows.Columns, erows.Data)
+	}
+}
+
+func TestPreparedReuse(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	ins, err := c.Prepare("INSERT INTO t VALUES (?, ?)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ins.Close()
+	if ins.BindCount() != 2 {
+		t.Fatalf("BindCount=%d", ins.BindCount())
+	}
+	for i := 1; i <= 3; i++ {
+		res, err := ins.Exec(i, "v")
+		if err != nil || res.Changes != 1 {
+			t.Fatalf("exec %d: %+v %v", i, res, err)
+		}
+	}
+	sel, err := c.Prepare("SELECT COUNT(*) FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sel.Close()
+	n, ok, err := c.QueryInt64("SELECT COUNT(*) FROM t")
+	if err != nil || !ok || n != 3 {
+		t.Fatalf("count=%d ok=%v err=%v", n, ok, err)
+	}
+}
+
+func TestTransactionsAndRollback(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE t (v INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := c.InTransaction(); !ok {
+		t.Fatal("expected in transaction")
+	}
+	if _, err := c.Run("INSERT INTO t VALUES (?)", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _ := c.QueryInt64("SELECT COUNT(*) FROM t"); n != 0 {
+		t.Fatalf("after rollback count=%d", n)
+	}
+	if err := c.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Run("INSERT INTO t VALUES (?)", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Commit(); err != nil { // no-op
+		t.Fatal(err)
+	}
+	if n, _, _ := c.QueryInt64("SELECT COUNT(*) FROM t"); n != 1 {
+		t.Fatalf("after commit count=%d", n)
+	}
+}
+
+func TestErrorsAndTypes(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE u (id INTEGER PRIMARY KEY, email TEXT UNIQUE)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Run("INSERT INTO u VALUES (?, ?)", 1, "a@x"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.Run("INSERT INTO u VALUES (?, ?)", 1, "b@x")
+	if err == nil || ErrorCode(err) != CodeSQL {
+		t.Fatalf("expected SQL error, got %v code=%d", err, ErrorCode(err))
+	}
+	_, err = c.Run("INSERT INTO u VALUES (?, ?)", 2, "a@x")
+	if err == nil {
+		t.Fatal("expected unique error")
+	}
+	if _, err = c.Prepare("SELECT FROM nowhere"); err == nil {
+		t.Fatal("expected prepare error")
+	}
+	var ee *Error
+	_, err = c.Prepare("SELECT FROM nowhere")
+	if !errors.As(err, &ee) || ee.Code != CodeSQL || ee.Message == "" {
+		t.Fatalf("typed error: %v", err)
+	}
+	if _, err = c.Run("SELECT id FROM u WHERE id = ?", 1.5); ErrorCode(err) != CodeUnsupported {
+		t.Fatalf("float err=%v code=%d", err, ErrorCode(err))
+	}
+	if _, err = c.Run("SELECT id FROM u WHERE id = ?", []byte("x")); ErrorCode(err) != CodeUnsupported {
+		t.Fatalf("blob err=%v code=%d", err, ErrorCode(err))
+	}
+	var bad *Error
+	_, err = c.Run("SELECT id FROM u WHERE id = ?", 1.5)
+	if !errors.As(err, &bad) || bad.Code != CodeUnsupported {
+		t.Fatalf("bad pointer: %v", err)
+	}
+	s, err := c.Prepare("SELECT id FROM u WHERE id = ?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BindAll(); ErrorCode(err) == 0 {
+		t.Fatal("expected parameter count error")
+	}
+	_ = s.Close()
+}
+
+func TestCheckpointBackupLaneQuota(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db, LaneQuota(64*1024))
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE s (id INTEGER PRIMARY KEY, v TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec("INSERT INTO s VALUES (1, 'a'), (2, 'b')"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := c.LaneBytes(); err != nil || b == 0 {
+		t.Fatalf("lane bytes=%d err=%v", b, err)
+	}
+	if ok, err := c.Checkpoint(); err != nil || !ok {
+		t.Fatalf("checkpoint ok=%v err=%v", ok, err)
+	}
+	bak := filepath.Join(dir, "backup.db")
+	if err := c.Backup(bak); err != nil {
+		t.Fatal(err)
+	}
+	bc := mustOpen(t, bak)
+	defer bc.Close()
+	if n, ok, err := bc.QueryInt64("SELECT COUNT(*) FROM s"); err != nil || !ok || n != 2 {
+		t.Fatalf("backup count=%d ok=%v err=%v", n, ok, err)
+	}
+}
+
+func TestConcurrentConnectionsDisjointTables(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	setup := mustOpen(t, db)
+	if _, err := setup.Exec("CREATE TABLE t1 (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE t2 (id INTEGER PRIMARY KEY, v TEXT);"); err != nil {
+		t.Fatal(err)
+	}
+	setup.Close()
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i, table := range []string{"t1", "t2"} {
+		wg.Add(1)
+		go func(idx int, tbl string) {
+			defer wg.Done()
+			c, err := Open(db)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer c.Close()
+			if err := c.Begin(); err != nil {
+				errs <- err
+				return
+			}
+			if _, err := c.Run("INSERT INTO "+tbl+" VALUES (?, ?)", idx, "v"); err != nil {
+				errs <- err
+				return
+			}
+			if err := c.Commit(); err != nil {
+				errs <- err
+				return
+			}
+		}(i+1, table)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("worker err: %v", err)
+	}
+	c := mustOpen(t, db)
+	defer c.Close()
+	if n, _, _ := c.QueryInt64("SELECT COUNT(*) FROM t1"); n != 1 {
+		t.Fatalf("t1 count=%d", n)
+	}
+	if n, _, _ := c.QueryInt64("SELECT COUNT(*) FROM t2"); n != 1 {
+		t.Fatalf("t2 count=%d", n)
+	}
+}

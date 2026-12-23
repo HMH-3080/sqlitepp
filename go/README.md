@@ -1,0 +1,48 @@
+# Sqlite++ Go driver (cgo)
+
+The package lives in `go/sqlpp` (module `sqlpp`). It links the stateful C ABI.
+
+Build the native library first:
+
+```sh
+blood build sqlpp --emit cdylib -o /tmp/libsqlpp.so
+cd go/sqlpp
+CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go test ./...
+```
+
+Usage:
+
+```go
+package main
+
+import (
+    "fmt"
+    "sqlpp"
+)
+
+func main() {
+    db, err := sqlpp.Open("/tmp/app.db") // shared by default
+    if err != nil { panic(err) }
+    defer db.Close()
+    if _, err := db.Exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"); err != nil { panic(err) }
+    if _, err := db.Run("INSERT INTO users VALUES (?, ?)", 1, "alice"); err != nil { panic(err) }
+    rows, err := db.Query("SELECT id, name FROM users WHERE id = ?", 1)
+    if err != nil { panic(err) }
+    for rows.Next() {
+        var id int64
+        var name any
+        if err := rows.Scan(&id, &name); err != nil { panic(err) }
+        fmt.Println(id, name)
+    }
+}
+```
+
+API summary:
+- `Open(path, ...Option)` with `Shared(bool)` and `LaneQuota(uint64)`; `Close`.
+- `Exec(script)`, `Run(sql, args...)`, `Query(sql, args...)`, `QueryInt64`, `Changes`.
+- `Prepare(sql)` -> `Stmt` with `BindCount`, `Bind`, `BindAll`, `Reset`, `ClearBindings`, `Exec`, `Query`, `Close`.
+- `Rows` (fully materialized): `Columns`, `Next`, `Row`, `Scan`, `Close`, `Err`.
+- `Begin`, `Commit`, `Rollback`, `InTransaction`, `Checkpoint`, `SetLaneQuota`, `LaneBytes`, `Backup`.
+- `Error{Code, Message}` with `ErrorCode(err)`; constants `Code*`, `Type*`.
+
+Limits: rows are materialized; `REAL`/`BLOB` bindings return unsupported until engine types land; one connection serializes calls via mutex (safe for goroutines, but concurrent transactions should use separate `Conn`s).

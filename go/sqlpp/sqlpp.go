@@ -1,0 +1,831 @@
+// Package sqlpp is a Go wrapper over the Sqlite++ stateful C ABI.
+package sqlpp
+
+/*
+#cgo CFLAGS: -I${SRCDIR}/../../include
+#cgo LDFLAGS: -lsqlpp
+#include <sqlpp.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+static int32_t sp_open(const char *p, size_t n, uint32_t flags, uint64_t *out) {
+    return sqlpp_open((const uint8_t *)p, n, flags, out);
+}
+static int32_t sp_exec(uint64_t c, const char *s, size_t n) {
+    return sqlpp_exec(c, (const uint8_t *)s, n);
+}
+static int32_t sp_prepare(uint64_t c, const char *s, size_t n, uint64_t *out) {
+    return sqlpp_prepare(c, (const uint8_t *)s, n, out);
+}
+static int32_t sp_bind_text(uint64_t s, uint32_t i, const char *p, size_t n) {
+    return sqlpp_bind_text(s, i, (const uint8_t *)p, n);
+}
+static int32_t sp_backup(uint64_t c, const char *p, size_t n) {
+    return sqlpp_backup(c, (const uint8_t *)p, n);
+}
+static int64_t sp_col_name(uint64_t s, uint32_t col, char *out, size_t n) {
+    return sqlpp_column_name(s, col, (uint8_t *)out, n);
+}
+static int64_t sp_col_text(uint64_t s, uint32_t col, char *out, size_t n) {
+    return sqlpp_column_text(s, col, (uint8_t *)out, n);
+}
+static int64_t sp_errmsg(uint64_t c, char *out, size_t n) {
+    return sqlpp_errmsg(c, (uint8_t *)out, n);
+}
+static int64_t sp_stmt_errmsg(uint64_t s, char *out, size_t n) {
+    return sqlpp_stmt_errmsg(s, (uint8_t *)out, n);
+}
+*/
+import "C"
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"unsafe"
+)
+
+const (
+	CodeOK          int32 = 0
+	CodeRow         int32 = 100
+	CodeDone        int32 = 101
+	CodeSQL         int32 = -1
+	CodeBusy        int32 = -5
+	CodeConflict    int32 = -6
+	CodeIO          int32 = -10
+	CodeCorrupt     int32 = -11
+	CodeNotFound    int32 = -12
+	CodeStale       int32 = -13
+	CodeBadPage     int32 = -14
+	CodeMisuse      int32 = -21
+	CodeRange       int32 = -25
+	CodeUnsupported int32 = -1001
+
+	TypeInteger int32 = 1
+	TypeReal    int32 = 2
+	TypeText    int32 = 3
+	TypeBlob    int32 = 4
+	TypeNull    int32 = 5
+)
+
+// Error is a Sqlite++ error with the raw C ABI code.
+type Error struct {
+	Code    int32
+	Message string
+}
+
+func (e *Error) Error() string {
+	if e.Message == "" {
+		return fmt.Sprintf("sqlpp error %d", e.Code)
+	}
+	return fmt.Sprintf("sqlpp: %s (code %d)", e.Message, e.Code)
+}
+
+// ErrorCode returns the SQLPP_* code carried by err, or 0 if unknown.
+func ErrorCode(err error) int32 {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Code
+	}
+	return 0
+}
+
+func fail(code int32, msg string) error {
+	return &Error{Code: code, Message: msg}
+}
+
+// Result summarizes a completed write statement.
+type Result struct {
+	Changes uint64
+}
+
+// Conn is a stateful database connection. Methods are serialized internally.
+type Conn struct {
+	mu     sync.Mutex
+	handle uint64
+	closed bool
+	stmts  map[*Stmt]struct{}
+}
+
+type openConfig struct {
+	shared    bool
+	laneQuota *uint64
+}
+
+// Option configures Open.
+type Option func(*openConfig)
+
+// Shared selects the shared multi-writer open flags (default true).
+func Shared(v bool) Option { return func(c *openConfig) { c.shared = v } }
+
+// LaneQuota sets the per-engine lane quota in bytes (0 disables auto checkpoints).
+func LaneQuota(bytes uint64) Option { return func(c *openConfig) { c.laneQuota = &bytes } }
+
+// Open opens a database at path.
+func Open(path string, opts ...Option) (*Conn, error) {
+	cfg := openConfig{shared: true}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	if path == "" {
+		return nil, fail(CodeMisuse, "database path must be non-empty")
+	}
+	var flags C.uint32_t = C.SQLPP_OPEN_EXCLUSIVE
+	if cfg.shared {
+		flags = C.SQLPP_OPEN_SHARED
+	}
+	cp := C.CString(path)
+	defer C.free(unsafe.Pointer(cp))
+	var h C.uint64_t
+	rc := int32(C.sp_open(cp, C.size_t(len(path)), flags, &h))
+	if rc != CodeOK {
+		return nil, fail(rc, "cannot open database "+path)
+	}
+	c := &Conn{handle: uint64(h), stmts: make(map[*Stmt]struct{})}
+	if cfg.laneQuota != nil {
+		if err := c.SetLaneQuota(*cfg.laneQuota); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+func (c *Conn) connErrLocked(rc int32, fallback string) error {
+	msg := readCErr(func(buf *C.char, cap C.size_t) C.int64_t {
+		return C.sp_errmsg(C.uint64_t(c.handle), buf, cap)
+	})
+	if msg == "" {
+		msg = fallback
+	}
+	return fail(rc, msg)
+}
+
+func readCErr(fn func(buf *C.char, cap C.size_t) C.int64_t) string {
+	cap := 64
+	for {
+		mem := C.malloc(C.size_t(cap))
+		if mem == nil {
+			return ""
+		}
+		n := fn((*C.char)(mem), C.size_t(cap))
+		if n >= 0 {
+			s := C.GoStringN((*C.char)(mem), C.int(n))
+			C.free(mem)
+			return s
+		}
+		C.free(mem)
+		if n == -1 {
+			return ""
+		}
+		cap = int(-n - 2)
+	}
+}
+
+func (c *Conn) stmtErr(s *Stmt) string {
+	msg := readCErr(func(buf *C.char, cap C.size_t) C.int64_t {
+		return C.sp_stmt_errmsg(C.uint64_t(s.handle), buf, cap)
+	})
+	if msg == "" {
+		msg = readCErr(func(buf *C.char, cap C.size_t) C.int64_t {
+			return C.sp_errmsg(C.uint64_t(c.handle), buf, cap)
+		})
+	}
+	return msg
+}
+
+func (c *Conn) checkOpenLocked() error {
+	if c.closed {
+		return fail(CodeMisuse, "connection is closed")
+	}
+	return nil
+}
+
+// Close finalizes outstanding statements and closes the connection.
+func (c *Conn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	for s := range c.stmts {
+		if !s.closed {
+			_ = int32(C.sqlpp_stmt_close(C.uint64_t(s.handle)))
+			s.closed = true
+		}
+	}
+	c.stmts = map[*Stmt]struct{}{}
+	c.closed = true
+	rc := int32(C.sqlpp_close(C.uint64_t(c.handle)))
+	if rc != CodeOK {
+		return c.connErrLocked(rc, "close failed")
+	}
+	return nil
+}
+
+// Exec runs a SQL script and returns total affected rows.
+func (c *Conn) Exec(sql string) (Result, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return Result{}, err
+	}
+	cs := C.CString(sql)
+	defer C.free(unsafe.Pointer(cs))
+	rc := int32(C.sp_exec(C.uint64_t(c.handle), cs, C.size_t(len(sql))))
+	if rc != CodeOK {
+		return Result{}, c.connErrLocked(rc, "exec failed")
+	}
+	return Result{Changes: uint64(C.sqlpp_changes(C.uint64_t(c.handle)))}, nil
+}
+
+// Changes returns the connection's last changed-row count.
+func (c *Conn) Changes() (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	return uint64(C.sqlpp_changes(C.uint64_t(c.handle))), nil
+}
+
+// Begin starts an explicit SQL session transaction.
+func (c *Conn) Begin() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
+	if rc := int32(C.sqlpp_begin(C.uint64_t(c.handle))); rc != CodeOK {
+		return c.connErrLocked(rc, "begin failed")
+	}
+	return nil
+}
+
+// Commit commits the active transaction (no-op when none is active).
+func (c *Conn) Commit() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
+	if C.sqlpp_in_transaction(C.uint64_t(c.handle)) == 0 {
+		return nil
+	}
+	if rc := int32(C.sqlpp_commit(C.uint64_t(c.handle))); rc != CodeOK {
+		return c.connErrLocked(rc, "commit failed")
+	}
+	return nil
+}
+
+// Rollback rolls back the active transaction (no-op when none is active).
+func (c *Conn) Rollback() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
+	if C.sqlpp_in_transaction(C.uint64_t(c.handle)) == 0 {
+		return nil
+	}
+	if rc := int32(C.sqlpp_rollback(C.uint64_t(c.handle))); rc != CodeOK {
+		return c.connErrLocked(rc, "rollback failed")
+	}
+	return nil
+}
+
+// InTransaction reports whether an explicit session transaction is active.
+func (c *Conn) InTransaction() (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return false, err
+	}
+	return C.sqlpp_in_transaction(C.uint64_t(c.handle)) != 0, nil
+}
+
+// Checkpoint runs a checkpoint; returns false when busy.
+func (c *Conn) Checkpoint() (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return false, err
+	}
+	rc := int32(C.sqlpp_checkpoint(C.uint64_t(c.handle)))
+	if rc == CodeOK {
+		return true, nil
+	}
+	if rc == 1 {
+		return false, nil
+	}
+	return false, c.connErrLocked(rc, "checkpoint failed")
+}
+
+// SetLaneQuota configures the per-engine lane quota (0 disables auto checkpoints).
+func (c *Conn) SetLaneQuota(bytes uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
+	rc := int32(C.sqlpp_set_lane_quota(C.uint64_t(c.handle), C.uint64_t(bytes)))
+	if rc != CodeOK {
+		return c.connErrLocked(rc, "set lane quota failed")
+	}
+	return nil
+}
+
+// LaneBytes returns bytes staged in this connection's lane since last checkpoint.
+func (c *Conn) LaneBytes() (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	return uint64(C.sqlpp_lane_bytes(C.uint64_t(c.handle))), nil
+}
+
+// Backup copies the main database and checksum sidecar to dest.
+func (c *Conn) Backup(dest string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
+	cd := C.CString(dest)
+	defer C.free(unsafe.Pointer(cd))
+	rc := int32(C.sp_backup(C.uint64_t(c.handle), cd, C.size_t(len(dest))))
+	if rc != CodeOK {
+		return c.connErrLocked(rc, "backup failed")
+	}
+	return nil
+}
+
+// Stmt is a prepared statement bound to a Conn.
+type Stmt struct {
+	conn   *Conn
+	handle uint64
+	closed bool
+}
+
+// Prepare parses sql (with qmark placeholders) into a reusable statement.
+func (c *Conn) Prepare(sql string) (*Stmt, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	cs := C.CString(sql)
+	defer C.free(unsafe.Pointer(cs))
+	var h C.uint64_t
+	rc := int32(C.sp_prepare(C.uint64_t(c.handle), cs, C.size_t(len(sql)), &h))
+	if rc != CodeOK {
+		return nil, c.connErrLocked(rc, "prepare failed")
+	}
+	s := &Stmt{conn: c, handle: uint64(h)}
+	c.stmts[s] = struct{}{}
+	return s, nil
+}
+
+func (s *Stmt) checkLocked() error {
+	if s.closed {
+		return fail(CodeMisuse, "statement is closed")
+	}
+	return s.conn.checkOpenLocked()
+}
+
+// Close finalizes the statement.
+func (s *Stmt) Close() error {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	delete(s.conn.stmts, s)
+	rc := int32(C.sqlpp_stmt_close(C.uint64_t(s.handle)))
+	if rc != CodeOK && rc != CodeMisuse {
+		return s.conn.connErrLocked(rc, "stmt close failed")
+	}
+	return nil
+}
+
+// BindCount returns the statement placeholder count.
+func (s *Stmt) BindCount() int {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if s.closed {
+		return 0
+	}
+	return int(uint32(C.sqlpp_bind_count(C.uint64_t(s.handle))))
+}
+
+// Bind binds one (1-based) parameter.
+func (s *Stmt) Bind(idx int, value any) error {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if err := s.checkLocked(); err != nil {
+		return err
+	}
+	if idx < 1 {
+		return fail(CodeRange, "bind index is 1-based")
+	}
+	var rc int32
+	switch v := value.(type) {
+	case nil:
+		rc = int32(C.sqlpp_bind_null(C.uint64_t(s.handle), C.uint32_t(idx)))
+	case bool:
+		n := int64(0)
+		if v {
+			n = 1
+		}
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(n)))
+	case int:
+		if int64(v) > math.MaxInt64 || int64(v) < math.MinInt64 {
+			return fail(CodeRange, "int out of int64 range")
+		}
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case int32:
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case int64:
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case uint64:
+		if v > math.MaxInt64 {
+			return fail(CodeRange, "uint64 out of int64 range")
+		}
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return fail(CodeRange, "uint out of int64 range")
+		}
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case string:
+		cs := C.CString(v)
+		rc = int32(C.sp_bind_text(C.uint64_t(s.handle), C.uint32_t(idx), cs, C.size_t(len(v))))
+		C.free(unsafe.Pointer(cs))
+	case float32, float64:
+		return fail(CodeUnsupported, "REAL bindings are not supported yet by Sqlite++")
+	case []byte:
+		return fail(CodeUnsupported, "BLOB bindings are not supported yet by Sqlite++")
+	default:
+		return fail(CodeMisuse, fmt.Sprintf("unsupported parameter type %T", value))
+	}
+	if rc != CodeOK {
+		return fail(rc, s.conn.stmtErr(s))
+	}
+	return nil
+}
+
+// BindAll binds positional qmark parameters (starting at slot 1).
+func (s *Stmt) BindAll(args ...any) error {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if err := s.checkLocked(); err != nil {
+		return err
+	}
+	expected := int(uint32(C.sqlpp_bind_count(C.uint64_t(s.handle))))
+	if len(args) != expected {
+		return fail(CodeSQL, fmt.Sprintf("expected %d parameters, got %d", expected, len(args)))
+	}
+	for i, v := range args {
+		if err := s.bindLocked(i+1, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bindLocked requires s.conn.mu held.
+func (s *Stmt) bindLocked(idx int, value any) error {
+	var rc int32
+	switch v := value.(type) {
+	case nil:
+		rc = int32(C.sqlpp_bind_null(C.uint64_t(s.handle), C.uint32_t(idx)))
+	case bool:
+		n := int64(0)
+		if v {
+			n = 1
+		}
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(n)))
+	case int:
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case int32:
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case int64:
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case uint64:
+		if v > math.MaxInt64 {
+			return fail(CodeRange, "uint64 out of int64 range")
+		}
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return fail(CodeRange, "uint out of int64 range")
+		}
+		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case string:
+		cs := C.CString(v)
+		rc = int32(C.sp_bind_text(C.uint64_t(s.handle), C.uint32_t(idx), cs, C.size_t(len(v))))
+		C.free(unsafe.Pointer(cs))
+	case float32, float64:
+		return fail(CodeUnsupported, "REAL bindings are not supported yet by Sqlite++")
+	case []byte:
+		return fail(CodeUnsupported, "BLOB bindings are not supported yet by Sqlite++")
+	default:
+		return fail(CodeMisuse, fmt.Sprintf("unsupported parameter type %T", value))
+	}
+	if rc != CodeOK {
+		return fail(rc, s.conn.stmtErr(s))
+	}
+	return nil
+}
+
+// Reset resets execution state while retaining bound values.
+func (s *Stmt) Reset() error {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if err := s.checkLocked(); err != nil {
+		return err
+	}
+	if rc := int32(C.sqlpp_reset(C.uint64_t(s.handle))); rc != CodeOK {
+		return fail(rc, s.conn.stmtErr(s))
+	}
+	return nil
+}
+
+// ClearBindings resets all bound parameters to NULL.
+func (s *Stmt) ClearBindings() error {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if err := s.checkLocked(); err != nil {
+		return err
+	}
+	if rc := int32(C.sqlpp_clear_bindings(C.uint64_t(s.handle))); rc != CodeOK {
+		return fail(rc, s.conn.stmtErr(s))
+	}
+	return nil
+}
+
+func (s *Stmt) readRowLocked() ([]any, error) {
+	ncol := int(uint32(C.sqlpp_column_count(C.uint64_t(s.handle))))
+	if ncol == 0 {
+		return nil, nil
+	}
+	row := make([]any, 0, ncol)
+	for i := 0; i < ncol; i++ {
+		t := int32(C.sqlpp_column_type(C.uint64_t(s.handle), C.uint32_t(i)))
+		switch t {
+		case TypeNull:
+			row = append(row, nil)
+		case TypeInteger:
+			row = append(row, int64(C.sqlpp_column_i64(C.uint64_t(s.handle), C.uint32_t(i))))
+		case TypeText:
+			text := readCErr(func(buf *C.char, cap C.size_t) C.int64_t {
+				return C.sp_col_text(C.uint64_t(s.handle), C.uint32_t(i), buf, cap)
+			})
+			row = append(row, text)
+		case TypeReal, TypeBlob:
+			return nil, fail(CodeUnsupported, "REAL/BLOB columns are not supported yet")
+		default:
+			return nil, fail(t, s.conn.stmtErr(s))
+		}
+	}
+	return row, nil
+}
+
+func (s *Stmt) readColumnsLocked() ([]string, error) {
+	ncol := int(uint32(C.sqlpp_column_count(C.uint64_t(s.handle))))
+	cols := make([]string, 0, ncol)
+	for i := 0; i < ncol; i++ {
+		name := readCErr(func(buf *C.char, cap C.size_t) C.int64_t {
+			return C.sp_col_name(C.uint64_t(s.handle), C.uint32_t(i), buf, cap)
+		})
+		cols = append(cols, name)
+	}
+	return cols, nil
+}
+
+// Exec binds args, runs the statement, and returns affected rows.
+func (s *Stmt) Exec(args ...any) (Result, error) {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if err := s.checkLocked(); err != nil {
+		return Result{}, err
+	}
+	if err := s.resetLocked(); err != nil {
+		return Result{}, err
+	}
+	if err := s.bindAllLocked(args...); err != nil {
+		return Result{}, err
+	}
+	for {
+		rc := int32(C.sqlpp_step(C.uint64_t(s.handle)))
+		if rc == CodeRow {
+			continue // discard rows
+		}
+		if rc == CodeDone {
+			return Result{Changes: uint64(C.sqlpp_changes(C.uint64_t(s.conn.handle)))}, nil
+		}
+		return Result{}, fail(rc, s.conn.stmtErr(s))
+	}
+}
+
+func (s *Stmt) resetLocked() error {
+	if rc := int32(C.sqlpp_reset(C.uint64_t(s.handle))); rc != CodeOK {
+		return fail(rc, s.conn.stmtErr(s))
+	}
+	return nil
+}
+
+func (s *Stmt) bindAllLocked(args ...any) error {
+	expected := int(uint32(C.sqlpp_bind_count(C.uint64_t(s.handle))))
+	if len(args) != expected {
+		return fail(CodeSQL, fmt.Sprintf("expected %d parameters, got %d", expected, len(args)))
+	}
+	for i, v := range args {
+		if err := s.bindLocked(i+1, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Rows is a fully materialized result set returned by Query.
+type Rows struct {
+	Columns []string
+	Data    [][]any
+	pos     int
+	closed  bool
+}
+
+// Next advances to the next row.
+func (r *Rows) Next() bool {
+	if r.closed {
+		return false
+	}
+	if r.pos >= len(r.Data) {
+		return false
+	}
+	r.pos++
+	return true
+}
+
+// Row returns the current row slice (or nil before Next).
+func (r *Rows) Row() []any {
+	if r.pos == 0 || r.pos > len(r.Data) {
+		return nil
+	}
+	return r.Data[r.pos-1]
+}
+
+// Scan copies the current row into destination pointers.
+func (r *Rows) Scan(dest ...any) error {
+	row := r.Row()
+	if row == nil {
+		return fail(CodeMisuse, "Scan called without an active row (call Next first)")
+	}
+	if len(dest) != len(row) {
+		return fail(CodeMisuse, fmt.Sprintf("Scan expected %d destinations, got %d", len(row), len(dest)))
+	}
+	for i, d := range dest {
+		v := row[i]
+		switch p := d.(type) {
+		case *any:
+			*p = v
+		case *int64:
+			if v == nil {
+				*p = 0
+			} else if n, ok := v.(int64); ok {
+				*p = n
+			} else {
+				return fail(CodeMisuse, fmt.Sprintf("column %d is not INTEGER", i))
+			}
+		case *int:
+			if v == nil {
+				*p = 0
+			} else if n, ok := v.(int64); ok {
+				*p = int(n)
+			} else {
+				return fail(CodeMisuse, fmt.Sprintf("column %d is not INTEGER", i))
+			}
+		case *string:
+			if v == nil {
+				*p = ""
+			} else if s, ok := v.(string); ok {
+				*p = s
+			} else {
+				return fail(CodeMisuse, fmt.Sprintf("column %d is not TEXT", i))
+			}
+		case *bool:
+			if v == nil {
+				*p = false
+			} else if n, ok := v.(int64); ok {
+				*p = n != 0
+			} else {
+				return fail(CodeMisuse, fmt.Sprintf("column %d is not INTEGER", i))
+			}
+		default:
+			return fail(CodeMisuse, fmt.Sprintf("unsupported Scan destination %T", d))
+		}
+	}
+	return nil
+}
+
+// Close releases the result set (materialized; safe no-op).
+func (r *Rows) Close() error {
+	r.closed = true
+	return nil
+}
+
+// Err returns any stored error (always nil for materialized rows).
+func (r *Rows) Err() error { return nil }
+
+// Query binds args, executes, and returns all rows materialized.
+func (s *Stmt) Query(args ...any) (*Rows, error) {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if err := s.checkLocked(); err != nil {
+		return nil, err
+	}
+	if err := s.resetLocked(); err != nil {
+		return nil, err
+	}
+	if err := s.bindAllLocked(args...); err != nil {
+		return nil, err
+	}
+	cols := []string{}
+	rows := [][]any{}
+	gotDesc := false
+	for {
+		rc := int32(C.sqlpp_step(C.uint64_t(s.handle)))
+		if rc == CodeDone {
+			if !gotDesc {
+				var err error
+				cols, err = s.readColumnsLocked()
+				if err != nil {
+					return nil, err
+				}
+			}
+			break
+		}
+		if rc != CodeRow {
+			return nil, fail(rc, s.conn.stmtErr(s))
+		}
+		if !gotDesc {
+			var err error
+			cols, err = s.readColumnsLocked()
+			if err != nil {
+				return nil, err
+			}
+			gotDesc = true
+		}
+		row, err := s.readRowLocked()
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	return &Rows{Columns: cols, Data: rows}, nil
+}
+
+// Run prepares sql, binds args, executes and finalizes it.
+func (c *Conn) Run(sql string, args ...any) (Result, error) {
+	s, err := c.Prepare(sql)
+	if err != nil {
+		return Result{}, err
+	}
+	defer s.Close()
+	return s.Exec(args...)
+}
+
+// Query prepares sql, binds args, materializes rows and finalizes it.
+func (c *Conn) Query(sql string, args ...any) (*Rows, error) {
+	s, err := c.Prepare(sql)
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	return s.Query(args...)
+}
+
+// QueryInt64 is a tiny helper returning the first column of the first row.
+func (c *Conn) QueryInt64(sql string, args ...any) (int64, bool, error) {
+	rows, err := c.Query(sql, args...)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return 0, false, nil
+	}
+	row := rows.Row()
+	if len(row) == 0 || row[0] == nil {
+		return 0, false, nil
+	}
+	n, ok := row[0].(int64)
+	if !ok {
+		return 0, false, fail(CodeMisuse, "first column is not INTEGER")
+	}
+	return n, true, nil
+}
