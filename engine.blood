@@ -1823,6 +1823,16 @@ pub fn Engine.read_page(e: view Engine, snapshot: u64, page: u64) -> Vec<u8> nee
     z.into_vec()
 }
 
+/// Opaque version identity for `page` visible at `snapshot`. Changes whenever a
+/// new committed version of the page appears, and stays stable across
+/// checkpoints by falling back to the checkpointed base txid.
+pub fn Engine.page_version_key(e: view Engine, snapshot: u64, page: u64) -> u64 {
+    match visible_version(e, snapshot, page) {
+        .Some(v) => v.txid,
+        .None => if page < e.base_pages { e.base_txid } else { 0u64 },
+    }
+}
+
 /// Reads `page` at the read transaction's snapshot.
 pub fn ReadTx.read(r: ReadTx, e: view Engine, page: u64) -> Vec<u8> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     Engine.read_page(e, r.snapshot, page)?

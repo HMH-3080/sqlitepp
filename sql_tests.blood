@@ -3272,3 +3272,105 @@ test "SQL UPSERT (ON CONFLICT DO NOTHING / DO UPDATE with excluded)" {
         assert t_sql_fails(mut db, "INSERT INTO up VALUES (1, 'a', 1, 'x') ON CONFLICT(val) DO NOTHING")?
     }
 }
+
+test "catalog cache invalidates across concurrent DDL and checkpoints" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-catcache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        t_changed(db1.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db1.exec("INSERT INTO t VALUES (1, 'a')")?)?
+        // Populate db1's persistent catalog cache.
+        let (_, r0) = t_rows(db1.exec("SELECT v FROM t WHERE id = 1")?)?
+        assert r0.len() == 1 && t_is_text(r0[0][0], "a")
+
+        // Another connection DDL must be picked up despite the cached catalog.
+        t_changed(db2.exec("ALTER TABLE t ADD COLUMN extra INTEGER")?)?
+        t_changed(db2.exec("UPDATE t SET extra = 9 WHERE id = 1")?)?
+        let (_, r1) = t_rows(db1.exec("SELECT extra FROM t WHERE id = 1")?)?
+        assert r1.len() == 1 && t_is_int(r1[0][0], 9)
+
+        // Checkpoint resets the WAL/base txid; cached keys must not alias old state.
+        match db2.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+        t_changed(db2.exec("CREATE VIEW v_t AS SELECT id, extra FROM t")?)?
+        match db2.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+        let (_, r2) = t_rows(db1.exec("SELECT extra FROM v_t WHERE id = 1")?)?
+        assert r2.len() == 1 && t_is_int(r2[0][0], 9)
+
+        // Drop view after checkpoint; db1 must drop it from its cache too.
+        t_changed(db2.exec("DROP VIEW v_t")?)?
+        match db2.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+        assert t_sql_fails(mut db1, "SELECT id FROM v_t")?
+
+        // Session cache sees DDL executed inside the same transaction and rolls back cleanly.
+        t_changed(db1.exec("BEGIN")?)?
+        t_changed(db1.exec("INSERT INTO t VALUES (2, 'b', 5)")?)?
+        t_changed(db1.exec("CREATE TABLE t2 (id INTEGER PRIMARY KEY, x INTEGER)")?)?
+        t_changed(db1.exec("INSERT INTO t2 VALUES (1, 7)")?)?
+        let (_, r3) = t_rows(db1.exec("SELECT x FROM t2 WHERE id = 1")?)?
+        assert r3.len() == 1 && t_is_int(r3[0][0], 7)
+        t_changed(db1.exec("ROLLBACK")?)?
+        assert t_sql_fails(mut db1, "SELECT x FROM t2")?
+        Db.close(move db2)
+        Db.close(move db1)
+    }
+}
+
+test "Snapshot leaf merge combines disjoint inserts on one leaf and conflicts duplicate new keys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-leaf-insert-merge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        defer Db.close(move db2)
+        t_changed(db1.exec("CREATE TABLE li (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db1.exec("INSERT INTO li VALUES (1, 'base')")?)?
+        match Db.checkpoint(mut db1)? { .Done { .. } => {}, .Busy => assert false }
+
+        // Both snapshot the same leaf and append different new keys.
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        t_changed(tx1.exec(db1, "INSERT INTO li VALUES (10, 'ten')")?)?
+        t_changed(tx2.exec(db2, "INSERT INTO li VALUES (11, 'eleven')")?)?
+        let _ = t_committed(db1.commit_tx(move tx1)?)?
+        let _ = t_committed(db2.commit_tx(move tx2)?)?
+        let (_, rows) = t_rows(db1.exec("SELECT id, v FROM li ORDER BY id")?)?
+        assert rows.len() == 3
+        assert t_is_int(rows[0][0], 1) && t_is_text(rows[0][1], "base")
+        assert t_is_int(rows[1][0], 10) && t_is_text(rows[1][1], "ten")
+        assert t_is_int(rows[2][0], 11) && t_is_text(rows[2][1], "eleven")
+
+        // New duplicate keys on the same leaf must still conflict (even if values match).
+        let tx3 = db1.begin_tx(.Snapshot)?
+        let tx4 = db2.begin_tx(.Snapshot)?
+        t_changed(tx3.exec(db1, "INSERT INTO li VALUES (20, 'same')")?)?
+        t_changed(tx4.exec(db2, "INSERT INTO li VALUES (20, 'same')")?)?
+        let _ = t_committed(db1.commit_tx(move tx3)?)?
+        assert t_conflict(db2.commit_tx(move tx4)?)
+        let (_, rows2) = t_rows(db1.exec("SELECT COUNT(*) FROM li WHERE id = 20")?)?
+        assert t_is_int(rows2[0][0], 1)
+
+        // A concurrent update to a base key plus a new key also merges.
+        let tx5 = db1.begin_tx(.Snapshot)?
+        let tx6 = db2.begin_tx(.Snapshot)?
+        t_changed(tx5.exec(db1, "UPDATE li SET v = 'updated' WHERE id = 1")?)?
+        t_changed(tx6.exec(db2, "INSERT INTO li VALUES (30, 'new')")?)?
+        let _ = t_committed(db1.commit_tx(move tx5)?)?
+        let _ = t_committed(db2.commit_tx(move tx6)?)?
+        let (_, rows3) = t_rows(db1.exec("SELECT v FROM li WHERE id IN (1, 30) ORDER BY id")?)?
+        assert rows3.len() == 2 && t_is_text(rows3[0][0], "updated") && t_is_text(rows3[1][0], "new")
+    }
+}

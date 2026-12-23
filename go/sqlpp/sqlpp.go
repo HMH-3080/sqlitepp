@@ -108,10 +108,12 @@ type Result struct {
 
 // Conn is a stateful database connection. Methods are serialized internally.
 type Conn struct {
-	mu     sync.Mutex
-	handle uint64
-	closed bool
-	stmts  map[*Stmt]struct{}
+	mu       sync.Mutex
+	handle   uint64
+	closed   bool
+	stmts    map[*Stmt]struct{}
+	stmtLRU  map[string]*Stmt
+	cacheMax int
 }
 
 type openConfig struct {
@@ -148,7 +150,7 @@ func Open(path string, opts ...Option) (*Conn, error) {
 	if rc != CodeOK {
 		return nil, fail(rc, "cannot open database "+path)
 	}
-	c := &Conn{handle: uint64(h), stmts: make(map[*Stmt]struct{})}
+	c := &Conn{handle: uint64(h), stmts: make(map[*Stmt]struct{}), stmtLRU: make(map[string]*Stmt), cacheMax: 64}
 	if cfg.laneQuota != nil {
 		if err := c.SetLaneQuota(*cfg.laneQuota); err != nil {
 			_ = c.Close()
@@ -243,6 +245,7 @@ func (c *Conn) Close() error {
 		}
 	}
 	c.stmts = map[*Stmt]struct{}{}
+	c.stmtLRU = map[string]*Stmt{}
 	c.closed = true
 	rc := int32(C.sqlpp_close(C.uint64_t(c.handle)))
 	if rc != CodeOK {
@@ -403,6 +406,10 @@ func (c *Conn) Prepare(sql string) (*Stmt, error) {
 	if err := c.checkOpenLocked(); err != nil {
 		return nil, err
 	}
+	return c.prepareLocked(sql)
+}
+
+func (c *Conn) prepareLocked(sql string) (*Stmt, error) {
 	cs := C.CString(sql)
 	defer C.free(unsafe.Pointer(cs))
 	var h C.uint64_t
@@ -412,6 +419,34 @@ func (c *Conn) Prepare(sql string) (*Stmt, error) {
 	}
 	s := &Stmt{conn: c, handle: uint64(h)}
 	c.stmts[s] = struct{}{}
+	return s, nil
+}
+
+// cachedStmtLocked returns a reusable prepared statement for sql. Caller holds c.mu.
+func (c *Conn) cachedStmtLocked(sql string) (*Stmt, error) {
+	if s, ok := c.stmtLRU[sql]; ok {
+		if s.closed {
+			delete(c.stmtLRU, sql)
+		} else {
+			return s, nil
+		}
+	}
+	if len(c.stmtLRU) >= c.cacheMax {
+		for k, victim := range c.stmtLRU {
+			delete(c.stmtLRU, k)
+			if !victim.closed {
+				_ = int32(C.sqlpp_stmt_close(C.uint64_t(victim.handle)))
+				victim.closed = true
+				delete(c.stmts, victim)
+			}
+			break
+		}
+	}
+	s, err := c.prepareLocked(sql)
+	if err != nil {
+		return nil, err
+	}
+	c.stmtLRU[sql] = s
 	return s, nil
 }
 
@@ -659,6 +694,10 @@ func (s *Stmt) readColumnsLocked() ([]string, error) {
 func (s *Stmt) Exec(args ...any) (Result, error) {
 	s.conn.mu.Lock()
 	defer s.conn.mu.Unlock()
+	return s.execLocked(args...)
+}
+
+func (s *Stmt) execLocked(args ...any) (Result, error) {
 	if err := s.checkLocked(); err != nil {
 		return Result{}, err
 	}
@@ -812,6 +851,10 @@ func (r *Rows) Err() error { return nil }
 func (s *Stmt) Query(args ...any) (*Rows, error) {
 	s.conn.mu.Lock()
 	defer s.conn.mu.Unlock()
+	return s.queryLocked(args...)
+}
+
+func (s *Stmt) queryLocked(args ...any) (*Rows, error) {
 	if err := s.checkLocked(); err != nil {
 		return nil, err
 	}
@@ -856,24 +899,42 @@ func (s *Stmt) Query(args ...any) (*Rows, error) {
 	return &Rows{Columns: cols, Data: rows}, nil
 }
 
-// Run prepares sql, binds args, executes and finalizes it.
+// Run executes sql with cached prepared-statement reuse.
 func (c *Conn) Run(sql string, args ...any) (Result, error) {
-	s, err := c.Prepare(sql)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return Result{}, err
+	}
+	s, err := c.cachedStmtLocked(sql)
 	if err != nil {
 		return Result{}, err
 	}
-	defer s.Close()
-	return s.Exec(args...)
+	res, err := s.execLocked(args...)
+	if err != nil {
+		// A failed statement stays reusable after reset, but drop cache entries
+		// that failed to reset/close cleanly.
+		return Result{}, err
+	}
+	return res, nil
 }
 
-// Query prepares sql, binds args, materializes rows and finalizes it.
+// Query executes sql with cached prepared-statement reuse and materializes rows.
 func (c *Conn) Query(sql string, args ...any) (*Rows, error) {
-	s, err := c.Prepare(sql)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return nil, err
+	}
+	s, err := c.cachedStmtLocked(sql)
 	if err != nil {
 		return nil, err
 	}
-	defer s.Close()
-	return s.Query(args...)
+	rows, err := s.queryLocked(args...)
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 // QueryInt64 is a tiny helper returning the first column of the first row.

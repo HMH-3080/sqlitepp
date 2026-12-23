@@ -13,6 +13,17 @@ pub enum ExecResult {
     Changed { affected: u64 }
 }
 
+@derive(Copy)
+priv struct CatalogPageKey {
+    priv page: u64
+    priv key: u64
+}
+
+priv struct CatalogCache {
+    priv cat: Catalog
+    priv pages: Vec<CatalogPageKey>
+}
+
 pub struct Db {
     priv engine: Engine
     /// Path this database was opened from (used by `.backup`/`.restore`).
@@ -21,6 +32,12 @@ pub struct Db {
     /// explicit `SqlTx` handles returned by `Db.begin_tx`).
     priv session: Option<WriteTx>
     priv shared: bool
+    /// Decoded catalog cached across auto-commit statements. Validated against
+    /// the version keys of catalog page 0 and every referenced meta page.
+    priv cat_cache: Option<CatalogCache>
+    /// Catalog cache for the active SQL-session transaction (invalidated when
+    /// the transaction dirties catalog/meta pages or ends).
+    priv session_cache: Option<CatalogCache>
 }
 
 pub struct SqlTx {
@@ -31,16 +48,16 @@ pub struct SqlTx {
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open(path)?
-    Db { engine, path: path.clone(), session: .None, shared: false }
+    Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None }
 }
 
 pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open_shared(path)?
-    Db { engine, path: path.clone(), session: .None, shared: true }
+    Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None }
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
-    let Db { engine, path, session, shared: _ } = db
+    let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _ } = db
     let _ = path
     let e = engine
     match session {
@@ -852,12 +869,14 @@ priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLock
     if active { fail Error.Sql { msg: "cannot start a transaction within a transaction" } }
     let wt = Engine.begin_write(mut db.engine, .Snapshot)?
     db.session = .Some(wt)
+    db.session_cache = .None
     .Changed { affected: 0 }
 }
 
 priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
+    db.session_cache = .None
     match session {
         .None => fail Error.Sql { msg: "no transaction is active" },
         .Some(tx) => {
@@ -872,6 +891,7 @@ priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLoc
 priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
+    db.session_cache = .None
     match session {
         .None => fail Error.Sql { msg: "no transaction is active" },
         .Some(tx) => {
@@ -887,7 +907,9 @@ priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std
     match session {
         .None => fail Error.Sql { msg: "no transaction is active" },
         .Some(tx) => {
-            let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx, move stmt)
+            let res: Result<ExecResult, Error> = try {
+                .Ok(exec_session_cached_stmt(mut db, mut tx, move stmt)?)
+            } catch { err => .Err(err) }
             db.session = .Some(tx)
             match res {
                 .Ok(out) => out,
@@ -902,7 +924,7 @@ priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std
 priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if stmt_is_read(stmt) {
         let tx = db.begin_tx(.Snapshot)?
-        let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx.tx, stmt.clone())
+        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx.tx, stmt.clone())
         match res {
             .Ok(out) => {
                 db.rollback_tx(move tx)
@@ -918,7 +940,7 @@ priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.
     let result: Option<ExecResult> = .None
     while attempts < 16 {
         let tx = db.begin_tx(.Snapshot)?
-        let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx.tx, stmt.clone())
+        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx.tx, stmt.clone())
         let out: ExecResult = match res {
             .Ok(r) => r,
             .Err(err) => {
@@ -1031,6 +1053,115 @@ priv fn stmt_is_read(stmt: Stmt) -> bool {
 priv fn run_in_tx(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
     try {
         .Ok(exec_stmt(e, mut tx, move stmt)?)
+    } catch { err => .Err(err) }
+}
+
+priv fn catalog_cache_keys(e: view Engine, snapshot: u64, cat: Catalog) -> Vec<CatalogPageKey> {
+    let keys: Vec<CatalogPageKey> = []
+    keys.push(CatalogPageKey { page: 0, key: Engine.page_version_key(e, snapshot, 0) })
+    let ti: u64 = 0
+    while ti < cat.tables.len() {
+        let m = cat.tables[ti].meta
+        if m != 0 { keys.push(CatalogPageKey { page: m, key: Engine.page_version_key(e, snapshot, m) }) }
+        ti += 1
+    }
+    let ii: u64 = 0
+    while ii < cat.indexes.len() {
+        let m = cat.indexes[ii].meta
+        if m != 0 { keys.push(CatalogPageKey { page: m, key: Engine.page_version_key(e, snapshot, m) }) }
+        ii += 1
+    }
+    keys
+}
+
+priv fn catalog_cache_matches(e: view Engine, snapshot: u64, cc: CatalogCache) -> bool {
+    let i: u64 = 0
+    while i < cc.pages.len() {
+        if Engine.page_version_key(e, snapshot, cc.pages[i].page) != cc.pages[i].key { return false }
+        i += 1
+    }
+    true
+}
+
+/// Returns the catalog visible to `tx`, reusing the persistent cache when all
+/// catalog/meta page version keys still match this transaction's snapshot.
+priv fn cached_catalog_for(mut db: Db, mut tx: WriteTx) -> Catalog needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let snapshot = WriteTx.snapshot(tx)
+    let hit = match db.cat_cache {
+        .Some(cc) => catalog_cache_matches(db.engine, snapshot, cc),
+        .None => false,
+    }
+    if hit {
+        match db.cat_cache {
+            .Some(cc) => return cc.cat.clone(),
+            .None => {},
+        }
+    }
+    let cat = load_catalog(db.engine, mut tx)?
+    let keys = catalog_cache_keys(db.engine, snapshot, cat)
+    db.cat_cache = .Some(CatalogCache { cat: cat.clone(), pages: keys })
+    cat
+}
+
+/// Runs a statement inside the active SQL session using the session catalog
+/// cache. Control statements are rejected here (handled by `exec_dispatch`).
+priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    match stmt {
+        .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
+        .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
+        .Rollback => fail Error.Sql { msg: "ROLLBACK is not allowed inside an explicit transaction handle" },
+        .Vacuum => {
+            db.session_cache = .None
+            exec_vacuum(db.engine, mut tx)?
+        },
+        other => {
+            let cache_bad = match db.session_cache {
+                .Some(cc) => sql_cache_invalid(tx, cc.cat),
+                .None => false,
+            }
+            if cache_bad || tx.has_dirty(0) { db.session_cache = .None }
+            let catalog = match db.session_cache {
+                .Some(cc) => cc.cat.clone(),
+                .None => {
+                    let loaded = load_catalog(db.engine, mut tx)?
+                    let keys = catalog_cache_keys(db.engine, WriteTx.snapshot(tx), loaded)
+                    db.session_cache = .Some(CatalogCache { cat: loaded.clone(), pages: keys })
+                    loaded
+                },
+            }
+            let res: Result<ExecResult, Error> = try {
+                .Ok(exec_stmt_with_catalog(db.engine, mut tx, move other, mut catalog)?)
+            } catch { err => .Err(err) }
+            match res {
+                .Ok(out) => {
+                    match db.session_cache {
+                        .Some(cc) => if sql_cache_invalid(tx, cc.cat) { db.session_cache = .None },
+                        .None => {},
+                    }
+                    out
+                },
+                .Err(err) => {
+                    db.session_cache = .None
+                    fail err
+                },
+            }
+        },
+    }
+}
+
+/// Runs one auto-commit statement with catalog cache support.
+priv fn run_auto_stmt(mut db: Db, mut tx: WriteTx, move stmt: Stmt) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
+    try {
+        match stmt {
+            .Vacuum => {
+                db.cat_cache = .None
+                .Ok(exec_vacuum(db.engine, mut tx)?)
+            },
+            other => {
+                let catalog: Catalog = cached_catalog_for(mut db, mut tx)?
+                .Ok(exec_stmt_with_catalog(db.engine, mut tx, move other, mut catalog)?)
+            },
+        }
     } catch { err => .Err(err) }
 }
 
@@ -6078,6 +6209,76 @@ priv fn using_where(scope: ColumnScope, ji: u64, cols: Vec<str>) -> Where fails 
     Where { nodes, root }
 }
 
+priv fn scope_col_index_opt(scope: ColumnScope, name: str) -> Option<u64> {
+    let res: Result<u64, Error> = try {
+        .Ok(scope_col_index(scope, name)?)
+    } catch { err => .Err(err) }
+    match res {
+        .Ok(i) => .Some(i),
+        .Err(_) => .None,
+    }
+}
+
+/// Recognizes a single-column equality join `left.col = right.pk` (either
+/// orientation) so the joined table can use a primary-key point lookup instead
+/// of materializing and cross-producting every right row. Returns the full
+/// scope index of the left-side column.
+priv fn join_pk_left_index(scope: ColumnScope, ji: u64, join_cond: Where, ti: u64, catalog: Catalog) -> Option<u64> {
+    match join_cond.root {
+        .Some(r) => if r != 0 { return .None },
+        .None => return .None,
+    }
+    if join_cond.nodes.len() != 1 { return .None }
+    match join_cond.nodes[0] {
+        .ColCmp { left, op, right } => {
+            if !(op is .Eq) { return .None }
+            let pk = catalog.tables[ti].pk_col
+            if pk == NO_PK { return .None }
+            let rs = scope.sources[ji + 1]
+            let pk_idx = rs.start + pk
+            let li = scope_col_index_opt(scope, left)
+            let ri = scope_col_index_opt(scope, right)
+            let left_idx = match li { .Some(i) => i, .None => return .None }
+            let right_idx = match ri { .Some(i) => i, .None => return .None }
+            let other_idx: u64 = 0
+            let matched = false
+            if right_idx == pk_idx && left_idx < rs.start {
+                other_idx = left_idx
+                matched = true
+            } else if left_idx == pk_idx && right_idx < rs.start {
+                other_idx = right_idx
+                matched = true
+            }
+            if !matched { return .None }
+            if !(scope.cols[other_idx].kind is .Int) { return .None }
+            .Some(other_idx)
+        },
+        _ => .None,
+    }
+}
+
+/// Builds an AND tree from simple column predicates (used to filter base rows
+/// before joins when those predicates only reference the base/outer scope).
+priv fn where_from_preds(preds: Vec<Pred>) -> Where {
+    let nodes: Vec<ExprNode> = []
+    let root: Option<u64> = .None
+    let i: u64 = 0
+    while i < preds.len() {
+        let id = nodes.len()
+        nodes.push(ExprNode.Pred { col: preds[i].col.clone(), op: preds[i].op, value: preds[i].value.clone() })
+        match root {
+            .Some(prev) => {
+                let aid = nodes.len()
+                nodes.push(ExprNode.And { left: prev, right: id })
+                root = .Some(aid)
+            },
+            .None => root = .Some(id),
+        }
+        i += 1
+    }
+    Where { nodes, root }
+}
+
 priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     exec_select_ctx(e, mut tx, table, joins, move sel, distinct, cond, group_by, having, order_by, limit, offset, catalog, false, empty_scope(), [])?
 }
@@ -6336,38 +6537,46 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                 }
             },
             .Table { ti } => {
-                let base_root = catalog.tables[ti].root
-                let base_entries = btree_collect(e, mut tx, base_root)?
+                // Push predicates that reference only the base table into its
+                // scan/index lookup before joining (core single-table planner
+                // already does this; joins previously scanned the full table).
+                let preds_all = conjunct_preds(cond)
+                let pred_idx_all = resolve_pred_cols_scope(scope, preds_all)?
+                let preds: Vec<Pred> = []
+                let pred_idx: Vec<u64> = []
+                let pi: u64 = 0
+                while pi < preds_all.len() {
+                    let full_i = pred_idx_all[pi]
+                    if full_i >= local_start && full_i < local_start + base_ncols {
+                        preds.push(Pred { col: preds_all[pi].col.clone(), op: preds_all[pi].op, value: preds_all[pi].value.clone() })
+                        pred_idx.push(full_i - local_start)
+                    }
+                    pi += 1
+                }
+                let base_cond = where_from_preds(preds)
+                let base_col_map = resolve_where_cols_scope(scope, base_cond)?
+                let base_entries = if preds.len() > 0 {
+                    candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
+                } else {
+                    btree_collect(e, mut tx, catalog.tables[ti].root)?
+                }
                 for ent in move base_entries {
                     let cell = std.bytes.Bytes.from_vec(move ent.value)
                     let row = decode_row(cell)?
                     if row.len() != base_ncols { fail Error.Corrupt }
-                    cur_rows.push(prepend_outer(outer_row, row, local_start))
+                    let full_row = prepend_outer(outer_row, row, local_start)
+                    let keep = if base_cond.root is .Some(_) {
+                        row_matches_where(scope, full_row, base_cond, base_col_map, [])?
+                    } else {
+                        true
+                    }
+                    if keep { cur_rows.push(full_row) }
                 }
             },
         }
         let ji: u64 = 0
         for jd in move join_data {
             let jncols = scope.sources[ji + 1].ncols
-            let jrows: Vec<Vec<Value>> = []
-            match jd {
-                .Derived { rows } => {
-                    for row in move rows {
-                        if row.len() != jncols { fail Error.Corrupt }
-                        jrows.push(row)
-                    }
-                },
-                .Table { ti } => {
-                    let jroot = catalog.tables[ti].root
-                    let jentries = btree_collect(e, mut tx, jroot)?
-                    for ent in move jentries {
-                        let cell = std.bytes.Bytes.from_vec(move ent.value)
-                        let row = decode_row(cell)?
-                        if row.len() != jncols { fail Error.Corrupt }
-                        jrows.push(row)
-                    }
-                },
-            }
             let kind = joins[ji].kind
             let join_cond = if joins[ji].using_cols.len() > 0 {
                 using_where(scope, ji, joins[ji].using_cols.clone())?
@@ -6380,80 +6589,170 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             let next_rows: Vec<Vec<Value>> = []
             let old_rows = cur_rows
             let local_left_width = scope.sources[ji + 1].start - local_start
-            let right_matched: Vec<bool> = []
-            let rmi: u64 = 0
-            while rmi < jrows.len() {
-                right_matched.push(false)
-                rmi += 1
+            let fast_ti: Option<u64> = .None
+            let fast_lidx: Option<u64> = .None
+            let jrows: Vec<Vec<Value>> = []
+            match jd {
+                .Derived { rows } => {
+                    for row in move rows {
+                        if row.len() != jncols { fail Error.Corrupt }
+                        jrows.push(row)
+                    }
+                },
+                .Table { ti } => {
+                    let can_fast = kind is .Inner || kind is .Left
+                    let fast_taken = false
+                    if can_fast {
+                        match join_pk_left_index(scope, ji, join_cond, ti, catalog) {
+                            .Some(lidx) => {
+                                fast_ti = .Some(ti)
+                                fast_lidx = .Some(lidx)
+                                fast_taken = true
+                            },
+                            .None => {},
+                        }
+                    }
+                    if !fast_taken {
+                        let jroot = catalog.tables[ti].root
+                        let jentries = btree_collect(e, mut tx, jroot)?
+                        for ent in move jentries {
+                            let cell = std.bytes.Bytes.from_vec(move ent.value)
+                            let row = decode_row(cell)?
+                            if row.len() != jncols { fail Error.Corrupt }
+                            jrows.push(row)
+                        }
+                    }
+                },
             }
-            for row in move old_rows {
-                let any_match = false
-                let jri: u64 = 0
-                while jri < jrows.len() {
-                    let jr = jrows[jri]
-                    let ext: Vec<Value> = []
-                    let a: u64 = 0
-                    while a < row.len() {
-                        ext.push(row[a].clone())
-                        a += 1
-                    }
-                    let b: u64 = 0
-                    while b < jr.len() {
-                        ext.push(jr[b].clone())
-                        b += 1
-                    }
-                    let ok = if kind is .Cross {
-                        true
-                    } else {
-                        let row_subs = prepare_subs(e, mut tx, catalog, join_cond, scope, ext)?
-                        row_matches_where(scope, ext, join_cond, join_col_map, row_subs)?
-                    }
-                    if ok {
-                        any_match = true
-                        if kind is .Right || kind is .Full { right_matched[jri] = true }
-                        next_rows.push(ext)
-                    }
-                    jri += 1
-                }
-                if (kind is .Left || kind is .Full) && !any_match {
-                    let ext: Vec<Value> = []
-                    let a: u64 = 0
-                    while a < row.len() {
-                        ext.push(row[a].clone())
-                        a += 1
-                    }
-                    let b: u64 = 0
-                    while b < jncols {
-                        ext.push(Value.Null)
-                        b += 1
-                    }
-                    next_rows.push(ext)
-                }
+            let use_fast = match fast_ti {
+                .Some(_) => match fast_lidx { .Some(_) => true, .None => false },
+                .None => false,
             }
-            if kind is .Right || kind is .Full {
-                let rmi2: u64 = 0
-                while rmi2 < jrows.len() {
-                    if !right_matched[rmi2] {
+            if use_fast {
+                let ti = match fast_ti { .Some(v) => v, .None => fail Error.Corrupt }
+                let lidx = match fast_lidx { .Some(v) => v, .None => fail Error.Corrupt }
+                let jroot = catalog.tables[ti].root
+                for row in move old_rows {
+                    let any_match = false
+                    let key_val: Value = if lidx < row.len() { row[lidx].clone() } else { Value.Null }
+                    match key_val {
+                        .Int(n) => {
+                            let key = btree_key_of_rowid(n)
+                            match btree_get(e, mut tx, jroot, key)? {
+                                .Some(val) => {
+                                    let cell = std.bytes.Bytes.from_vec(move val)
+                                    let jr = decode_row(cell)?
+                                    if jr.len() != jncols { fail Error.Corrupt }
+                                    let ext: Vec<Value> = []
+                                    let a: u64 = 0
+                                    while a < row.len() {
+                                        ext.push(row[a].clone())
+                                        a += 1
+                                    }
+                                    let b: u64 = 0
+                                    while b < jr.len() {
+                                        ext.push(jr[b].clone())
+                                        b += 1
+                                    }
+                                    next_rows.push(ext)
+                                    any_match = true
+                                },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                    if kind is .Left && !any_match {
                         let ext: Vec<Value> = []
                         let a: u64 = 0
-                        while a < local_start {
-                            if a < outer_row.len() { ext.push(outer_row[a].clone()) } else { ext.push(Value.Null) }
+                        while a < row.len() {
+                            ext.push(row[a].clone())
                             a += 1
                         }
-                        let la: u64 = 0
-                        while la < local_left_width {
+                        let b: u64 = 0
+                        while b < jncols {
                             ext.push(Value.Null)
-                            la += 1
+                            b += 1
                         }
-                        let jr = jrows[rmi2]
+                        next_rows.push(ext)
+                    }
+                }
+            } else {
+                let right_matched: Vec<bool> = []
+                let rmi: u64 = 0
+                while rmi < jrows.len() {
+                    right_matched.push(false)
+                    rmi += 1
+                }
+                for row in move old_rows {
+                    let any_match = false
+                    let jri: u64 = 0
+                    while jri < jrows.len() {
+                        let jr = jrows[jri]
+                        let ext: Vec<Value> = []
+                        let a: u64 = 0
+                        while a < row.len() {
+                            ext.push(row[a].clone())
+                            a += 1
+                        }
                         let b: u64 = 0
                         while b < jr.len() {
                             ext.push(jr[b].clone())
                             b += 1
                         }
+                        let ok = if kind is .Cross {
+                            true
+                        } else {
+                            let row_subs = prepare_subs(e, mut tx, catalog, join_cond, scope, ext)?
+                            row_matches_where(scope, ext, join_cond, join_col_map, row_subs)?
+                        }
+                        if ok {
+                            any_match = true
+                            if kind is .Right || kind is .Full { right_matched[jri] = true }
+                            next_rows.push(ext)
+                        }
+                        jri += 1
+                    }
+                    if (kind is .Left || kind is .Full) && !any_match {
+                        let ext: Vec<Value> = []
+                        let a: u64 = 0
+                        while a < row.len() {
+                            ext.push(row[a].clone())
+                            a += 1
+                        }
+                        let b: u64 = 0
+                        while b < jncols {
+                            ext.push(Value.Null)
+                            b += 1
+                        }
                         next_rows.push(ext)
                     }
-                    rmi2 += 1
+                }
+                if kind is .Right || kind is .Full {
+                    let rmi2: u64 = 0
+                    while rmi2 < jrows.len() {
+                        if !right_matched[rmi2] {
+                            let ext: Vec<Value> = []
+                            let a: u64 = 0
+                            while a < local_start {
+                                if a < outer_row.len() { ext.push(outer_row[a].clone()) } else { ext.push(Value.Null) }
+                                a += 1
+                            }
+                            let la: u64 = 0
+                            while la < local_left_width {
+                                ext.push(Value.Null)
+                                la += 1
+                            }
+                            let jr = jrows[rmi2]
+                            let b: u64 = 0
+                            while b < jr.len() {
+                                ext.push(jr[b].clone())
+                                b += 1
+                            }
+                            next_rows.push(ext)
+                        }
+                        rmi2 += 1
+                    }
                 }
             }
             cur_rows = next_rows
