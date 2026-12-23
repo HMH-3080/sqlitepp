@@ -100,12 +100,16 @@ class Statement {
     else if (typeof value === 'boolean') rc = api.bindI64(this._handle, idx, value ? 1 : 0);
     else if (typeof value === 'bigint') rc = api.bindI64(this._handle, idx, value);
     else if (typeof value === 'number') {
-      if (!Number.isInteger(value)) throw new SqlppNotSupportedError(SQLPP_UNSUPPORTED, 'REAL bindings are not supported yet by Sqlite++');
-      if (!Number.isSafeInteger(value)) throw new SqlppInterfaceError(SQLPP_RANGE, 'only safe integer numbers are supported; use bigint for larger int64 values');
-      rc = api.bindI64(this._handle, idx, value);
+      if (Number.isInteger(value)) {
+        if (!Number.isSafeInteger(value)) throw new SqlppInterfaceError(SQLPP_RANGE, 'only safe integer numbers are supported; use bigint for larger int64 values');
+        rc = api.bindI64(this._handle, idx, value);
+      } else {
+        rc = api.bindReal(this._handle, idx, value);
+      }
     } else if (typeof value === 'string') rc = api.bindText(this._handle, idx, value);
-    else if (typeof value === 'object' && value !== null && (value instanceof Uint8Array || Buffer.isBuffer(value))) {
-      throw new SqlppNotSupportedError(SQLPP_UNSUPPORTED, 'BLOB bindings are not supported yet by Sqlite++');
+    else if (value instanceof Uint8Array || Buffer.isBuffer(value)) {
+      const buf = Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      rc = api.bindBlob(this._handle, idx, buf);
     } else {
       throw new SqlppInterfaceError(SQLPP_MISUSE, `unsupported parameter type ${typeof value}`);
     }
@@ -120,8 +124,6 @@ class Statement {
     if (params.length !== expected) throw new SqlppProgrammingError(SQLPP_SQL, `expected ${expected} parameters, got ${params.length}`);
     for (let i = 0; i < params.length; i++) {
       const v = params[i];
-      if (typeof v === 'number' && !Number.isInteger(v)) throw new SqlppNotSupportedError(SQLPP_UNSUPPORTED, 'REAL bindings are not supported yet by Sqlite++');
-      if (v instanceof Uint8Array || Buffer.isBuffer(v)) throw new SqlppNotSupportedError(SQLPP_UNSUPPORTED, 'BLOB bindings are not supported yet by Sqlite++');
       this.bind(i + 1, v);
     }
     return this;
@@ -172,7 +174,9 @@ class Statement {
       const t = api.columnType(this._handle, i);
       if (t === SQLPP_NULL) out.push(null);
       else if (t === SQLPP_INTEGER) out.push(api.columnI64(this._handle, i));
+      else if (t === SQLPP_REAL) out.push(api.columnReal(this._handle, i));
       else if (t === SQLPP_TEXT) out.push(api.columnText(this._handle, i));
+      else if (t === SQLPP_BLOB) out.push(api.columnBlob(this._handle, i));
       else if (t < 0) this._throw(t);
       else throw new SqlppNotSupportedError(SQLPP_UNSUPPORTED, `unsupported column type ${t}`);
     }

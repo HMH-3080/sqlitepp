@@ -150,7 +150,7 @@ def _get_lib() -> ctypes.CDLL:
     sig("sqlpp_bind_text", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t])
     sig("sqlpp_bind_null", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32])
     sig("sqlpp_bind_real", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_double])
-    sig("sqlpp_bind_blob", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t])
+    sig("sqlpp_bind_blob", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t])
     sig("sqlpp_bind_count", ctypes.c_uint32, [ctypes.c_uint64])
     sig("sqlpp_reset", ctypes.c_int32, [ctypes.c_uint64])
     sig("sqlpp_clear_bindings", ctypes.c_int32, [ctypes.c_uint64])
@@ -159,6 +159,8 @@ def _get_lib() -> ctypes.CDLL:
     sig("sqlpp_column_name", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32, u8p, ctypes.c_size_t])
     sig("sqlpp_column_type", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32])
     sig("sqlpp_column_i64", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32])
+    sig("sqlpp_column_real", ctypes.c_double, [ctypes.c_uint64, ctypes.c_uint32])
+    sig("sqlpp_column_blob", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32, u8p, ctypes.c_size_t])
     sig("sqlpp_column_text", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32, u8p, ctypes.c_size_t])
     sig("sqlpp_changes", ctypes.c_uint64, [ctypes.c_uint64])
     sig("sqlpp_errmsg", ctypes.c_int64, [ctypes.c_uint64, u8p, ctypes.c_size_t])
@@ -195,6 +197,18 @@ def _read_text(fn: Any, handle: int, col: Optional[int] = None) -> str:
             return _decode_utf8(bytes(buf[: int(n)]))
         if n == -1:
             raise InterfaceError("buffer query failed")
+        cap = max(int(-n - 2), cap * 2)
+
+
+def _read_raw(fn: Any, handle: int, col: int) -> bytes:
+    cap = 64
+    while True:
+        buf = (ctypes.c_uint8 * cap)()
+        n = fn(handle, col, buf, cap)
+        if n >= 0:
+            return bytes(buf[: int(n)])
+        if n == -1:
+            raise InterfaceError("blob access failed")
         cap = max(int(-n - 2), cap * 2)
 
 
@@ -407,6 +421,10 @@ class Cursor:
                 row.append(int(self._lib.sqlpp_column_i64(self._stmt, col)))
             elif typ == SQLPP_TEXT:
                 row.append(_read_text(self._lib.sqlpp_column_text, self._stmt, col))
+            elif typ == SQLPP_REAL:
+                row.append(float(self._lib.sqlpp_column_real(self._stmt, col)))
+            elif typ == SQLPP_BLOB:
+                row.append(_read_raw(self._lib.sqlpp_column_blob, self._stmt, col))
             elif typ < 0:
                 raise InterfaceError(self.connection._stmt_error(self._stmt) or "column access failed")
             else:
@@ -433,9 +451,11 @@ class Cursor:
                 b = value.encode("utf-8")
                 rc = self._lib.sqlpp_bind_text(self._stmt, i, b, len(b))
             elif isinstance(value, float):
-                raise NotSupportedError("REAL bindings are not supported yet by Sqlite++")
+                rc = self._lib.sqlpp_bind_real(self._stmt, i, float(value))
             elif isinstance(value, (bytes, bytearray, memoryview)):
-                raise NotSupportedError("BLOB bindings are not supported yet by Sqlite++")
+                data = bytes(value)
+                buf = ctypes.create_string_buffer(data, len(data))
+                rc = self._lib.sqlpp_bind_blob(self._stmt, i, ctypes.cast(buf, ctypes.c_void_p), len(data))
             else:
                 raise InterfaceError(f"unsupported parameter type: {type(value).__name__}")
             if rc != SQLPP_OK:

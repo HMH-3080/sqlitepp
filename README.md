@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-102%20Blood%20%2B%2023%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-103%20Blood%20%2B%2026%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="Status" src="https://img.shields.io/badge/status-prototype%20%E2%86%92%20v1.0-orange">
 </p>
@@ -184,8 +184,9 @@ node --test node/test/sqlpp.test.mjs
 <details>
 <summary><b>Detailed limits & roadmap gaps</b></summary>
 
-- **Not supported yet:** `REAL`/`BLOB` storage/bindings (Null/Int/Text only), views, CTE, correlated/scalar subqueries, RIGHT/FULL/USING/comma joins, `UPSERT`, `DEFAULT/AUTOINCREMENT/CHECK/FK`, expressions/arithmetic in SQL, placeholders in identifiers/DDL, SAVEPOINT, SQLite byte-format compatibility, multi-node/distributed.
-- **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go driver statements parse/prepare per execution unless caller reuses prepared statements; no JSON/date/REAL/BLOB types.
+- **Types:** `NULL`, `INTEGER`, `TEXT`, `REAL` (f64; integer literals/params are coerced to REAL in REAL columns), `BLOB` (hex `X'...'` literals + bind APIs), including REAL/BLOB compare/order/aggregate (SUM/AVG numeric; integer AVG remains integer division) and hash-based secondary/unique index maintenance (planner falls back to table scan for REAL/BLOB predicates).
+- **Not supported yet:** views, CTE, correlated/scalar subqueries, RIGHT/FULL/USING/comma joins, `UPSERT`, `DEFAULT/AUTOINCREMENT/CHECK/FK`, expressions/arithmetic in SQL, placeholders in identifiers/DDL, SAVEPOINT, SQLite byte-format compatibility, multi-node/distributed.
+- **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go driver statements parse/prepare per execution unless caller reuses prepared statements; no JSON/date types.
 - **Durability/performance:** tmpfs benchmark numbers; real-disk fsync cost still being optimized (further group commit, plan/schema/page caches); `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active).
 - **Scope:** single-server embedded database. See [DESIGN.md](DESIGN.md) for architecture, file formats, protocol and detailed limitations; [BENCHMARKS.md](BENCHMARKS.md) for full results and caveats.
 

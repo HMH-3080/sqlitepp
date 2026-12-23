@@ -373,18 +373,24 @@ pub fn c_bind_null(stmt: u64, idx: u32) -> i32 {
 
 @export("sqlpp_bind_real")
 pub fn c_bind_real(stmt: u64, idx: u32, val: f64) -> i32 {
-    let _ = stmt
-    let _ = idx
-    let _ = val
-    CSQL_UNSUPPORTED
+    let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+    let code = set_param(mut s.data[0], idx, Value.Real(val))
+    put_stmt(move s)
+    code
 }
 
 @export("sqlpp_bind_blob")
 pub fn c_bind_blob(stmt: u64, idx: u32, data: [u8]) -> i32 {
-    let _ = stmt
-    let _ = idx
-    let _ = data
-    CSQL_UNSUPPORTED
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        bytes.push_byte(data[i])
+        i += 1
+    }
+    let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
+    let code = set_param(mut s.data[0], idx, Value.Blob(bytes))
+    put_stmt(move s)
+    code
 }
 
 @export("sqlpp_bind_count")
@@ -546,6 +552,8 @@ pub fn c_column_type(stmt: u64, col: u32) -> i32 {
             .Some(Value.Null) => CSQL_NULL,
             .Some(Value.Int(_)) => CSQL_INTEGER,
             .Some(Value.Text(_)) => CSQL_TEXT,
+            .Some(Value.Real(_)) => CSQL_REAL,
+            .Some(Value.Blob(_)) => CSQL_BLOB,
             .Some(Value.Param(_)) => CSQL_NULL,
             .None => CSQL_MISUSE,
         }
@@ -560,10 +568,38 @@ pub fn c_column_i64(stmt: u64, col: u32) -> i64 {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return 0 }
         let v: i64 = match current_value(s.data[0], col) {
             .Some(Value.Int(n)) => n,
+            .Some(Value.Real(x)) => x.to_i64(),
             _ => 0,
         }
         put_stmt(move s)
         v
+    }
+}
+
+@export("sqlpp_column_real")
+pub fn c_column_real(stmt: u64, col: u32) -> f64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return 0.0 }
+        let v: f64 = match current_value(s.data[0], col) {
+            .Some(Value.Real(x)) => x,
+            .Some(Value.Int(n)) => n.to_f64(),
+            _ => 0.0,
+        }
+        put_stmt(move s)
+        v
+    }
+}
+
+@export("sqlpp_column_blob")
+pub fn c_column_blob(stmt: u64, col: u32, mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
+        let n: i64 = match current_value(s.data[0], col) {
+            .Some(Value.Blob(b)) => copy_bytes_out(b.view_of(), mut out),
+            _ => -1,
+        }
+        put_stmt(move s)
+        n
     }
 }
 
@@ -572,17 +608,12 @@ pub fn c_column_text(stmt: u64, col: u32, mut out: [u8]) -> i64 {
     provide { std.sys.SystemFs, ShmLockSys } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
         let n: i64 = match current_value(s.data[0], col) {
-            .Some(Value.Text(t)) => {
+            .Some(v) => {
+                let t = Value.render(v)
                 let b = str_to_bytes(t)
                 copy_bytes_out(b.view_of(), mut out)
             },
-            .Some(Value.Int(_)) => {
-                let t = Value.render(current_value(s.data[0], col) ?? Value.Null)
-                let b = str_to_bytes(t)
-                copy_bytes_out(b.view_of(), mut out)
-            },
-            .Some(Value.Null) => copy_bytes_out([], mut out),
-            _ => -1,
+            .None => -1,
         }
         put_stmt(move s)
         n

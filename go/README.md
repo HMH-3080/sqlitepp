@@ -45,4 +45,4 @@ API summary:
 - `Begin`, `Commit`, `Rollback`, `InTransaction`, `Checkpoint`, `SetLaneQuota`, `LaneBytes`, `Backup`.
 - `Error{Code, Message}` with `ErrorCode(err)`; constants `Code*`, `Type*`.
 
-Limits: rows are materialized; `REAL`/`BLOB` bindings return unsupported until engine types land; one connection serializes calls via mutex (safe for goroutines, but concurrent transactions should use separate `Conn`s).
+Limits: rows are materialized; `REAL` (`float64`) and `BLOB` (`[]byte`) are supported; one connection serializes calls via mutex (safe for goroutines, but concurrent transactions should use separate `Conn`s).

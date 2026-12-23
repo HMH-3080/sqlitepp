@@ -149,6 +149,24 @@ static napi_value fn_bind_null(napi_env env, napi_callback_info info) {
     if (!js_to_u64(env, argv[0], &st) || !js_to_i32(env, argv[1], &idx)) return throw_msg(env, "bad args");
     napi_value r; napi_create_int32(env, sqlpp_bind_null(st, (uint32_t)idx), &r); return r;
 }
+static napi_value fn_bind_real(napi_env env, napi_callback_info info) {
+    size_t argc = 3; napi_value argv[3];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) return throw_msg(env, "bindReal(stmt, idx, val)");
+    uint64_t st = 0; int32_t idx = 0; double val = 0;
+    if (!js_to_u64(env, argv[0], &st) || !js_to_i32(env, argv[1], &idx) || napi_get_value_double(env, argv[2], &val) != napi_ok) return throw_msg(env, "bad args");
+    napi_value r; napi_create_int32(env, sqlpp_bind_real(st, (uint32_t)idx, val), &r); return r;
+}
+static napi_value fn_bind_blob(napi_env env, napi_callback_info info) {
+    size_t argc = 3; napi_value argv[3];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) return throw_msg(env, "bindBlob(stmt, idx, buf)");
+    uint64_t st = 0; int32_t idx = 0;
+    if (!js_to_u64(env, argv[0], &st) || !js_to_i32(env, argv[1], &idx)) return throw_msg(env, "bad args");
+    bool isbuf = false;
+    if (napi_is_buffer(env, argv[2], &isbuf) != napi_ok || !isbuf) return throw_msg(env, "bindBlob expects a Buffer");
+    void *data = NULL; size_t len = 0;
+    if (napi_get_buffer_info(env, argv[2], &data, &len) != napi_ok) return throw_msg(env, "bad buffer");
+    napi_value r; napi_create_int32(env, sqlpp_bind_blob(st, (uint32_t)idx, (const uint8_t *)data, len), &r); return r;
+}
 static napi_value fn_bind_count(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value argv[1];
     if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) return throw_msg(env, "bindCount(stmt)");
@@ -185,6 +203,33 @@ static napi_value fn_column_type(napi_env env, napi_callback_info info) {
     uint64_t st = 0; int32_t col = 0;
     if (!js_to_u64(env, argv[0], &st) || !js_to_i32(env, argv[1], &col)) return throw_msg(env, "bad args");
     napi_value r; napi_create_int32(env, sqlpp_column_type(st, (uint32_t)col), &r); return r;
+}
+static napi_value fn_column_real(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) return throw_msg(env, "columnReal(stmt, col)");
+    uint64_t st = 0; int32_t col = 0;
+    if (!js_to_u64(env, argv[0], &st) || !js_to_i32(env, argv[1], &col)) return throw_msg(env, "bad args");
+    napi_value r; napi_create_double(env, sqlpp_column_real(st, (uint32_t)col), &r); return r;
+}
+static napi_value fn_column_blob(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) return throw_msg(env, "columnBlob(stmt, col)");
+    uint64_t st = 0; int32_t col = 0;
+    if (!js_to_u64(env, argv[0], &st) || !js_to_i32(env, argv[1], &col)) return throw_msg(env, "bad args");
+    size_t cap = 64;
+    for (;;) {
+        uint8_t *buf = (uint8_t *)malloc(cap);
+        if (!buf) return throw_msg(env, "out of memory");
+        int64_t n = sqlpp_column_blob(st, (uint32_t)col, buf, cap);
+        if (n >= 0) {
+            napi_value r = NULL;
+            if (napi_create_buffer_copy(env, (size_t)n, buf, NULL, &r) != napi_ok) { free(buf); return NULL; }
+            free(buf); return r;
+        }
+        free(buf);
+        if (n == -1) { napi_value nul; napi_get_null(env, &nul); return nul; }
+        cap = (size_t)(-n - 2);
+    }
 }
 static napi_value fn_column_i64(napi_env env, napi_callback_info info) {
     size_t argc = 2; napi_value argv[2];
@@ -318,6 +363,8 @@ NAPI_MODULE_INIT() {
     EXPORT("bindI64", fn_bind_i64);
     EXPORT("bindText", fn_bind_text);
     EXPORT("bindNull", fn_bind_null);
+    EXPORT("bindReal", fn_bind_real);
+    EXPORT("bindBlob", fn_bind_blob);
     EXPORT("bindCount", fn_bind_count);
     EXPORT("reset", fn_reset);
     EXPORT("clearBindings", fn_clear_bindings);
@@ -326,6 +373,8 @@ NAPI_MODULE_INIT() {
     EXPORT("columnName", fn_column_name);
     EXPORT("columnType", fn_column_type);
     EXPORT("columnI64", fn_column_i64);
+    EXPORT("columnReal", fn_column_real);
+    EXPORT("columnBlob", fn_column_blob);
     EXPORT("columnText", fn_column_text);
     EXPORT("changes", fn_changes);
     EXPORT("errmsg", fn_errmsg);

@@ -2490,3 +2490,73 @@ test "prepared placeholders in LIKE, LIMIT and OFFSET" {
         assert unbound
     }
 }
+
+test "SQL REAL and BLOB storage, literals, binding, comparison, aggregates and indexes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-real-blob")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE rt (id INTEGER PRIMARY KEY, price REAL, data BLOB)")?)?
+        t_changed(db.exec("INSERT INTO rt VALUES (1, 1.5, X'00FF10'), (2, -2.25, X''), (3, 0.0, X'6162')")?)?
+        let ins = prepare_sql("INSERT INTO rt VALUES (?, ?, ?)")?
+        t_changed(db.exec_prepared(ins, [Value.Int(4), Value.Int(7), Value.Blob([0x7f, 0x00])])?)?
+
+        let (_, rows) = t_rows(db.exec("SELECT id, price, data FROM rt ORDER BY price")?)?
+        assert rows.len() == 4
+        match rows[0][0].clone() { .Int(n) => assert n == 2, _ => assert false }
+        match rows[0][1].clone() { .Real(x) => assert x == -2.25, _ => assert false }
+        match rows[0][2].clone() { .Blob(b) => assert b.len() == 0, _ => assert false }
+        match rows[3][0].clone() { .Int(n) => assert n == 4, _ => assert false }
+        match rows[3][1].clone() { .Real(x) => assert x == 7.0, _ => assert false }
+        match rows[3][2].clone() { .Blob(b) => assert b.len() == 2 && b[0] == 0x7f && b[1] == 0x00, _ => assert false }
+        match rows[2][1].clone() { .Real(x) => assert x == 1.5, _ => assert false }
+
+        let (_, gt) = t_rows(db.exec("SELECT id FROM rt WHERE price > 0.5 ORDER BY id")?)?
+        assert gt.len() == 2 && t_is_int(gt[0][0], 1) && t_is_int(gt[1][0], 4)
+        let (_, between) = t_rows(db.exec("SELECT id FROM rt WHERE price BETWEEN -2.25 AND 0.0 ORDER BY id")?)?
+        assert between.len() == 2 && t_is_int(between[0][0], 2) && t_is_int(between[1][0], 3)
+        let (_, blob_eq) = t_rows(db.exec("SELECT id FROM rt WHERE data = X'6162'")?)?
+        assert blob_eq.len() == 1 && t_is_int(blob_eq[0][0], 3)
+        let (_, blob_ne) = t_rows(db.exec("SELECT id FROM rt WHERE data != X'6162' ORDER BY id")?)?
+        assert blob_ne.len() == 3
+        let (_, like_blob) = t_rows(db.exec("SELECT id FROM rt WHERE data LIKE 'a%'")?)?
+        assert like_blob.len() == 0
+
+        let (_, agg) = t_rows(db.exec("SELECT SUM(price), AVG(price), MIN(price), MAX(price) FROM rt")?)?
+        match agg[0][0].clone() { .Real(x) => assert x == 6.25, _ => assert false }
+        match agg[0][1].clone() { .Real(x) => assert x == 1.5625, _ => assert false }
+        match agg[0][2].clone() { .Real(x) => assert x == -2.25, _ => assert false }
+        match agg[0][3].clone() { .Real(x) => assert x == 7.0, _ => assert false }
+
+        // Explicit index on REAL/BLOB works for maintenance/unique checks;
+        // equality lookups still return correct rows.
+        t_changed(db.exec("CREATE INDEX idx_price ON rt (price)")?)?
+        t_changed(db.exec("CREATE UNIQUE INDEX idx_data ON rt (data)")?)?
+        let (_, idx_eq) = t_rows(db.exec("SELECT id FROM rt WHERE price = 1.5")?)?
+        assert idx_eq.len() == 1 && t_is_int(idx_eq[0][0], 1)
+        let dup_data: bool = try {
+            let _ = db.exec("INSERT INTO rt VALUES (5, 1.0, X'6162')")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert dup_data
+        t_changed(db.exec("UPDATE rt SET price = -0.5 WHERE id = 1")?)?
+        let (_, upd) = t_rows(db.exec("SELECT price FROM rt WHERE id = 1")?)?
+        match upd[0][0].clone() { .Real(x) => assert x == -0.5, _ => assert false }
+        // NULL still allowed and sorts first in ASC.
+        t_changed(db.exec("INSERT INTO rt VALUES (6, NULL, NULL)")?)?
+        let (_, nulls) = t_rows(db.exec("SELECT id FROM rt ORDER BY price LIMIT 1")?)?
+        assert nulls.len() == 1 && t_is_int(nulls[0][0], 6)
+        // Dump/restore round-trips REAL and BLOB literals.
+        let dump = db.dump_sql()?
+        let path2 = std.r#test.TempDir.join(tmp, "restored.db")?
+        let db2 = Db.open(path2)?
+        defer Db.close(move db2)
+        let restored = db2.exec_script(dump)?
+        assert restored.len() > 0
+        let (_, r2) = t_rows(db2.exec("SELECT COUNT(*), SUM(price) FROM rt WHERE id <= 4")?)?
+        assert t_is_int(r2[0][0], 4)
+        match r2[0][1].clone() { .Real(x) => assert x == 4.25, _ => assert false }
+    }
+}

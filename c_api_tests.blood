@@ -55,7 +55,9 @@ test "stateful C ABI: open exec prepare bind step columns tx errors close" {
         assert c_step(istmt) == CSQL_DONE
         assert c_reset(istmt) == CSQL_OK
         assert c_bind_i64(istmt, 3, 99) == CSQL_RANGE
-        assert c_bind_real(istmt, 1, 1.5) == CSQL_UNSUPPORTED
+        assert c_bind_real(istmt, 1, 1.5) == CSQL_OK
+        let blob_in: [u8; 2] = [0x00u8, 0xffu8]
+        assert c_bind_blob(istmt, 2, blob_in) == CSQL_OK
         assert c_stmt_close(istmt) == CSQL_OK
 
         assert c_begin(conn) == CSQL_OK

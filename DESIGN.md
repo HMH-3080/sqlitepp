@@ -17,6 +17,14 @@ Done in M4zk (SimFs shared active-write fault injection + shared index-write poi
 - `publish_tx` now marks the engine poisoned if appending the auxiliary `<path>-idx` entries fails after the WAL sync (ambiguous IO state; reopen recovers the committed WAL transaction or baseline).
 - `fault_tests.blood` adds a shared-mode SimFs test: 8 `Disk.crash` seeds after a shared commit keep committed pages; an `eio_at` sweep (1..24) with `drop_dirty_on_sync_eio` during shared commit asserts either clean commit or `Error.Io` + `Engine.is_poisoned` + read rejection, followed by crash seeds and shared reopen recovering txid1 baseline or txid2 pages. Suite **93 tests**.
 
+Done in M7a-2 (REAL + BLOB end-to-end):
+
+- Storage: `ColKind` gains `.Real`/`.Blob` (CAT6 kind bytes 3/4); `Value` gains `Real(f64)` and `Blob(Vec<u8>)`; row codec tags 3 (8-byte f64 bits) and 4 (u32 length + bytes); `format_real` always renders a parseable decimal/exponent (`2.0`), `blob_to_hex`/`hex_to_blob` use uppercase `X'...'` SQL literals; `Value.render`/`sql_literal`/`render_schema` updated.
+- SQL: lexer parses decimal/exponent REAL numbers (`is_real` token flag), parser accepts `REAL/DOUBLE/FLOAT`, `BLOB`, `X'hex'` literals and negative REALs, rejects malformed hex/real literals; `bind_value` binds `Real`/`Blob`; `coerce_value` converts integer literals/params inserted/updated into REAL columns and validates all types with clear `type mismatch` errors; predicates handle numeric Int/Real cross-comparison, BLOB bytewise compare, NULL UNKNOWN semantics; `LIKE` on REAL/BLOB is false; ORDER BY uses numeric/Text/BLOB type-rank comparison; `GROUP BY`/DISTINCT equality handles Real/Blob; SUM/AVG support mixed Int/Real (returning REAL when any Real value is present; pure-Int AVG retains integer division), MIN/MAX use the extended order; `infer_col_kind` recognizes Real/Blob.
+- Indexes/unique: `index_key_for`/composite tuple use normalized f64 bits + xxh64 hash buckets for REAL and xxh64 for BLOB; full tuple comparison preserves equality semantics; planner skips single/composite indexes on REAL/BLOB columns (falls back to scan) so equality/range queries remain correct; `CREATE [UNIQUE] INDEX` maintenance/unique enforcement works.
+- C API/drivers: stateful C API implements `sqlpp_bind_real`, `sqlpp_bind_blob`, `sqlpp_column_real`, `sqlpp_column_blob` + column types/access; Python DB-API binds `float`/`bytes` and returns `float`/`bytes`; Node N-API addon adds `bindReal/bindBlob/columnReal/columnBlob` and wrapper maps JS numbers/Buffers; Go cgo adds `float32/64`, `[]byte`, `*float64`/`*[]byte` Scan.
+- Tests: `sql_tests` adds REAL/BLOB end-to-end test (literals, bindings, ordering, WHERE comparisons/BETWEEN, LIKE false, SUM/AVG/MIN/MAX, explicit indexes/unique duplicate rejection, UPDATE, NULL ordering, dump/restore round-trip); C state example covers bind/column real/blob; Python suite **12 tests**, Node **7 tests**, Go **7 tests**, Blood suite **103 tests**.
+
 Done in M7a-1 (DDL ergonomics + prepared LIKE/LIMIT/OFFSET):
 
 - `CREATE TABLE IF NOT EXISTS`, `CREATE [UNIQUE] INDEX IF NOT EXISTS`, `DROP TABLE/INDEX IF EXISTS` (no-op when already present/missing), and `ALTER TABLE ... RENAME [COLUMN] old TO new` (updates catalog column name; explicit/auto indexes keep ordinals).
@@ -294,7 +302,7 @@ Done in M2 (minimal SQL layer):
 
 Not yet (see Roadmap):
 
-- `RIGHT`/`FULL` joins, `USING`, joins in UPDATE/DELETE, correlated/scalar subqueries, views/CTE/UNION; table-level constraints (UNIQUE(a,b) declarations, CHECK, DEFAULT, FOREIGN KEY); composite leftmost-prefix/range indexes; `ALTER TABLE DROP COLUMN` (RENAME COLUMN and `DROP ... IF EXISTS` are now supported in M7a-1).
+- `RIGHT`/`FULL` joins, `USING`, joins in UPDATE/DELETE, correlated/scalar subqueries, views/CTE/UNION; table-level constraints (UNIQUE(a,b) declarations, CHECK, DEFAULT, FOREIGN KEY); composite leftmost-prefix/range indexes; `ALTER TABLE DROP COLUMN`.
 - Cross-process writers beyond the coarse `<path>-lock` + WAL rescan (shared-memory index + byte-range locks + group commit), or internal thread synchronization; deeper byte-level/model conformance and SimFs IO fault injection.
 - Row-level conflict resolution/merge on hot pages.
 - Incremental checkpointing, WAL recycling beyond full reset, version/WAL GC for active snapshots, crash-injection/model-checked verification.

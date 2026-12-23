@@ -142,6 +142,7 @@ priv struct Token {
     kind: TokKind
     text: str
     num: i64
+    is_real: bool
 }
 
 struct Parser {
@@ -187,18 +188,33 @@ priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
             i += 1
             while i < n && is_word_char(sql.byte(i)) { i += 1 }
             let text: str = sql[start..i].clone()
-            toks.push(Token { kind: .Word, text, num: 0 })
+            toks.push(Token { kind: .Word, text, num: 0, is_real: false })
             continue
         }
-        if is_digit(c) {
+        if is_digit(c) || (c == '.' && i + 1 < n && is_digit(sql.byte(i + 1))) {
             let start = i
             let v: i64 = 0
+            let is_real = false
             while i < n && is_digit(sql.byte(i)) {
                 v = v * 10 + (sql.byte(i) - '0').to_i64()
                 i += 1
             }
+            if i < n && sql.byte(i) == '.' {
+                is_real = true
+                i += 1
+                while i < n && is_digit(sql.byte(i)) { i += 1 }
+            }
+            if i < n && (sql.byte(i) == 'e' || sql.byte(i) == 'E') {
+                let j = i + 1
+                if j < n && (sql.byte(j) == '+' || sql.byte(j) == '-') { j += 1 }
+                if j < n && is_digit(sql.byte(j)) {
+                    is_real = true
+                    i = j
+                    while i < n && is_digit(sql.byte(i)) { i += 1 }
+                }
+            }
             let text: str = sql[start..i].clone()
-            toks.push(Token { kind: .Number, text, num: v })
+            toks.push(Token { kind: .Number, text, num: if is_real { 0 } else { v }, is_real })
             continue
         }
         if c == '\'' {
@@ -224,33 +240,33 @@ priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
             let text: str = try {
                 buf.to_str()?
             } catch { std.Malformed { .. } => fail Error.Sql { msg: "invalid UTF-8 in string" } }
-            toks.push(Token { kind: .Str, text, num: 0 })
+            toks.push(Token { kind: .Str, text, num: 0, is_real: false })
             continue
         }
         if (c == '!' && i + 1 < n && sql.byte(i + 1) == '=') || (c == '<' && i + 1 < n && sql.byte(i + 1) == '>') {
-            toks.push(Token { kind: .Sym, text: "!=", num: 0 })
+            toks.push(Token { kind: .Sym, text: "!=", num: 0, is_real: false })
             i += 2
             continue
         }
         if c == '<' && i + 1 < n && sql.byte(i + 1) == '=' {
-            toks.push(Token { kind: .Sym, text: "<=", num: 0 })
+            toks.push(Token { kind: .Sym, text: "<=", num: 0, is_real: false })
             i += 2
             continue
         }
         if c == '>' && i + 1 < n && sql.byte(i + 1) == '=' {
-            toks.push(Token { kind: .Sym, text: ">=", num: 0 })
+            toks.push(Token { kind: .Sym, text: ">=", num: 0, is_real: false })
             i += 2
             continue
         }
         if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' || c == '<' || c == '>' || c == '-' || c == '.' || c == '?' {
             let text: str = sql[i..i + 1].clone()
-            toks.push(Token { kind: .Sym, text, num: 0 })
+            toks.push(Token { kind: .Sym, text, num: 0, is_real: false })
             i += 1
             continue
         }
         fail Error.Sql { msg: "unexpected character in SQL" }
     }
-    toks.push(Token { kind: .Eof, text: "", num: 0 })
+    toks.push(Token { kind: .Eof, text: "", num: 0, is_real: false })
     toks
 }
 
@@ -317,12 +333,29 @@ priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
         p.pos += 1
         return Value.Param(idx)
     }
+    // BLOB literal: X'hex' (lexed as Word X + adjacent string token)
+    if p.toks[p.pos].kind is .Word && ci_eq(p.toks[p.pos].text, "X") && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].kind is .Str {
+        let hex = p.toks[p.pos + 1].text.clone()
+        p.pos += 2
+        match hex_to_blob(hex) {
+            .Some(b) => return Value.Blob(b),
+            .None => fail Error.Sql { msg: "invalid BLOB literal" },
+        }
+    }
     if p.toks[p.pos].kind is .Str {
         let s: str = p.toks[p.pos].text.clone()
         p.pos += 1
         return Value.Text(s)
     }
     if p.toks[p.pos].kind is .Number {
+        if p.toks[p.pos].is_real {
+            let txt = p.toks[p.pos].text.clone()
+            let f: f64 = try {
+                std.num.parse_f64(txt)?
+            } catch { std.Malformed { .. } => fail Error.Sql { msg: "invalid REAL literal" } }
+            p.pos += 1
+            return Value.Real(f)
+        }
         let v: i64 = p.toks[p.pos].num
         p.pos += 1
         return Value.Int(v)
@@ -334,6 +367,14 @@ priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
     if tok_is_sym(p, "-") {
         p.pos += 1
         if p.toks[p.pos].kind is .Number {
+            if p.toks[p.pos].is_real {
+                let txt = p.toks[p.pos].text.clone()
+                let f: f64 = try {
+                    std.num.parse_f64(txt)?
+                } catch { std.Malformed { .. } => fail Error.Sql { msg: "invalid REAL literal" } }
+                p.pos += 1
+                return Value.Real(- f)
+            }
             let v: i64 = p.toks[p.pos].num
             p.pos += 1
             return Value.Int(- v)
@@ -379,6 +420,8 @@ priv fn bind_value(v: Value, params: Vec<Value>) -> Value {
         .Null => Value.Null,
         .Int(n) => Value.Int(n),
         .Text(t) => Value.Text(t.clone()),
+        .Real(x) => Value.Real(x),
+        .Blob(b) => Value.Blob(b.clone()),
     }
 }
 
@@ -519,6 +562,10 @@ priv fn parse_col_kind(mut p: Parser) -> ColKind fails { Error } {
         .Int
     } else if ci_eq(tname, "TEXT") {
         .Text
+    } else if ci_eq(tname, "REAL") || ci_eq(tname, "DOUBLE") || ci_eq(tname, "FLOAT") {
+        .Real
+    } else if ci_eq(tname, "BLOB") {
+        .Blob
     } else {
         fail Error.Sql { msg: "unsupported column type: $tname" }
     }
@@ -882,7 +929,8 @@ priv fn parse_primary_expr(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails
     }
     if negated { fail Error.Sql { msg: "expected IN, BETWEEN or LIKE after NOT" } }
     let op = parse_cmp_op(mut p)?
-    if p.toks[p.pos].kind is .Word && !tok_is_word(p, "NULL") {
+    let is_blob_lit = p.toks[p.pos].kind is .Word && ci_eq(p.toks[p.pos].text, "X") && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].kind is .Str
+    if p.toks[p.pos].kind is .Word && !tok_is_word(p, "NULL") && !is_blob_lit {
         let right = take_col_ref(mut p)?
         return push_expr(mut nodes, ExprNode.ColCmp { left: col, op, right })
     }

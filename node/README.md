@@ -35,7 +35,7 @@ API:
 
 Limits:
 - Synchronous API (no async worker pool yet); Node event loop blocks during calls.
-- `REAL` (`!Number.isInteger`) and `BLOB` bindings throw `SqlppNotSupportedError` until engine types land.
+- `REAL` maps to JS `number` (floats), `BLOB` maps to Node `Buffer` / `Uint8Array`.
 - `INTEGER` results are JS `Number` (int64 values beyond 2^53 lose precision); use the C ABI or a future BigInt option for exact 64-bit values.
 - Statements are materialized rows on step; finalize statements before closing DB (close auto-finalizes tracked statements).
 - Tests: `SQLPP_LIBRARY=/tmp/libsqlpp.so ./node/build.sh && node --test node/test/sqlpp.test.mjs`.

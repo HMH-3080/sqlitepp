@@ -628,7 +628,7 @@ priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> 
             let bal: i64 = match rows[0][0].clone() {
                 .Int(v) => v,
                 .Null => { db.rollback_tx(move tx); fail Error.Sql { msg: "app benchmark NULL balance" } },
-                .Text(_) => { db.rollback_tx(move tx); fail Error.Sql { msg: "app benchmark bad balance type" } },
+                .Text(_) | .Real(_) | .Blob(_) => { db.rollback_tx(move tx); fail Error.Sql { msg: "app benchmark bad balance type" } },
                 .Param(_) => { db.rollback_tx(move tx); fail Error.Sql { msg: "app benchmark unbound balance" } },
             }
             if bal != done.to_i64() {

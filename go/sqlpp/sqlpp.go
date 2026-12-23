@@ -29,6 +29,12 @@ static int64_t sp_col_name(uint64_t s, uint32_t col, char *out, size_t n) {
 static int64_t sp_col_text(uint64_t s, uint32_t col, char *out, size_t n) {
     return sqlpp_column_text(s, col, (uint8_t *)out, n);
 }
+static int32_t sp_bind_blob(uint64_t s, uint32_t i, const void *p, size_t n) {
+    return sqlpp_bind_blob(s, i, (const uint8_t *)p, n);
+}
+static int64_t sp_col_blob(uint64_t s, uint32_t col, char *out, size_t n) {
+    return sqlpp_column_blob(s, col, (uint8_t *)out, n);
+}
 static int64_t sp_errmsg(uint64_t c, char *out, size_t n) {
     return sqlpp_errmsg(c, (uint8_t *)out, n);
 }
@@ -178,6 +184,27 @@ func readCErr(fn func(buf *C.char, cap C.size_t) C.int64_t) string {
 		C.free(mem)
 		if n == -1 {
 			return ""
+		}
+		cap = int(-n - 2)
+	}
+}
+
+func readCBytes(fn func(buf *C.char, cap C.size_t) C.int64_t) ([]byte, bool) {
+	cap := 64
+	for {
+		mem := C.malloc(C.size_t(cap))
+		if mem == nil {
+			return nil, false
+		}
+		n := fn((*C.char)(mem), C.size_t(cap))
+		if n >= 0 {
+			b := C.GoBytes(mem, C.int(n))
+			C.free(mem)
+			return b, true
+		}
+		C.free(mem)
+		if n == -1 {
+			return nil, false
 		}
 		cap = int(-n - 2)
 	}
@@ -464,10 +491,17 @@ func (s *Stmt) Bind(idx int, value any) error {
 		cs := C.CString(v)
 		rc = int32(C.sp_bind_text(C.uint64_t(s.handle), C.uint32_t(idx), cs, C.size_t(len(v))))
 		C.free(unsafe.Pointer(cs))
-	case float32, float64:
-		return fail(CodeUnsupported, "REAL bindings are not supported yet by Sqlite++")
+	case float32:
+		rc = int32(C.sqlpp_bind_real(C.uint64_t(s.handle), C.uint32_t(idx), C.double(v)))
+	case float64:
+		rc = int32(C.sqlpp_bind_real(C.uint64_t(s.handle), C.uint32_t(idx), C.double(v)))
 	case []byte:
-		return fail(CodeUnsupported, "BLOB bindings are not supported yet by Sqlite++")
+		var ptr unsafe.Pointer
+		if len(v) > 0 {
+			ptr = C.CBytes(v)
+			defer C.free(ptr)
+		}
+		rc = int32(C.sp_bind_blob(C.uint64_t(s.handle), C.uint32_t(idx), ptr, C.size_t(len(v))))
 	default:
 		return fail(CodeMisuse, fmt.Sprintf("unsupported parameter type %T", value))
 	}
@@ -528,10 +562,17 @@ func (s *Stmt) bindLocked(idx int, value any) error {
 		cs := C.CString(v)
 		rc = int32(C.sp_bind_text(C.uint64_t(s.handle), C.uint32_t(idx), cs, C.size_t(len(v))))
 		C.free(unsafe.Pointer(cs))
-	case float32, float64:
-		return fail(CodeUnsupported, "REAL bindings are not supported yet by Sqlite++")
+	case float32:
+		rc = int32(C.sqlpp_bind_real(C.uint64_t(s.handle), C.uint32_t(idx), C.double(v)))
+	case float64:
+		rc = int32(C.sqlpp_bind_real(C.uint64_t(s.handle), C.uint32_t(idx), C.double(v)))
 	case []byte:
-		return fail(CodeUnsupported, "BLOB bindings are not supported yet by Sqlite++")
+		var ptr unsafe.Pointer
+		if len(v) > 0 {
+			ptr = C.CBytes(v)
+			defer C.free(ptr)
+		}
+		rc = int32(C.sp_bind_blob(C.uint64_t(s.handle), C.uint32_t(idx), ptr, C.size_t(len(v))))
 	default:
 		return fail(CodeMisuse, fmt.Sprintf("unsupported parameter type %T", value))
 	}
@@ -585,8 +626,16 @@ func (s *Stmt) readRowLocked() ([]any, error) {
 				return C.sp_col_text(C.uint64_t(s.handle), C.uint32_t(i), buf, cap)
 			})
 			row = append(row, text)
-		case TypeReal, TypeBlob:
-			return nil, fail(CodeUnsupported, "REAL/BLOB columns are not supported yet")
+		case TypeReal:
+			row = append(row, float64(C.sqlpp_column_real(C.uint64_t(s.handle), C.uint32_t(i))))
+		case TypeBlob:
+			b, ok := readCBytes(func(buf *C.char, cap C.size_t) C.int64_t {
+				return C.sp_col_blob(C.uint64_t(s.handle), C.uint32_t(i), buf, cap)
+			})
+			if !ok {
+				return nil, fail(CodeMisuse, "blob access failed")
+			}
+			row = append(row, b)
 		default:
 			return nil, fail(t, s.conn.stmtErr(s))
 		}
@@ -716,6 +765,24 @@ func (r *Rows) Scan(dest ...any) error {
 				*p = s
 			} else {
 				return fail(CodeMisuse, fmt.Sprintf("column %d is not TEXT", i))
+			}
+		case *float64:
+			if v == nil {
+				*p = 0
+			} else if n, ok := v.(int64); ok {
+				*p = float64(n)
+			} else if f, ok := v.(float64); ok {
+				*p = f
+			} else {
+				return fail(CodeMisuse, fmt.Sprintf("column %d is not REAL", i))
+			}
+		case *[]byte:
+			if v == nil {
+				*p = nil
+			} else if b, ok := v.([]byte); ok {
+				*p = b
+			} else {
+				return fail(CodeMisuse, fmt.Sprintf("column %d is not BLOB", i))
 			}
 		case *bool:
 			if v == nil {

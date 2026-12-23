@@ -176,7 +176,12 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
                 if j > 0 { out.push(", ") }
                 out.push(cols[j].name.clone())
                 out.push(" ")
-                if cols[j].kind is .Int { out.push("INTEGER") } else { out.push("TEXT") }
+                match cols[j].kind {
+                    .Int => out.push("INTEGER"),
+                    .Text => out.push("TEXT"),
+                    .Real => out.push("REAL"),
+                    .Blob => out.push("BLOB"),
+                }
                 if catalog.tables[i].pk_col == j { out.push(" PRIMARY KEY") }
                 if cols[j].not_null { out.push(" NOT NULL") }
                 if cols[j].unique { out.push(" UNIQUE") }
@@ -250,6 +255,8 @@ priv fn sql_literal(v: Value) -> str fails { Error } {
             s
         },
         .Text(t) => sql_quote(t)?,
+        .Real(x) => format_real(x),
+        .Blob(b) => blob_to_hex(b.view_of()),
         .Param(_) => "?",
     }
 }
@@ -968,12 +975,14 @@ priv fn column_index(cols: Vec<Column>, name: str) -> u64 fails { Error } {
     fail Error.Sql { msg: "no such column: $name" }
 }
 
-priv fn check_value(v: Value, kind: ColKind) -> bool {
+priv fn coerce_value(v: Value, kind: ColKind, col_name: str) -> Value fails { Error } {
     match v {
-        .Null => true,
-        .Int(_) => kind is .Int,
-        .Text(_) => kind is .Text,
-        .Param(_) => false,
+        .Null => Value.Null,
+        .Int(n) => if kind is .Int { Value.Int(n) } else if kind is .Real { Value.Real(n.to_f64()) } else { fail Error.Sql { msg: "type mismatch for column $col_name" } },
+        .Text(t) => if kind is .Text { Value.Text(t.clone()) } else { fail Error.Sql { msg: "type mismatch for column $col_name" } },
+        .Real(x) => if kind is .Real { Value.Real(x) } else { fail Error.Sql { msg: "type mismatch for column $col_name" } },
+        .Blob(b) => if kind is .Blob { Value.Blob(b.clone()) } else { fail Error.Sql { msg: "type mismatch for column $col_name" } },
+        .Param(_) => fail Error.Sql { msg: "unbound parameter for column $col_name" },
     }
 }
 
@@ -1116,11 +1125,27 @@ priv fn text_prefix_key(s: str) -> u64 {
 /// Secondary index key for one column value: NULLs are not indexed; Int uses
 /// the same order-preserving rowid key transform as the table B-tree; Text
 /// uses `text_prefix_key` (order-preserving buckets, equality + range).
+priv fn real_bits_norm(x: f64) -> u64 {
+    if x == 0.0 { 0 } else { std.f64.to_bits(x) }
+}
+
+priv fn real_hash_key(x: f64) -> u64 {
+    let b = std.bytes.Bytes.zeroed(8)
+    b.put_u64_le(0, real_bits_norm(x))
+    std.hash.xxh64(b.view_of(), 0x9e37_79b9_7f4a_7c15)
+}
+
+priv fn blob_hash_key(bytes: [u8]) -> u64 {
+    std.hash.xxh64(bytes, 0x9e37_79b9_7f4a_7c15)
+}
+
 priv fn index_key_for(v: Value, kind: ColKind) -> Option<u64> {
     match v {
         .Null => .None,
         .Int(n) => if kind is .Int { .Some(btree_key_of_rowid(n)) } else { .None },
         .Text(s) => if kind is .Text { .Some(text_prefix_key(s)) } else { .None },
+        .Real(x) => if kind is .Real { .Some(real_hash_key(x)) } else { .None },
+        .Blob(b) => if kind is .Blob { .Some(blob_hash_key(b.view_of())) } else { .None },
         .Param(_) => .None,
     }
 }
@@ -1139,6 +1164,15 @@ priv fn composite_key_values(vals: Vec<Value>) -> Option<u64> {
                 b.push_byte(2)
                 b.push_u32_le(s.len().to_u32())
                 b.push_str(s)
+            },
+            .Real(x) => {
+                b.push_byte(3)
+                b.push_u64_le(real_bits_norm(x))
+            },
+            .Blob(bytes) => {
+                b.push_byte(4)
+                b.push_u32_le(bytes.len().to_u32())
+                b.push_bytes(bytes.view_of())
             },
             .Param(_) => return .None,
         }
@@ -1218,14 +1252,34 @@ priv fn value_is_null(v: Value) -> bool {
     }
 }
 
+priv fn blobs_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
 priv fn same_col_value(a: Value, b: Value) -> bool {
     match a {
         .Int(x) => match b {
             .Int(y) => x == y,
+            .Real(y) => x.to_f64() == y,
+            _ => false,
+        },
+        .Real(x) => match b {
+            .Real(y) => x == y,
+            .Int(y) => x == y.to_f64(),
             _ => false,
         },
         .Text(x) => match b {
             .Text(y) => x == y,
+            _ => false,
+        },
+        .Blob(x) => match b {
+            .Blob(y) => blobs_equal(x, y),
             _ => false,
         },
         .Null => false,
@@ -1695,8 +1749,7 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
             let k: u64 = 0
             while k < cols.len() {
                 let v = raw_values[k].clone()
-                if !check_value(v, cols[k].kind) { fail Error.Sql { msg: "type mismatch for column ${cols[k].name}" } }
-                row.push(v)
+                row.push(coerce_value(v, cols[k].kind, cols[k].name)?)
                 k += 1
             }
         } else {
@@ -1710,8 +1763,7 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
             while j < raw_values.len() {
                 let pos = pos_map[j]
                 let v = raw_values[j].clone()
-                if !check_value(v, cols[pos].kind) { fail Error.Sql { msg: "type mismatch for column ${cols[pos].name}" } }
-                row[pos] = v
+                row[pos] = coerce_value(v, cols[pos].kind, cols[pos].name)?
                 j += 1
             }
         }
@@ -1731,7 +1783,7 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
                     row[pk_col] = Value.Int(n)
                     key = btree_key_of_rowid(n)
                 },
-                .Text(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
+                .Text(_) | .Real(_) | .Blob(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
                 .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
             }
         } else {
@@ -1831,22 +1883,81 @@ priv fn tri_or(a: Tri, b: Tri) -> Tri {
     }
 }
 
+priv fn apply_cmp_ord(ord: std.Ordering, op: CmpOp) -> bool {
+    match op {
+        .Eq => ord is .Equal,
+        .Ne => !(ord is .Equal),
+        .Lt => ord is .Less,
+        .Le => ord is .Less || ord is .Equal,
+        .Gt => ord is .Greater,
+        .Ge => ord is .Greater || ord is .Equal,
+    }
+}
+
+priv fn cmp_numeric(a: Value, b: Value) -> Option<std.Ordering> {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal }),
+            .Real(y) => {
+                let xf = x.to_f64()
+                .Some(if xf < y { .Less } else if xf > y { .Greater } else { .Equal })
+            },
+            _ => .None,
+        },
+        .Real(x) => match b {
+            .Int(y) => {
+                let yf = y.to_f64()
+                .Some(if x < yf { .Less } else if x > yf { .Greater } else { .Equal })
+            },
+            .Real(y) => .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal }),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn cmp_blob_bytes(a: Vec<u8>, b: Vec<u8>) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn cmp_comparable(a: Value, b: Value) -> Option<std.Ordering> {
+    match a {
+        .Null => .None,
+        .Int(_) => cmp_numeric(a, b),
+        .Real(_) => cmp_numeric(a, b),
+        .Text(x) => match b {
+            .Text(y) => .Some(std.text.cmp(x, y)),
+            _ => .None,
+        },
+        .Blob(x) => match b {
+            .Blob(y) => .Some(cmp_blob_bytes(x, y)),
+            _ => .None,
+        },
+        .Param(_) => .None,
+    }
+}
+
 priv fn pred_tri(cell_val: Value, op: CmpOp, lit: Value) -> Tri {
     match cell_val {
-        .Param(_) => .U,
-        .Null => .U,
-        .Int(n) => match lit {
-            .Int(m) => if cmp_int(n, op, m) { .T } else { .F },
-            .Null => .U,
-            .Text(_) => .F,
-            .Param(_) => .U,
-        },
-        .Text(s) => match lit {
-            .Text(t) => if cmp_text(s, t, op) { .T } else { .F },
-            .Null => .U,
-            .Int(_) => .F,
-            .Param(_) => .U,
-        },
+        .Param(_) => return .U,
+        .Null => return .U,
+        _ => {},
+    }
+    match lit {
+        .Null => return .U,
+        .Param(_) => return .U,
+        _ => {},
+    }
+    match cmp_comparable(cell_val, lit) {
+        .Some(ord) => if apply_cmp_ord(ord, op) { .T } else { .F },
+        .None => .F,
     }
 }
 
@@ -1919,6 +2030,8 @@ priv fn eval_like(cell: Value, pattern: Value, not: bool) -> Tri {
             .Null => .U,
             .Text(s) => if like_match_ci(s, pat) { .T } else { .F },
             .Int(_) => .F,
+            .Real(_) => .F,
+            .Blob(_) => .F,
             .Param(_) => .U,
         },
         _ => .F,
@@ -2082,25 +2195,34 @@ priv fn reverse_ordering(ord: std.Ordering) -> std.Ordering {
     }
 }
 
+priv fn value_type_rank(v: Value) -> u8 {
+    match v {
+        .Null => 0,
+        .Int(_) | .Real(_) => 1,
+        .Text(_) => 2,
+        .Blob(_) => 3,
+        .Param(_) => 4,
+    }
+}
+
 priv fn cmp_value_sql(a: Value, b: Value) -> std.Ordering {
     match a {
-        .Null => match b {
-            .Null => .Equal,
-            _ => .Less,
-        },
-        .Int(x) => match b {
+        .Null => match b { .Null => .Equal, _ => .Less },
+        .Param(_) => match b { .Param(_) => .Equal, _ => .Greater },
+        _ => match b {
             .Null => .Greater,
-            .Int(y) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
-            .Text(_) => .Less,
             .Param(_) => .Less,
+            _ => {
+                match cmp_comparable(a, b) {
+                    .Some(ord) => ord,
+                    .None => {
+                        let ra = value_type_rank(a)
+                        let rb = value_type_rank(b)
+                        if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+                    },
+                }
+            },
         },
-        .Text(x) => match b {
-            .Null => .Greater,
-            .Int(_) => .Greater,
-            .Text(y) => std.text.cmp(x, y),
-            .Param(_) => .Greater,
-        },
-        .Param(_) => .Equal,
     }
 }
 
@@ -2131,19 +2253,9 @@ priv fn where_has_agg(cond: Where) -> bool {
 
 priv fn values_equal(a: Value, b: Value) -> bool {
     match a {
-        .Null => match b {
-            .Null => true,
-            _ => false,
-        },
-        .Int(x) => match b {
-            .Int(y) => x == y,
-            _ => false,
-        },
-        .Text(x) => match b {
-            .Text(y) => x == y,
-            _ => false,
-        },
+        .Null => match b { .Null => true, _ => false },
         .Param(_) => false,
+        _ => same_col_value(a, b),
     }
 }
 
@@ -2242,29 +2354,47 @@ priv fn eval_aggregate(matched: Vec<Vec<Value>>, group: Vec<u64>, func: AggFunc,
         .Count => Value.Int(vals2.len().to_i64()),
         .Sum => {
             if vals2.len() == 0 { return Value.Null }
-            let total: i64 = 0
+            let total_i: i64 = 0
+            let total_f: f64 = 0.0
+            let has_real = false
             let j: u64 = 0
             while j < vals2.len() {
                 match vals2[j] {
-                    .Int(n) => { total = total.wrapping_add(n) },
-                    _ => fail Error.Sql { msg: "SUM requires an INTEGER column" },
+                    .Int(n) => {
+                        total_i = total_i.wrapping_add(n)
+                        total_f = total_f + n.to_f64()
+                    },
+                    .Real(x) => {
+                        has_real = true
+                        total_f = total_f + x
+                    },
+                    _ => fail Error.Sql { msg: "SUM requires a numeric column" },
                 }
                 j += 1
             }
-            Value.Int(total)
+            if has_real { Value.Real(total_f) } else { Value.Int(total_i) }
         },
         .Avg => {
             if vals2.len() == 0 { return Value.Null }
-            let total: i64 = 0
+            let total_i: i64 = 0
+            let total_f: f64 = 0.0
+            let has_real = false
             let j: u64 = 0
             while j < vals2.len() {
                 match vals2[j] {
-                    .Int(n) => { total = total.wrapping_add(n) },
-                    _ => fail Error.Sql { msg: "AVG requires an INTEGER column" },
+                    .Int(n) => {
+                        total_i = total_i.wrapping_add(n)
+                        total_f = total_f + n.to_f64()
+                    },
+                    .Real(x) => {
+                        has_real = true
+                        total_f = total_f + x
+                    },
+                    _ => fail Error.Sql { msg: "AVG requires a numeric column" },
                 }
                 j += 1
             }
-            Value.Int(total / vals2.len().to_i64())
+            if has_real { Value.Real(total_f / vals2.len().to_f64()) } else { Value.Int(total_i / vals2.len().to_i64()) }
         },
         .Min => {
             if vals2.len() == 0 { return Value.Null }
@@ -2446,9 +2576,9 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     let set_vals: Vec<Value> = []
     for a in sets {
         let ci = column_index(cols, a.col)?
-        if !check_value(a.value, cols[ci].kind) { fail Error.Sql { msg: "type mismatch for column ${cols[ci].name}" } }
+        let coerced = coerce_value(a.value, cols[ci].kind, cols[ci].name)?
         set_idx.push(ci)
-        set_vals.push(a.value.clone())
+        set_vals.push(coerced)
     }
     let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(cols, preds)?
@@ -2516,7 +2646,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
             match pkv {
                 .Int(n) => { new_key = btree_key_of_rowid(n) },
                 .Null => { fail Error.Sql { msg: "INTEGER PRIMARY KEY cannot be NULL" } },
-                .Text(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
+                .Text(_) | .Real(_) | .Blob(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
                 .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
             }
         }
@@ -2806,6 +2936,10 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
             if ci_list.len() == 1 {
                 let ci = ci_list[0]
                 let kind = catalog.tables[ti].cols[ci].kind
+                if kind is .Real || kind is .Blob {
+                    ii += 1
+                    continue
+                }
                 let irk = if kind is .Int {
                     key_range(ci, preds, pred_idx)
                 } else {
@@ -2835,6 +2969,17 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
                 // Composite indexes support exact equality on every indexed column.
                 let vals: Vec<Value> = []
                 let usable = true
+                let skip_composite = false
+                let sc: u64 = 0
+                while sc < ci_list.len() {
+                    let kd = catalog.tables[ti].cols[ci_list[sc]].kind
+                    if kd is .Real || kd is .Blob { skip_composite = true; break }
+                    sc += 1
+                }
+                if skip_composite {
+                    ii += 1
+                    continue
+                }
                 let k: u64 = 0
                 while k < ci_list.len() {
                     let ci = ci_list[k]
@@ -2871,7 +3016,7 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
                                         found = true
                                     }
                                 },
-                                .Param(_) => return [],
+                                .Real(_) | .Blob(_) | .Param(_) => return [],
                             }
                         }
                         pi += 1
@@ -3051,6 +3196,8 @@ priv fn infer_col_kind(rows: Vec<Vec<Value>>, j: u64) -> ColKind {
         match rows[i][j] {
             .Text(_) => return .Text,
             .Int(_) => return .Int,
+            .Real(_) => return .Real,
+            .Blob(_) => return .Blob,
             .Null => {},
             .Param(_) => {},
         }
@@ -3352,13 +3499,13 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                     ci = c
                     match call.func {
                         .Sum => {
-                            if !(all_cols[c].kind is .Int) {
-                                fail Error.Sql { msg: "SUM requires an INTEGER column" }
+                            if !(all_cols[c].kind is .Int) && !(all_cols[c].kind is .Real) {
+                                fail Error.Sql { msg: "SUM requires a numeric column" }
                             }
                         },
                         .Avg => {
-                            if !(all_cols[c].kind is .Int) {
-                                fail Error.Sql { msg: "AVG requires an INTEGER column" }
+                            if !(all_cols[c].kind is .Int) && !(all_cols[c].kind is .Real) {
+                                fail Error.Sql { msg: "AVG requires a numeric column" }
                             }
                         },
                         _ => {},
@@ -3385,13 +3532,13 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                     let c = having_col_map[hi].left
                     match call.func {
                         .Sum => {
-                            if !(all_cols[c].kind is .Int) {
-                                fail Error.Sql { msg: "SUM requires an INTEGER column" }
+                            if !(all_cols[c].kind is .Int) && !(all_cols[c].kind is .Real) {
+                                fail Error.Sql { msg: "SUM requires a numeric column" }
                             }
                         },
                         .Avg => {
-                            if !(all_cols[c].kind is .Int) {
-                                fail Error.Sql { msg: "AVG requires an INTEGER column" }
+                            if !(all_cols[c].kind is .Int) && !(all_cols[c].kind is .Real) {
+                                fail Error.Sql { msg: "AVG requires a numeric column" }
                             }
                         },
                         _ => {},

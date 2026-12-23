@@ -86,10 +86,8 @@ class SqlppDBAPITest(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT v FROM t").fetchone(), (None,))
             with self.assertRaises(sqlpp.ProgrammingError):
                 conn.execute("SELECT ? WHERE ? = ?", (1,))
-            with self.assertRaises(sqlpp.NotSupportedError):
-                conn.execute("SELECT v FROM t WHERE v = ?", (1.5,))
-            with self.assertRaises(sqlpp.NotSupportedError):
-                conn.execute("SELECT v FROM t WHERE v = ?", (b"blob",))
+            with self.assertRaises(sqlpp.InterfaceError):
+                conn.execute("SELECT v FROM t WHERE v = ?", (object(),))
 
     def test_sql_and_integrity_errors(self):
         with sqlpp.connect(self.db) as conn:
@@ -122,6 +120,24 @@ class SqlppDBAPITest(unittest.TestCase):
         finally:
             conn.close()
 
+
+    def test_real_and_blob_roundtrip_parameters(self):
+        with sqlpp.connect(self.db) as conn:
+            conn.execute("CREATE TABLE rb (id INTEGER PRIMARY KEY, price REAL, data BLOB)")
+            conn.execute("INSERT INTO rb VALUES (?, ?, ?)", (1, 1.5, b"\x00\xffhi"))
+            conn.execute("INSERT INTO rb VALUES (?, ?, ?)", (2, 2, b""))  # int coerced to REAL
+            conn.execute("INSERT INTO rb VALUES (?, ?, ?)", (3, -0.25, None))
+            cur = conn.execute("SELECT id, price, data FROM rb ORDER BY id")
+            self.assertEqual(cur.fetchall(), [
+                (1, 1.5, b"\x00\xffhi"),
+                (2, 2.0, b""),
+                (3, -0.25, None),
+            ])
+            cur = conn.execute("SELECT id FROM rb WHERE price > ? ORDER BY id", (0.0,))
+            self.assertEqual(cur.fetchall(), [(1,), (2,)])
+            conn.execute("UPDATE rb SET price = ?, data = ? WHERE id = ?", (3.75, b"\x01\x02", 2))
+            cur = conn.execute("SELECT price, data FROM rb WHERE id = ?", (2,))
+            self.assertEqual(cur.fetchone(), (3.75, b"\x01\x02"))
 
     def test_checkpoint_during_concurrent_commits_keeps_database_valid(self):
         # Regression: a commit that staged lane pages before another connection

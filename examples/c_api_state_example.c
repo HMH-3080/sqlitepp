@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
     CHECK(sqlpp_step(st) == SQLPP_DONE);
     CHECK(sqlpp_reset(st) == SQLPP_OK);
     CHECK(sqlpp_bind_i64(st, 3, 99) == SQLPP_RANGE);
-    CHECK(sqlpp_bind_real(st, 1, 1.5) == SQLPP_UNSUPPORTED);
+    CHECK(sqlpp_bind_real(st, 1, 1.5) == SQLPP_OK);
     CHECK(sqlpp_stmt_close(st) == SQLPP_OK);
 
     CHECK(sqlpp_begin(conn) == SQLPP_OK);
@@ -95,6 +95,29 @@ int main(int argc, char **argv) {
     char msg[256];
     CHECK(copy_msg(sqlpp_errmsg(conn, (unsigned char *)msg, sizeof(msg)), (const unsigned char *)msg, msg, sizeof(msg)) >= 0);
     CHECK(sqlpp_stmt_errmsg(st, (unsigned char *)msg, sizeof(msg)) < 0);
+
+    /* REAL + BLOB bindings/columns. */
+    const char *rb = "CREATE TABLE rb (id INTEGER PRIMARY KEY, price REAL, data BLOB)";
+    CHECK(sqlpp_exec(conn, (const uint8_t *)rb, strlen(rb)) == SQLPP_OK);
+    const char *ip = "INSERT INTO rb VALUES (?, ?, ?)";
+    CHECK(sqlpp_prepare(conn, (const uint8_t *)ip, strlen(ip), &st) == SQLPP_OK);
+    CHECK(sqlpp_bind_i64(st, 1, 1) == SQLPP_OK);
+    CHECK(sqlpp_bind_real(st, 2, 1.5) == SQLPP_OK);
+    const uint8_t blob_in[3] = {0x00, 0xff, 0x10};
+    CHECK(sqlpp_bind_blob(st, 3, blob_in, 3) == SQLPP_OK);
+    CHECK(sqlpp_step(st) == SQLPP_DONE);
+    CHECK(sqlpp_stmt_close(st) == SQLPP_OK);
+    const char *sb = "SELECT price, data FROM rb WHERE id = 1";
+    CHECK(sqlpp_prepare(conn, (const uint8_t *)sb, strlen(sb), &st) == SQLPP_OK);
+    CHECK(sqlpp_step(st) == SQLPP_ROW);
+    CHECK(sqlpp_column_type(st, 0) == SQLPP_REAL);
+    CHECK(sqlpp_column_real(st, 0) == 1.5);
+    CHECK(sqlpp_column_type(st, 1) == SQLPP_BLOB);
+    unsigned char bbuf[3];
+    CHECK(sqlpp_column_blob(st, 1, bbuf, sizeof(bbuf)) == 3);
+    CHECK(bbuf[0] == 0x00 && bbuf[1] == 0xff && bbuf[2] == 0x10);
+    CHECK(sqlpp_step(st) == SQLPP_DONE);
+    CHECK(sqlpp_stmt_close(st) == SQLPP_OK);
 
     CHECK(sqlpp_set_lane_quota(conn, 64 * 1024) == SQLPP_OK);
     CHECK(sqlpp_lane_bytes(conn) > 0);

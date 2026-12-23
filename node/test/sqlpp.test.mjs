@@ -106,10 +106,30 @@ test('errors and unsupported bindings', () => {
     assert.throws(() => db.run('INSERT INTO u VALUES (?, ?)', [1, 'b@x']), sqlpp.SqlppIntegrityError);
     assert.throws(() => db.run('INSERT INTO u VALUES (?, ?)', [2, 'a@x']), sqlpp.SqlppIntegrityError);
     assert.throws(() => db.run('SELECT id FROM u WHERE id = ?', []), /expected 1 parameters/);
-    assert.throws(() => db.run('SELECT id FROM u WHERE id = ?', [1.5]), sqlpp.SqlppNotSupportedError);
-    assert.throws(() => db.run('SELECT id FROM u WHERE id = ?', [Buffer.from('x')]), sqlpp.SqlppNotSupportedError);
+    assert.throws(() => db.run('SELECT id FROM u WHERE id = ?', [{bad: true}]), sqlpp.SqlppInterfaceError);
     db.close();
     assert.throws(() => db.query('SELECT 1'), sqlpp.SqlppProgrammingError);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('REAL and BLOB bindings and results', () => {
+  const dir = tmpDir();
+  const dbPath = path.join(dir, 'main.db');
+  try {
+    const db = sqlpp.connect(dbPath);
+    db.exec('CREATE TABLE rb (id INTEGER PRIMARY KEY, price REAL, data BLOB)');
+    db.run('INSERT INTO rb VALUES (?, ?, ?)', [1, 1.5, Buffer.from([0, 255, 104, 105])]);
+    db.run('INSERT INTO rb VALUES (?, ?, ?)', [2, 2, Buffer.alloc(0)]);
+    assert.equal(db.get('SELECT price FROM rb WHERE id = ?', [1]).price, 1.5);
+    const blob = db.get('SELECT data FROM rb WHERE id = ?', [1]).data;
+    assert.ok(Buffer.isBuffer(blob));
+    assert.deepEqual([...blob], [0, 255, 104, 105]);
+    assert.equal(db.get('SELECT price FROM rb WHERE id = ?', [2]).price, 2.0);
+    assert.deepEqual([...db.get('SELECT data FROM rb WHERE id = ?', [2]).data], []);
+    assert.deepEqual(db.all('SELECT id FROM rb WHERE price > ? ORDER BY id', [0.5]), [{ id: 1 }, { id: 2 }]);
+    db.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

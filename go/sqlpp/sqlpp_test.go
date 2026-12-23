@@ -172,16 +172,8 @@ func TestErrorsAndTypes(t *testing.T) {
 	if !errors.As(err, &ee) || ee.Code != CodeSQL || ee.Message == "" {
 		t.Fatalf("typed error: %v", err)
 	}
-	if _, err = c.Run("SELECT id FROM u WHERE id = ?", 1.5); ErrorCode(err) != CodeUnsupported {
-		t.Fatalf("float err=%v code=%d", err, ErrorCode(err))
-	}
-	if _, err = c.Run("SELECT id FROM u WHERE id = ?", []byte("x")); ErrorCode(err) != CodeUnsupported {
-		t.Fatalf("blob err=%v code=%d", err, ErrorCode(err))
-	}
-	var bad *Error
-	_, err = c.Run("SELECT id FROM u WHERE id = ?", 1.5)
-	if !errors.As(err, &bad) || bad.Code != CodeUnsupported {
-		t.Fatalf("bad pointer: %v", err)
+	if _, err = c.Run("SELECT id FROM u WHERE id = ?", struct{}{}); ErrorCode(err) != CodeMisuse {
+		t.Fatalf("unsupported type err=%v code=%d", err, ErrorCode(err))
 	}
 	s, err := c.Prepare("SELECT id FROM u WHERE id = ?")
 	if err != nil {
@@ -191,6 +183,66 @@ func TestErrorsAndTypes(t *testing.T) {
 		t.Fatal("expected parameter count error")
 	}
 	_ = s.Close()
+}
+
+func TestRealAndBlob(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE rb (id INTEGER PRIMARY KEY, price REAL, data BLOB)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Run("INSERT INTO rb VALUES (?, ?, ?)", 1, 1.5, []byte{0, 255, 'h', 'i'}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Run("INSERT INTO rb VALUES (?, ?, ?)", 2, 2, []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c.Query("SELECT id, price, data FROM rb ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	var price float64
+	var data []byte
+	if !rows.Next() {
+		t.Fatal("missing row 1")
+	}
+	if err := rows.Scan(&id, &price, &data); err != nil {
+		t.Fatal(err)
+	}
+	if id != 1 || price != 1.5 || len(data) != 4 || data[0] != 0 || data[1] != 255 || data[2] != 'h' || data[3] != 'i' {
+		t.Fatalf("row1=%d,%v,%v", id, price, data)
+	}
+	if !rows.Next() {
+		t.Fatal("missing row 2")
+	}
+	if err := rows.Scan(&id, &price, &data); err != nil {
+		t.Fatal(err)
+	}
+	if id != 2 || price != 2.0 || len(data) != 0 {
+		t.Fatalf("row2=%d,%v,%v", id, price, data)
+	}
+	if rows.Next() {
+		t.Fatal("unexpected extra row")
+	}
+	rows2, err := c.Query("SELECT id FROM rb WHERE price > ? ORDER BY id", 0.5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows2.Close()
+	var got []int64
+	for rows2.Next() {
+		var rid int64
+		if err := rows2.Scan(&rid); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, rid)
+	}
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("got=%v", got)
+	}
 }
 
 func TestCheckpointBackupLaneQuota(t *testing.T) {

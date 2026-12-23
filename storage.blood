@@ -24,6 +24,8 @@ priv const FREE_HEADER: u64 = 16
 pub enum ColKind {
     Int
     Text
+    Real
+    Blob
 }
 
 /// A SQL value: NULL, a 64-bit integer, or a UTF-8 text string.
@@ -31,13 +33,70 @@ pub enum Value {
     Null
     Int(i64)
     Text(str)
+    Real(f64)
+    Blob(Vec<u8>)
     /// Internal parser marker for a `?` bind placeholder. It never reaches
     /// storage/execution: `Prepared.bind` replaces every marker with a bound
     /// `Null`/`Int`/`Text` value before a statement runs.
     Param(u64)
 }
 
-/// Text form used by the CLI: NULL, decimal integer, or the raw string.
+/// Formats an f64 as a parseable REAL literal (always contains a decimal point
+/// or exponent so SQL dump/restore does not lose the REAL type).
+pub fn format_real(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        s.push(".0")
+    }
+    s
+}
+
+/// Hex string (uppercase) for BLOB literals/rendering.
+pub fn blob_to_hex(bytes: [u8]) -> str {
+    let out: str = "X'"
+    let digits = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let hi: u64 = (b >> 4).to_u64()
+        let lo: u64 = (b & 0x0f).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+        i += 1
+    }
+    out.push("'")
+    out
+}
+
+/// Decodes hex digits (no prefix) into bytes; returns .None on odd/non-hex input.
+pub fn hex_to_blob(hex: str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < hex.len() {
+        let hi = hex_nibble(hex.byte(i))
+        let lo = hex_nibble(hex.byte(i + 1))
+        match hi {
+            .Some(h) => match lo {
+                .Some(l) => out.push ((h << 4) | l),
+                .None => return .None,
+            },
+            .None => return .None,
+        }
+        i += 2
+    }
+    .Some(out)
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
+/// Text form used by the CLI: NULL, integer, REAL, blob hex literal, or string.
 pub fn Value.render(v: Value) -> str {
     match v {
         .Null => "NULL",
@@ -47,6 +106,8 @@ pub fn Value.render(v: Value) -> str {
             s
         },
         .Text(t) => t.clone(),
+        .Real(x) => format_real(x),
+        .Blob(b) => blob_to_hex(b.view_of()),
         .Param(_) => "?",
     }
 }
@@ -152,6 +213,15 @@ pub fn encode_row(values: Vec<Value>) -> std.bytes.Bytes {
                 out.push_u32_le(text.len().to_u32())
                 out.push_str(text)
             },
+            .Real(x) => {
+                out.push_byte(3)
+                out.push_u64_le(std.f64.to_bits(x))
+            },
+            .Blob(b) => {
+                out.push_byte(4)
+                out.push_u32_le(b.len().to_u32())
+                out.push_bytes(b.view_of())
+            },
             .Param(_) => out.push_byte(0),
         }
     }
@@ -181,6 +251,24 @@ pub fn decode_row(cell: std.bytes.Bytes) -> Vec<Value> fails { Error } {
                 std.bytes.to_str(cell.view_range(pos, pos + len))?
             } catch { std.Malformed { .. } => fail Error.Corrupt }
             out.push(Value.Text(txt))
+            pos += len
+        } else if tag == 3 {
+            if pos + 8 > n { fail Error.Corrupt }
+            let raw = b_u64(cell, pos)
+            pos += 8
+            out.push(Value.Real(std.f64.from_bits(raw)))
+        } else if tag == 4 {
+            if pos + 4 > n { fail Error.Corrupt }
+            let len = b_u32(cell, pos).to_u64()
+            pos += 4
+            if pos + len > n { fail Error.Corrupt }
+            let bytes: Vec<u8> = []
+            let j: u64 = 0
+            while j < len {
+                bytes.push_byte(cell.byte(pos + j))
+                j += 1
+            }
+            out.push(Value.Blob(bytes))
             pos += len
         } else {
             fail Error.Corrupt
@@ -263,7 +351,12 @@ pub fn page_cell(p: std.bytes.Bytes, index: u64) -> std.bytes.Bytes fails { Erro
 // ---------------------------------------------------------------------------
 
 priv fn kind_byte(kind: ColKind) -> u8 {
-    if kind is .Int { 1 } else { 2 }
+    match kind {
+        .Int => 1,
+        .Text => 2,
+        .Real => 3,
+        .Blob => 4,
+    }
 }
 
 /// Serializes the catalog (CAT6: magic, table count, freelist head, tables with
@@ -370,6 +463,10 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
                 .Int
             } else if kb == 2 {
                 .Text
+            } else if kb == 3 {
+                .Real
+            } else if kb == 4 {
+                .Blob
             } else {
                 fail Error.Corrupt
             }
