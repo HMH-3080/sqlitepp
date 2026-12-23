@@ -173,3 +173,33 @@ test "profile worker reports begin/exec/commit stats on a shared DB" {
         assert line.contains("2 0 2 ")
     }
 }
+
+test "heavy worker reports batch update stats and writes rows on a shared DB" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-heavy-worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "heavy.db")?
+        let db = Db.open_shared(path)?
+        let setup: Result<(), Error> = try {
+            let _ = db.exec("CREATE TABLE bench_hd_w1 (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)")?
+            let _ = db.exec("INSERT INTO bench_hd_w1 VALUES (1, 0), (2, 0)")?
+            .Ok(())
+        } catch { err => .Err(err) }
+        Db.close(move db)
+        match setup { .Ok(_) => {}, .Err(err) => fail err }
+
+        let line = heavy_worker_main(path, "batch_tables", 0, 2, 2)?
+        assert line.contains("2 0 2 ")
+        let check = Db.open_shared(path)?
+        let rows = check.exec("SELECT val FROM bench_hd_w1 ORDER BY id")?
+        Db.close(move check)
+        match rows {
+            .Rows { columns: _, rows: vals } => {
+                assert vals.len() == 2
+                assert cache_is_int(vals[0][0], 2)
+                assert cache_is_int(vals[1][0], 2)
+            },
+            .Changed { .. } => assert false,
+        }
+    }
+}

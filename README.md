@@ -71,7 +71,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `sql.blood` | Lexer, parser, `Prepared`/`?` binding and AST for the SQL subset (WHERE expression tree, ORDER BY/LIMIT) |
 | `db.blood` | `Db`, `SqlTx`, `exec_prepared`, execution, WHERE tri-state evaluator, sorting/limit, auto-commit retry, scripts, TSV formatting |
 | `main.blood` | CLI entry (`sqlpp.main`): SQL argument/script mode, interactive REPL with dot commands, `--bench`, TSV rows |
-| `bench.blood` | Single-process benchmark (`benchmark_report`, `run_benchmark`), cross-process multi-writer benchmark (`multiwriter_report`, `bench_worker_main`), `--bench-scaling` sweep (`scaling_report`, `mw_run_phase`) and realistic app benchmark (`app_benchmark_report`, `app_worker_main`) |
+| `bench.blood` | Single-process benchmark (`benchmark_report`, `run_benchmark`), multi-writer benchmark (`multiwriter_report`, `bench_worker_main`), `--bench-scaling` sweep (`scaling_report`, `mw_run_phase`), realistic app (`app_benchmark_report`, `app_worker_main`), commit profiler (`profile_report`) and heavy batched writes (`heavy_report`, `heavy_worker_main`) |
 | `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery, explicit page-count shrink |
 | `storage_tests.blood` | Row/page/catalog/free-page codecs |
 | `btree_tests.blood` | B+tree ordering, lookups, duplicates, splits, overflow chains, delete/merge, freelist reuse, bulk build, persistence |
@@ -80,8 +80,8 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `cli_tests.blood` | Dot commands: tables/schema/dump SQL, binary backup and SQL/binary restore, checkpoints, transaction guards |
 | `crash_tests.blood` | MemFs crash injection: WAL append truncation phases, partial checkpoint, stale WAL tail, torn header, main checksum sidecar corruption/torn-sidecar handling |
 | `model_tests.blood` | `pkg/verify` model of optimistic commits/snapshots/checkpoint with mutant proofs |
-| `cache_tests.blood` | WriteTx page cache hits/dirty/eviction tests, small benchmark report test, multiwriter worker loop test, app worker balance/stat test |
-| `examples/` | `demo.sql`, `repl_demo.txt`, `compare_sqlite3.py` short-tx SQLite3 harness, `compare_real_app.py` realistic RMW SQLite3 harness, first experiment README |
+| `cache_tests.blood` | WriteTx page cache hits/dirty/eviction tests, small benchmark report test, multiwriter/profile/app/heavy worker tests |
+| `examples/` | `demo.sql`, `repl_demo.txt`, `compare_sqlite3.py` short-tx harness, `compare_real_app.py` realistic RMW harness, `compare_heavy.py` heavy batched-write harness, first experiment README |
 | `fault_tests.blood` | SimFs fault injection: directory fsync crash seeds, EIO commit/checkpoint sweeps, ENOSPC/short writes, subsector-tear failed-sync seeds, EINTR retry mask, read/meta fault sweeps, poisoned-handle recovery |
 
 ## CLI
@@ -113,6 +113,7 @@ Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): p
 | `--bench-scaling` | run the `disjoint` phase at 1/2/4/8/16 workers (TXNS default 500) and print throughput + speedup vs 1 worker |
 | `--bench-app` | realistic per-worker read-modify-write app test: each process owns a row, SELECT → think_us sleep → UPDATE → COMMIT with exact lost-update verification |
 | `--bench-profile` | time begin_tx / exec_prepared / commit_tx per transaction on the disjoint workload (WORKERS default 16, TXNS default 200) |
+| `--bench-heavy` | heavy batched writes (B rows/tx; WORKERS default 16, TXNS default 300, BATCH default 32) for disjoint table updates, shared-range updates and inserts |
 
 `--help` prints usage and the dot-command summary.
 
@@ -124,6 +125,8 @@ Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): p
 ./sqlpp --bench-scaling 300        # 1/2/4/8/16-worker disjoint scaling sweep
 ./sqlpp --bench-app 8 50 2000      # realistic RMW app test (think time inside tx)
 ./sqlpp --bench-profile 16 300    # begin/exec/commit breakdown per transaction
+./sqlpp --bench-heavy 16 300 32    # heavy batched writes (32 rows per tx)
+python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```

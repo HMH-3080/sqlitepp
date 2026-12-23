@@ -960,3 +960,233 @@ pub fn profile_report(path: str, workers_input: u64, txns_input: u64) -> str nee
     out.push("%)\n")
     out
 }
+
+// ---------------------------------------------------------------------------
+// Heavy write benchmark (`--bench-heavy`): B-row transactions across
+// multi-page updates on disjoint tables / shared ranges and B-row inserts.
+// ---------------------------------------------------------------------------
+
+priv fn heavy_expect_affected(res: ExecResult, want: u64) fails { Error } {
+    match res {
+        .Changed { affected } => {
+            if affected != want {
+                fail Error.Sql { msg: "heavy benchmark update affected ${affected}, wanted ${want}" }
+            }
+        },
+        .Rows { .. } => fail Error.Sql { msg: "heavy benchmark expected write result" },
+    }
+}
+
+priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) needs { std.sys.Fs } fails { Error } {
+    let _ = txns
+    let db = Db.open(path)?
+    let res: Result<(), Error> = try {
+        if mode == "batch_tables" {
+            let w: u64 = 1
+            while w <= workers {
+                let ddl: str = "CREATE TABLE bench_hd_w${w} (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)"
+                let _ = db.exec(ddl)?
+                w += 1
+            }
+            let tx = db.begin_tx(.Snapshot)?
+            w = 1
+            while w <= workers {
+                let i: u64 = 1
+                while i <= batch {
+                    let sql: str = "INSERT INTO bench_hd_w${w} VALUES (${i}, 0)"
+                    heavy_expect_affected(tx.exec(db, sql)?, 1)?
+                    i += 1
+                }
+                w += 1
+            }
+            match db.commit_tx(move tx)? {
+                .Committed { .. } => {},
+                .Conflict => fail Error.Sql { msg: "heavy setup conflict" },
+            }
+        } else if mode == "batch_shared" {
+            let _ = db.exec("CREATE TABLE bench_hd_shared (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)")?
+            let tx = db.begin_tx(.Snapshot)?
+            let total: u64 = workers * batch
+            let i: u64 = 1
+            while i <= total {
+                let sql: str = "INSERT INTO bench_hd_shared VALUES (${i}, 0)"
+                heavy_expect_affected(tx.exec(db, sql)?, 1)?
+                i += 1
+            }
+            match db.commit_tx(move tx)? {
+                .Committed { .. } => {},
+                .Conflict => fail Error.Sql { msg: "heavy setup conflict" },
+            }
+        } else {
+            let w: u64 = 1
+            while w <= workers {
+                let ddl: str = "CREATE TABLE bench_hi_w${w} (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)"
+                let _ = db.exec(ddl)?
+                w += 1
+            }
+        }
+        .Ok(())
+    } catch { err => .Err(err) }
+    Db.close(move db)
+    match res { .Ok(_) => {}, .Err(err) => fail err }
+}
+
+priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let t0 = bench_now()
+    let conflicts: u64 = 0
+    let attempts: u64 = 0
+    let done: u64 = 0
+    let wid: u64 = worker_id + 1
+    let prepared: Prepared = if mode == "batch_tables" {
+        prepare_sql("UPDATE bench_hd_w${wid} SET val = ?")?
+    } else if mode == "batch_shared" {
+        prepare_sql("UPDATE bench_hd_shared SET val = ? WHERE id >= ? AND id <= ?")?
+    } else {
+        prepare_sql("INSERT INTO bench_hi_w${wid} VALUES (?, ?)")?
+    }
+    while done < txns {
+        let tx_index: u64 = done + 1
+        attempts += 1
+        let tx = db.begin_tx(.Snapshot)?
+        if mode == "batch_tables" {
+            let out: Result<ExecResult, Error> = try {
+                .Ok(tx.exec_prepared(db, prepared, [Value.Int(tx_index.to_i64())])?)
+            } catch { err => .Err(err) }
+            let r = match out {
+                .Ok(r) => r,
+                .Err(err) => { db.rollback_tx(move tx); fail err },
+            }
+            heavy_expect_affected(r, batch)?
+        } else if mode == "batch_shared" {
+            let start_id: u64 = worker_id * batch + 1
+            let end_id: u64 = start_id + batch - 1
+            let out: Result<ExecResult, Error> = try {
+                .Ok(tx.exec_prepared(db, prepared, [
+                    Value.Int(tx_index.to_i64()),
+                    Value.Int(start_id.to_i64()),
+                    Value.Int(end_id.to_i64()),
+                ])?)
+            } catch { err => .Err(err) }
+            let r = match out {
+                .Ok(r) => r,
+                .Err(err) => { db.rollback_tx(move tx); fail err },
+            }
+            heavy_expect_affected(r, batch)?
+        } else {
+            let k: u64 = 1
+            while k <= batch {
+                let id: u64 = (tx_index - 1) * batch + k
+                let out: Result<ExecResult, Error> = try {
+                    .Ok(tx.exec_prepared(db, prepared, [Value.Int(id.to_i64()), Value.Int(tx_index.to_i64())])?)
+                } catch { err => .Err(err) }
+                let r = match out {
+                    .Ok(r) => r,
+                    .Err(err) => { db.rollback_tx(move tx); fail err },
+                }
+                heavy_expect_affected(r, 1)?
+                k += 1
+            }
+        }
+        match db.commit_tx(move tx)? {
+            .Committed { .. } => { done += 1 },
+            .Conflict => { conflicts += 1 },
+        }
+    }
+    let t1 = bench_now()
+    "${txns} ${conflicts} ${attempts} ${t1 - t0}\n"
+}
+
+pub fn heavy_worker_main(path: str, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = Db.open_shared(path)?
+    let res: Result<str, Error> = try {
+        .Ok(heavy_worker_run(mut db, mode, worker_id, txns, batch)?)
+    } catch { err => .Err(err) }
+    Db.close(move db)
+    match res { .Ok(line) => line, .Err(err) => fail err }
+}
+
+pub fn heavy_report(base_path: str, workers_input: u64, txns_input: u64, batch_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let workers: u64 = if workers_input < 1 { 1 } else if workers_input > 16 { 16 } else { workers_input }
+    let txns: u64 = if txns_input < 1 { 1 } else { txns_input }
+    let batch: u64 = if batch_input < 1 { 1 } else { batch_input }
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    let out: str = ""
+    let modes: Vec<str> = ["batch_tables", "batch_shared", "batch_insert"]
+    for mode in modes {
+        let path: str = "${base_path}.${mode}"
+        mw_cleanup_db(path)?
+        heavy_setup(path, mode, workers, txns, batch)?
+        let cmds: Vec<std.sys.Command> = Vec.new()
+        let w: u64 = 0
+        while w < workers {
+            let cmd: std.sys.Command = std.sys.command(exe)
+            std.sys.arg(mut cmd, "--bench-heavy-worker")
+            std.sys.arg(mut cmd, path)
+            std.sys.arg(mut cmd, mode)
+            std.sys.arg(mut cmd, "${w}")
+            std.sys.arg(mut cmd, "${txns}")
+            std.sys.arg(mut cmd, "${batch}")
+            cmds.push(move cmd)
+            w += 1
+        }
+        let t0 = bench_now()
+        let batch_res: Option<Vec<std.sys.Output>> = try {
+            .Some(std.sys.run_batch(cmds, workers)?)
+        } catch { std.sys.IoError { .. } => .None }
+        let outputs = match batch_res { .Some(v) => v, .None => fail Error.Io }
+        let t1 = bench_now()
+        let committed: u64 = 0
+        let conflicts: u64 = 0
+        let attempts: u64 = 0
+        let vi: u64 = 0
+        while vi < outputs.len() {
+            let outv = outputs[vi]
+            match outv.status {
+                std.sys.Exit.Code { code } => {
+                    if code != 0 {
+                        if outv.stderr.len() > 0 { fail Error.Sql { msg: outv.stderr.clone() } }
+                        fail Error.Sql { msg: "bench-heavy worker failed" }
+                    }
+                },
+                _ => fail Error.Io,
+            }
+            match mw_parse_stats(outv.stdout) {
+                .Some(st) => {
+                    committed += st.committed
+                    conflicts += st.conflicts
+                    attempts += st.attempts
+                },
+                .None => fail Error.Sql { msg: "invalid bench-heavy worker stats" },
+            }
+            vi += 1
+        }
+        let elapsed = t1 - t0
+        let rate = if elapsed == 0 { 0 } else { committed * 1_000_000_000 / elapsed }
+        let row_writes: u64 = committed * batch
+        let rows_rate = if elapsed == 0 { 0 } else { row_writes * 1_000_000_000 / elapsed }
+        out.push("heavy_")
+        out.push(mode)
+        out.push(": ")
+        std.text.push_u64(mut out, committed)
+        out.push(" tx committed by ")
+        std.text.push_u64(mut out, workers)
+        out.push(" workers (")
+        std.text.push_u64(mut out, txns)
+        out.push(" tx/worker x ")
+        std.text.push_u64(mut out, batch)
+        out.push(" rows), conflicts=")
+        std.text.push_u64(mut out, conflicts)
+        out.push(" attempts=")
+        std.text.push_u64(mut out, attempts)
+        out.push(" in ")
+        std.text.push_u64(mut out, elapsed / 1000)
+        out.push(" us (")
+        std.text.push_u64(mut out, rate)
+        out.push(" tx/s, ")
+        std.text.push_u64(mut out, rows_rate)
+        out.push(" row-writes/s)\n")
+    }
+    out
+}

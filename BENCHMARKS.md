@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **80 tests passing**. All benchmark databases are temporary and
+findings**, **81 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -30,6 +30,10 @@ removed before/after phases.
 ```sh
 # Single-process built-in workload (400 rows, 10 stages)
 /tmp/sqlpp --bench
+
+# Heavy batched write benchmark (16 workers x 300 tx x 32 rows per tx)
+/tmp/sqlpp --bench-heavy 16 300 32
+python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
 
 # Cross-process optimistic multi-writer benchmark:
 #   sqlpp --bench-writers [WORKERS] [TXNS]
@@ -44,6 +48,8 @@ removed before/after phases.
 /tmp/sqlpp --bench-app 8 50 2000
 /tmp/sqlpp --bench-profile 1 500
 /tmp/sqlpp --bench-profile 16 300
+/tmp/sqlpp --bench-heavy 16 300 32
+python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 
 # Compare the same short multi-writer phases against SQLite3 WAL
@@ -347,7 +353,57 @@ sample; SQLite3 `BEGIN IMMEDIATE` best practice vs optimistic snapshot
 transaction; row count per worker=1 with shared leaf; forked Python startup vs
 CLI exec; not measuring RSS or disk I/O.
 
-## 6. Shared commit-path profiling (`--bench-profile`)
+## 6. Heavy batched write test (`--bench-heavy` / `examples/compare_heavy.py`)
+
+This second stress workload writes `B` rows per explicit transaction with
+`W` worker processes and `T` transactions per worker (default `16 × 300 × 32` =
+153,600 row-writes per phase). Three phases:
+
+- `batch_tables`: each worker owns `bench_hd_w{w}` with `B` rows and runs
+  `UPDATE ... SET val = ?` (all `B` rows, multiple leaves) per tx.
+- `batch_shared`: one `bench_hd_shared` table; each worker updates its own
+  `B`-row range (`WHERE id >= ? AND id <= ?`) per tx.
+- `batch_insert`: each worker inserts `B` new rows into its own
+  `bench_hi_w{w}` table per tx (one prepared INSERT per row inside one tx).
+
+`examples/compare_heavy.py` runs the same phases against SQLite3 WAL
+(`synchronous=FULL`, `wal_autocheckpoint=0`, `busy_timeout=0`, retry on
+`SQLITE_BUSY`, forked workers). `--bench-heavy` also runs the Sqlite++ side
+alone.
+
+### Observed `16 workers × 300 tx × 32 rows` (fresh run)
+
+```text
+heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 185873 us (25824 tx/s, 826369 row-writes/s)
+heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 359054 us (13368 tx/s, 427790 row-writes/s)
+heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=21812 attempts=26612 in 2896385 us (1657 tx/s, 53031 row-writes/s)
+sqlite3_heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=70170 attempts=74970 in 174985 us (27430 tx/s, 877789 row-writes/s)
+sqlite3_heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=97876 attempts=102676 in 205554 us (23351 tx/s, 747245 row-writes/s)
+sqlite3_heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=287329 attempts=292129 in 498180 us (9635 tx/s, 308321 row-writes/s)
+```
+
+| Phase | Sqlite++ tx/s | SQLite3 tx/s | Ratio | Sqlite++ row-writes/s | SQLite3 row-writes/s | Sqlite++ conflicts | SQLite3 busy |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| batch_tables | 25,824 | 27,430 | **0.94×** | 826,369 | 877,789 | 0 | 70,170 |
+| batch_shared | 13,368 | 23,351 | **0.57×** | 427,790 | 747,245 | 0 | 97,876 |
+| batch_insert | 1,657 | 9,635 | **0.17×** | 53,031 | 308,321 | 21,812 | 287,329 |
+
+Reading:
+- Multi-page updates on disjoint tables are near parity (0.94×) with much
+  higher absolute row-write throughput (~0.8M row-writes/s on tmpfs).
+- Shared-table batch updates lose ~0.57×: every transaction touches multiple
+  leaves, and Sqlite++ SQL UPDATE executes per-row in-place puts + preflight/
+  leaf merge validation while SQLite3 updates the range in C under one writer
+  lock (with 98k busy retries).
+- Heavy inserts are the real weakness: `batch_insert` is ~0.17× SQLite3 with
+  21,812 Sqlite++ conflicts. B-tree splits/freelist/catalog root updates all
+  write catalog page 0, so workers serialize/conflict on page 0, and per-row
+  prepared INSERT/execution is much heavier than SQLite's batch/C execution.
+- Small `4×20×4` runs are much more favorable to Sqlite++ (batch_tables 4.23×,
+  batch_shared 2.27×, batch_insert 2.04×) because fewer workers avoid the
+  page-0/catalog and lock-queue bottlenecks; large runs expose them.
+
+## 7. Shared commit-path profiling (`--bench-profile`)
 
 Command: `sqlpp --bench-profile [WORKERS] [TXNS]` (defaults 16 / 200). It runs
 the `disjoint` explicit-update workload and times, per attempt, the three Db API
@@ -410,7 +466,7 @@ while requiring zero retries; hot is ~4% behind. Remaining scaling limit is
 still 16-process lock queueing (`begin_tx`+`commit_tx` ~97% of time). A true
 shared-memory/futex lock and/or WAL lanes remains future work.
 
-## 7. SQLite3 WAL comparison
+## 8. SQLite3 WAL comparison
 
 Harness: `examples/compare_sqlite3.py`. Same three phases, table names, seed
 rows and transaction counts against SQLite 3.53.4 via Python stdlib `sqlite3`;
@@ -500,7 +556,7 @@ leads `disjoint`/`ranges` by ~5–6%.
 - Not measured: RSS/memory, WAL/main-file size, disk I/O bytes, concurrent
   reads, SQL feature coverage, crash safety during benchmark.
 
-## 8. Reproducing and extending
+## 9. Reproducing and extending
 
 ```sh
 blood check
@@ -516,6 +572,8 @@ blood build sqlpp.main -o /tmp/sqlpp
 /tmp/sqlpp --bench-app 8 50 2000
 /tmp/sqlpp --bench-profile 1 500
 /tmp/sqlpp --bench-profile 16 300
+/tmp/sqlpp --bench-heavy 16 300 32
+python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```
