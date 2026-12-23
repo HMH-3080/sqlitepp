@@ -39,6 +39,7 @@ ranges, composite equality, auto-commit updates, JOIN/GROUP BY aggregates, a sub
 aggregate and DELETE/VACUUM, printing `ops in us (ops/s)` per stage.
 
 Expect this to be a small single-process prototype measurement, not a SQLite parity benchmark.
+See [`../BENCHMARKS.md`](../BENCHMARKS.md) for complete methodology, scaling results and the SQLite3 comparison.
 Good next experiments: run the same workload with 1k-10k rows, try two CLI writers on different
 tables, and inspect `VACUUM`/`.checkpoint` sizes.
 
