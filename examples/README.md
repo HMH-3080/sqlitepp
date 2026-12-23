@@ -118,3 +118,5 @@ python3 examples/differential_test.py --seed 42 --sqlpp /tmp/sqlpp
 ```
 
 Generates deterministic random rows/WHERE expressions and compares 44 SQL statements against SQLite3 (observed seeds 1/42/7 matched; AVG integer-division difference is documented and excluded). `.restore` builds into a temporary DB first, so failed restores do not drop existing tables.
+
+M4zi: table and secondary-index roots both use per-object `TMET` metadata pages; concurrent inserts causing root splits on separate tables/indexes commit with 0 conflicts (91 tests passing).

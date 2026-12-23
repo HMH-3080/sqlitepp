@@ -527,6 +527,12 @@ priv fn sql_cache_invalid(wtx: WriteTx, cat: Catalog) -> bool {
         if m != 0 && wtx.has_dirty(m) { return true }
         i += 1
     }
+    let j: u64 = 0
+    while j < cat.indexes.len() {
+        let m = cat.indexes[j].meta
+        if m != 0 && wtx.has_dirty(m) { return true }
+        j += 1
+    }
     false
 }
 
@@ -846,6 +852,30 @@ priv fn load_catalog(e: view Engine, mut tx: WriteTx) -> Catalog needs { std.sys
                 }
                 ti += 1
             }
+            let ii: u64 = 0
+            while ii < cat.indexes.len() {
+                let meta = cat.indexes[ii].meta
+                if meta != 0 {
+                    let mpv: Option<Vec<u8>> = try {
+                        .Some(tx.read(e, meta)?)
+                    } catch {
+                        Error.NotFound => .None,
+                        err => fail err,
+                    }
+                    let resolved: Option<u64> = match mpv {
+                        .Some(pv) => {
+                            let mp = std.bytes.Bytes.from_vec(move pv)
+                            decode_meta_page(mp)
+                        },
+                        .None => Option<u64>.None,
+                    }
+                    match resolved {
+                        .Some(root) => { cat.indexes[ii].root = root },
+                        .None => { cat.indexes[ii].meta = 0 },
+                    }
+                }
+                ii += 1
+            }
             cat
         },
     }
@@ -886,8 +916,13 @@ priv fn write_catalog_roots(e: view Engine, mut tx: WriteTx, catalog: Catalog) n
     let j: u64 = 0
     while j < catalog.indexes.len() && j < fresh.indexes.len() {
         if catalog.indexes[j].root != fresh.indexes[j].root {
-            fresh.indexes[j].root = catalog.indexes[j].root
-            page0_dirty = true
+            let im = catalog.indexes[j].meta
+            if im != 0 {
+                write_meta_root(mut tx, im, catalog.indexes[j].root)?
+            } else {
+                fresh.indexes[j].root = catalog.indexes[j].root
+                page0_dirty = true
+            }
         }
         j += 1
     }
@@ -989,6 +1024,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     write_meta_root(mut tx, meta_page, root)?
     let auto_cols: Vec<u64> = []
     let auto_roots: Vec<u64> = []
+    let auto_metas: Vec<u64> = []
     let auto_names: Vec<str> = []
     let ai: u64 = 0
     while ai < cols.len() {
@@ -996,8 +1032,11 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             let ir = btree_alloc_page(e, mut tx)?
             let emp = btree_empty_leaf()
             tx.write(ir, emp.view_of())?
+            let am = btree_alloc_page(e, mut tx)?
+            write_meta_root(mut tx, am, ir)?
             auto_cols.push(ai)
             auto_roots.push(ir)
+            auto_metas.push(am)
             auto_names.push(cols[ai].name.clone())
         }
         ai += 1
@@ -1026,6 +1065,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             table: table.clone(),
             cols: [ac],
             root: ar,
+            meta: auto_metas[j],
             unique: true,
             auto: true,
         })
@@ -1364,6 +1404,8 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
             }
         }
     }
+    let idx_meta = btree_alloc_page(e, mut tx)?
+    write_meta_root(mut tx, idx_meta, idx_root)?
     // Reload page 0 to keep the latest freelist head, then append metadata.
     let fresh = load_catalog(e, mut tx)?
     fresh.indexes.push(IndexInfo {
@@ -1371,6 +1413,7 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
         table: table.clone(),
         cols: ci_list,
         root: idx_root,
+        meta: idx_meta,
         unique,
         auto: false,
     })
@@ -1386,7 +1429,9 @@ priv fn exec_drop_index(e: view Engine, mut tx: WriteTx, name: str, catalog: Cat
     }
     if i >= catalog.indexes.len() { fail Error.Sql { msg: "no such index: $name" } }
     if catalog.indexes[i].auto { fail Error.Sql { msg: "cannot drop auto index: $name" } }
+    let idx_meta = catalog.indexes[i].meta
     btree_free_tree(e, mut tx, catalog.indexes[i].root)?
+    if idx_meta != 0 { btree_free_page(e, mut tx, idx_meta)? }
     let fresh = load_catalog(e, mut tx)?
     let j: u64 = 0
     let removed = false
@@ -1409,7 +1454,9 @@ priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, catalog: Ca
     let k: u64 = 0
     while k < catalog.indexes.len() {
         if catalog.indexes[k].table == table {
+            let im = catalog.indexes[k].meta
             btree_free_tree(e, mut tx, catalog.indexes[k].root)?
+            if im != 0 { btree_free_page(e, mut tx, im)? }
         }
         k += 1
     }
@@ -2873,15 +2920,18 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
     for ies in move ientries {
         let info = catalog.indexes[k]
         let built = btree_bulk_build(e, mut tx, move ies, next_id)?
+        let meta_id = built.next_page
+        write_meta_root(mut tx, meta_id, built.root)?
         new_indexes.push(IndexInfo {
             name: info.name.clone(),
             table: info.table.clone(),
             cols: info.cols.clone(),
             root: built.root,
+            meta: meta_id,
             unique: info.unique,
             auto: info.auto,
         })
-        next_id = built.next_page
+        next_id = meta_id + 1
         k += 1
     }
     let fresh = Catalog { tables: new_tables, indexes: new_indexes, free_head: NONE_PAGE }

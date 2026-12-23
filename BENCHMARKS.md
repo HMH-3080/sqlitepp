@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **90 tests passing**. All benchmark databases are temporary and
+findings**, **91 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference

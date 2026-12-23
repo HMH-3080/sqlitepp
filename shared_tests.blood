@@ -469,3 +469,44 @@ test "shared engines: root splits on separate tables write per-table meta pages 
         Db.close(move db2)
     }
 }
+
+test "shared engines: index root splits also use per-index meta pages without conflicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-idxmeta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db0 = Db.open_shared(path)?
+        let setup: Result<(), Error> = try {
+            let _ = db0.exec("CREATE TABLE ix1 (id INTEGER PRIMARY KEY, k INTEGER, v TEXT)")?
+            let _ = db0.exec("CREATE TABLE ix2 (id INTEGER PRIMARY KEY, k INTEGER, v TEXT)")?
+            let _ = db0.exec("CREATE INDEX idx_ix1_k ON ix1 (k)")?
+            let _ = db0.exec("CREATE INDEX idx_ix2_k ON ix2 (k)")?
+            .Ok(())
+        } catch { err => .Err(err) }
+        Db.close(move db0)
+        match setup { .Ok(_) => {}, .Err(err) => fail err }
+
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        let n: u64 = 1
+        while n <= 80 {
+            let k: i64 = n.to_i64() - 40
+            let s1: str = "INSERT INTO ix1 VALUES (${n}, ${k}, 'a_${n}')"
+            let s2: str = "INSERT INTO ix2 VALUES (${n}, ${k}, 'b_${n}')"
+            match tx1.exec(db1, s1)? { .Changed { .. } => {}, .Rows { .. } => assert false }
+            match tx2.exec(db2, s2)? { .Changed { .. } => {}, .Rows { .. } => assert false }
+            n += 1
+        }
+        let c1 = db1.commit_tx(move tx1)?
+        let c2 = db2.commit_tx(move tx2)?
+        assert c1 is .Committed && c2 is .Committed
+        let (_, r1) = t_rows(db1.exec("SELECT COUNT(*) FROM ix1 WHERE k >= 0 AND k <= 10")?)?
+        assert t_is_int(r1[0][0], 11)
+        let (_, r2) = t_rows(db2.exec("SELECT COUNT(*) FROM ix2 WHERE k >= -10 AND k <= 0")?)?
+        assert t_is_int(r2[0][0], 11)
+        Db.close(move db1)
+        Db.close(move db2)
+    }
+}

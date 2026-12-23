@@ -80,6 +80,8 @@ pub struct IndexInfo {
     /// indexes; two or more for composite indexes).
     pub cols: Vec<u64>
     pub root: u64
+    /// Per-index metadata page for the mutable B-tree root (0 legacy).
+    pub meta: u64 = 0
     pub unique: bool
     pub auto: bool
 }
@@ -296,7 +298,7 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
         for col in idx.cols {
             out.push_u64_le(col)
         }
-        out.push_u64_le(idx.root)
+        out.push_u64_le(if idx.meta != 0 { idx.meta } else { idx.root })
         let flags: u8 = (if idx.unique { 1 } else { 0 }) | (if idx.auto { 2 } else { 0 })
         out.push_byte(flags)
     }
@@ -411,6 +413,7 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
             table: itable,
             cols,
             root,
+            meta: root,
             unique: (flags & 1) != 0,
             auto: (flags & 2) != 0,
         })
