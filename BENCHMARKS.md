@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **79 tests passing**. All benchmark databases are temporary and
+findings**, **80 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -294,16 +294,16 @@ Fresh `8 workers × 50 txns × 2000 µs think` (400 committed tx each side, 0
 conflicts/retries, no lost updates):
 
 ```text
-bench_app: workers=8 txns=50 think_us=2000 committed=400 conflicts=0 attempts=400 in 110520 us (3619 tx/s, avg_tx_latency=2169 us, max_tx_latency=2903 us)
-real_app_sqlite3(immediate): committed=400 conflicts=0 attempts=400 in 1357620 us (294 tx/s, avg_tx_latency=13888 us, max_tx_latency=1232678 us)
+bench_app: workers=8 txns=50 think_us=2000 committed=400 conflicts=0 attempts=400 in 112529 us (3554 tx/s, avg_tx_latency=2192 us, max_tx_latency=2936 us)
+real_app_sqlite3(immediate): committed=400 conflicts=0 attempts=400 in 1360904 us (293 tx/s, avg_tx_latency=13521 us, max_tx_latency=1234453 us)
 ```
 
 | Metric | Sqlite++ | SQLite3 WAL | Advantage |
 |---|---:|---:|---:|
-| Throughput | 3,619 tx/s | 294 tx/s | 12.31× |
-| Average transaction latency | 2,169 µs | 13,888 µs | 6.40× lower |
-| Max transaction latency | 2,903 µs | 1,232,678 µs | 425× lower |
-| Wall time | 110.5 ms | 1,357.6 ms | 12.3× |
+| Throughput | 3,554 tx/s | 293 tx/s | 12.13× |
+| Average transaction latency | 2,192 µs | 13,521 µs | 6.17× lower |
+| Max transaction latency | 2,936 µs | 1,234,453 µs | 420× lower |
+| Wall time | 112.5 ms | 1,360.9 ms | 12.1× |
 | Conflicts / retries | 0 | 0 | both complete |
 
 Fresh `16 workers × 100 txns × 1000 µs think` (1,600 tx each side, 0
@@ -335,9 +335,9 @@ Interpretation:
   leaf and merged at commit).
 - This test intentionally includes transaction-held think time; if application
   work is moved outside the SQLite transaction or transactions are extremely
-  short, SQLite's single-writer cost is smaller. The earlier no-think short
-  transaction benchmark still shows SQLite3 ~1.4–1.5× faster and Sqlite++ not
-  yet scaling positively with worker count due its global commit lock.
+  short, SQLite's single-writer cost is smaller. The no-think short
+  transaction benchmark now has Sqlite++ slightly ahead on disjoint/ranges
+  (M4za) but still loses scaling at 8–16 workers due the global lock queue.
 - SQLite3 uses `busy_timeout=5000`, so lock waits are hidden inside
   `BEGIN IMMEDIATE` and reported latency includes queue waiting; Sqlite++
   workers use optimistic Snapshot transactions and merge/blocks only at commit.
@@ -357,55 +357,58 @@ layers inside each worker:
 - `exec_prepared`: `SqlTx.exec_prepared` (AST bind + SQL UPDATE execution)
 - `commit_tx`: `Db.commit_tx` (shared lock wait + refresh/validate + WAL append/sync + publish)
 
-Parent output also reports total wall time/tx/s. Fresh observed runs (after M4z: 512-try adaptive exclusive lock spin, buffered
-header scan, and snapshot registry protected by the main lock):
+Parent output also reports total wall time/tx/s. Fresh observed runs (after M4za: compact WAL-index sidecar `<path>-idx` for
+shared refresh + 512-try adaptive lock + snapshot registry under main lock):
 
 ```text
 === 1 worker × 500 tx ===
-bench_profile: workers=1 txns=500 committed=500 conflicts=0 attempts=500 in 9311 us (53697 tx/s)
-  begin_tx: avg=3 us (21%)
-  exec_prepared: avg=4 us (28%)
-  commit_tx: avg=7 us (49%)
+bench_profile: workers=1 txns=500 committed=500 conflicts=0 attempts=500 in 9468 us (52804 tx/s)
+  begin_tx: avg=3 us (22%)
+  exec_prepared: avg=4 us (25%)
+  commit_tx: avg=8 us (52%)
 === 4 workers × 300 tx ===
-bench_profile: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 24917 us (48158 tx/s)
-  begin_tx: avg=34 us (55%)
-  exec_prepared: avg=6 us (9%)
-  commit_tx: avg=22 us (35%)
+bench_profile: workers=4 txns=300 committed=1200 conflicts=0 attempts=1200 in 24004 us (49991 tx/s)
+  begin_tx: avg=31 us (46%)
+  exec_prepared: avg=5 us (7%)
+  commit_tx: avg=30 us (45%)
 === 8 workers × 300 tx ===
-bench_profile: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 72769 us (32981 tx/s)
-  begin_tx: avg=98 us (45%)
+bench_profile: workers=8 txns=300 committed=2400 conflicts=0 attempts=2400 in 65497 us (36642 tx/s)
+  begin_tx: avg=79 us (41%)
   exec_prepared: avg=7 us (3%)
-  commit_tx: avg=110 us (50%)
+  commit_tx: avg=105 us (54%)
 === 16 workers × 300 tx ===
-bench_profile: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 242714 us (19776 tx/s)
-  begin_tx: avg=369 us (49%)
+bench_profile: workers=16 txns=300 committed=4800 conflicts=0 attempts=4800 in 173398 us (27681 tx/s)
+  begin_tx: avg=277 us (52%)
   exec_prepared: avg=10 us (1%)
-  commit_tx: avg=373 us (49%)
+  commit_tx: avg=239 us (45%)
 ```
 
 | Workers | tx/s (parent) | begin_tx avg | exec_prepared avg | commit_tx avg |
 |---:|---:|---:|---:|---:|
-| 1 | 53,697 | 3 µs (21%) | 4 µs (28%) | 7 µs (49%) |
-| 4 | 48,158 | 34 µs (55%) | 6 µs (9%) | 22 µs (35%) |
-| 8 | 32,981 | 98 µs (45%) | 7 µs (3%) | 110 µs (50%) |
-| 16 | 19,776 | 369 µs (49%) | 10 µs (1%) | 373 µs (49%) |
+| 1 | 52,804 | 3 µs (22%) | 4 µs (25%) | 8 µs (52%) |
+| 4 | 49,991 | 31 µs (46%) | 5 µs (7%) | 30 µs (45%) |
+| 8 | 36,642 | 79 µs (41%) | 7 µs (3%) | 105 µs (54%) |
+| 16 | 27,681 | 277 µs (52%) | 10 µs (1%) | 239 µs (45%) |
 
-Compared with the M4x baseline (1×500 45,627 tx/s, commit 9 µs; 16×300
-17,126 tx/s, commit 802 µs): single-worker throughput ~+18–25%, 16-worker
-throughput ~+15%; `begin_tx` and `commit_tx` now split the wait roughly equally
-at 16 workers (~49% each), with SQL execution at 1%. `--bench-writers 16×2000`:
-disjoint 20,077 / ranges 18,994 / hot 17,962 tx/s, 0 conflicts. `--bench-scaling
-300`: 1 worker 47,007, 2 workers 54,723 (116%), 4 38,916 (82%), 8 31,090
-(66%), 16 19,862 (42%).
+M4za vs M4x baseline: 16×300 17,126 → **27,681 tx/s (+62%)**, 8×300
+28,188 → 36,642 (+30%), 4×300 41,670 → 49,991 (+20%), single 45,627 →
+52,804 (+16%). SQL execution remains 1% at 16 workers; `begin_tx`/`commit_tx`
+wait are ~52/45%. `--bench-scaling 300`: 1 worker 44,795; 2 53,454 (119%);
+4 45,476 (101%); 8 38,950 (86%); 16 27,535 (61%). `--bench-writers 16×2000`:
+disjoint 27,805 / ranges 26,363 / hot 24,297 tx/s, 0 conflicts.
 
-Interpretation:
-- SQL execution remains ~1% at 16 workers; the remaining scaling loss is the
-  shared `<path>-lock` acquisition/wakeup queue across processes (now visible
-  in both begin_tx and commit_tx).
-- Longer adaptive spin (512 non-blocking attempts) improved 8/16-worker and
-  writers throughput modestly; higher values (1024–4096) started to hurt under
-  oversubscription. A true shared-memory blocking lock/lane commit path is still
-  required to reach near-single-worker throughput at 16 processes.
+Comparative `16×2000` paired fresh run vs SQLite3 WAL:
+
+| Phase | Sqlite++ | SQLite3 | Sqlite++ / SQLite3 | Sqlite++ conflicts | SQLite3 busy retries |
+|---|---:|---:|---:|---:|---:|
+| `disjoint` | 27,810 | 26,265 | **1.06×** | 0 | 476,139 |
+| `ranges` | 26,668 | 25,459 | **1.05×** | 0 | 542,084 |
+| `hot` | 23,814 | 24,772 | 0.96× | 0 | 543,601 |
+
+Sqlite++ now matches/beats SQLite3 on disjoint/ranges short transactions
+while requiring zero retries; hot is ~4% behind. Remaining scaling limit is
+still 16-process lock queueing (`begin_tx`+`commit_tx` ~97% of time). A true
+shared-memory/futex lock and/or WAL lanes remains future work.
 
 ## 7. SQLite3 WAL comparison
 
@@ -432,43 +435,34 @@ python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
   `sqlite3` connection. Parent wall covers fork/start through stats
   receive/join; temp `sqlite3-bench-*` db/WAL/SHM removed.
 
-### Paired fresh results (`16 workers × 2,000 tx`, 32,000 tx per phase)
+### Paired fresh results (`16 workers × 2,000 tx`, 32,000 tx per phase, M4za)
 
-SQLite++ output from the paired run:
+SQLite++ output:
 
 ```text
-multiwriter_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 1648748 us (19408 tx/s)
-multiwriter_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 1793043 us (17846 tx/s)
-multiwriter_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 1901289 us (16830 tx/s)
+multiwriter_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 1150663 us (27810 tx/s)
+multiwriter_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 1199925 us (26668 tx/s)
+multiwriter_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 1343718 us (23814 tx/s)
 ```
 
-SQLite3 WAL output:
+SQLite3 WAL output (parameterized SQL / statement cache):
 
 ```text
-sqlite3_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=466785 attempts=498785 in 1177846 us (27168 tx/s)
-sqlite3_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=505768 attempts=537768 in 1237990 us (25848 tx/s)
-sqlite3_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=580382 attempts=612382 in 1296220 us (24687 tx/s)
+sqlite3_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=476139 attempts=508139 in 1218307 us (26265 tx/s)
+sqlite3_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=542084 attempts=574084 in 1256920 us (25459 tx/s)
+sqlite3_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=543601 attempts=575601 in 1291756 us (24772 tx/s)
 ```
 
 | Phase | Sqlite++ tx/s | SQLite3 tx/s | Sqlite++ / SQLite3 | Sqlite++ conflicts | SQLite3 busy retries |
 |---|---:|---:|---:|---:|---:|
-| `disjoint` | 19,408 | 27,168 | 0.71× | 0 | 466,785 |
-| `ranges` | 17,846 | 25,848 | 0.69× | 0 | 505,768 |
-| `hot` | 16,830 | 24,687 | 0.68× | 0 | 580,382 |
+| `disjoint` | 27,810 | 26,265 | **1.06×** | 0 | 476,139 |
+| `ranges` | 26,668 | 25,459 | **1.05×** | 0 | 542,084 |
+| `hot` | 23,814 | 24,772 | 0.96× | 0 | 543,601 |
 
-### Progress from optimization rounds (`16 × 2,000` paired snapshots)
-
-| Phase | Pre-prepared baseline | Prepared statements | + header-only refresh, in-place UPDATE, leaf merge |
-|---|---:|---:|---:|
-| disjoint | 11,494 tx/s | 13,938 | 19,408 |
-| ranges | 10,715 tx/s | 13,074 | 17,846 |
-| hot | 4,783 tx/s | 5,710 | 16,830 |
-| Sqlite++ conflicts (disjoint/ranges/hot) | 0 / 72 / 129,287 | 0 / 63 / 116,911 | **0 / 0 / 0** |
-| Sqlite++ / SQLite3 ratio | 0.44/0.45/0.20 | 0.51/0.53/0.23 | **0.71/0.69/0.68** |
-
-The latest combined round raised Sqlite++ throughput ~39% on disjoint
-(13,938→19,408), ~37% on ranges (13,074→17,846) and ~195% on hot
-(5,710→16,830) while eliminating all measured conflicts.
+SQLite3 still has a single writer lock and incurs 476k–544k busy retries;
+Sqlite++ commits every transaction with zero conflicts and no retry. SQLite3's
+per-commit path remains slightly cheaper on `hot` (0.96×), while Sqlite++ now
+leads `disjoint`/`ranges` by ~5–6%.
 
 ### Reading the comparison
 

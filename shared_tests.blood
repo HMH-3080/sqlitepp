@@ -273,3 +273,53 @@ test "shared mode: stale snapshot slots from dead processes are reclaimed" {
         }
     }
 }
+
+test "shared engines: compact WAL index refreshes commits and tolerates reset sidecar" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-walidx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let idx_path = "$path-idx"
+        let p1 = t_page(71)
+        let p2 = t_page(72)
+        let p3 = t_page(73)
+
+        let e1 = Engine.open_shared(path)?
+        let e2 = Engine.open_shared(path)?
+        let t1 = e1.begin_write(.Snapshot)?
+        t1.write(1, p1.view_of())?
+        let c1 = e1.commit(move t1)?
+        let t2 = e2.begin_write(.Snapshot)?
+        t2.write(2, p2.view_of())?
+        let c2 = e2.commit(move t2)?
+        assert c1 is .Committed && c2 is .Committed
+        // e1 refreshes its local index from the compact WAL index entries.
+        let r1 = e1.begin_read()?
+        assert r1.read(e1, 2)? == p2
+        e1.end_read(move r1)
+        Engine.close(move e1)
+        Engine.close(move e2)
+        assert std.sys.Fs.stat(idx_path)?.len > 64
+
+        // Reset the sidecar to header-only (simulating a lost/rebuilt index);
+        // reopen must still recover data from the WAL and continue indexing.
+        let ifd = std.sys.Fs.open(idx_path, .ReadWrite)?
+        defer std.sys.close_quiet(move ifd)
+        let _ = std.sys.Fs.truncate(ifd, 64)?
+        let e3 = Engine.open_shared(path)?
+        let r2 = e3.begin_read()?
+        assert r2.read(e3, 1)? == p1 && r2.read(e3, 2)? == p2
+        e3.end_read(move r2)
+        let t3 = e3.begin_write(.Snapshot)?
+        t3.write(3, p3.view_of())?
+        let c3 = e3.commit(move t3)?
+        assert c3 is .Committed
+        Engine.close(move e3)
+
+        let e4 = Engine.open_shared(path)?
+        let r3 = e4.begin_read()?
+        assert r3.read(e4, 1)? == p1 && r3.read(e4, 2)? == p2 && r3.read(e4, 3)? == p3
+        e4.end_read(move r3)
+        Engine.close(move e4)
+    }
+}

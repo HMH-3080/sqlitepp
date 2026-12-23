@@ -218,7 +218,7 @@ priv fn mw_expect_one(res: ExecResult) fails { Error } {
 }
 
 priv fn mw_cleanup_db(path: str) -> () needs { std.sys.Fs } fails { Error } {
-    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum"]
+    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum", "$path-idx"]
     for f in files {
         let existed: bool = try {
             std.sys.Fs.exists(f)?

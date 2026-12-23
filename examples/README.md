@@ -60,11 +60,11 @@ and report aggregated committed transactions, conflicts (SQLITE_BUSY retries
 for SQLite3), attempts, wall time and tx/s. Temp databases are deleted
 automatically. Wall time includes worker process startup/reap.
 
-Observed on the current 16×2000 run (tmpfs, 12 cores):
-- `disjoint`: SQLite++ 19,408 tx/s (0 conflicts) vs SQLite3 27,168 tx/s (466,785 busy retries — SQLite3 still has a single writer lock, so even different tables contend).
-- `ranges`: SQLite++ 17,846 tx/s (0 conflicts) vs SQLite3 25,848 tx/s.
-- `hot`: SQLite++ 16,830 tx/s (0 conflicts; Snapshot leaf merge handles disjoint rows sharing one leaf) vs SQLite3 24,687 tx/s (580,382 busy retries).
-- SQLite3 is currently ~1.4–1.5× faster on this paired run; Sqlite++ still pays for AST clone/bind per execution, shared flock + WAL header refresh, and serialized WAL append/fsync. Disjoint scaling currently peaks flat/decreases with worker count (see `--bench-scaling` output) until the shared version directory/per-writer WAL lanes work lands.
+Observed on the current 16×2000 run (M4za, tmpfs, 12 cores):
+- `disjoint`: SQLite++ **27,810** tx/s (0 conflicts) vs SQLite3 26,265 tx/s (476,139 busy retries) — Sqlite++ now leads by ~6%.
+- `ranges`: SQLite++ **26,668** tx/s (0 conflicts) vs SQLite3 25,459 tx/s (Sqlite++ ~5% ahead).
+- `hot`: SQLite++ 23,814 tx/s (0 conflicts; Snapshot leaf merge handles disjoint rows sharing one leaf) vs SQLite3 24,772 tx/s (Sqlite++ ~4% behind).
+- Scaling still peaks below single-worker throughput at 8–16 processes due the shared flock queue (see `--bench-scaling`); further work needs a true shared-memory/futex lock or WAL lanes.
 
 ## 5) Realistic read-modify-write app test vs SQLite3 WAL
 

@@ -25,6 +25,12 @@ priv const SNAP_SLOT_SIZE: u64 = 24
 priv const SNAP_FILE_SIZE: u64 = SNAP_SLOTS * SNAP_SLOT_SIZE
 /// Per-transaction FIFO page cache capacity (snapshot pages, writes bypass it).
 pub const PAGE_CACHE_PAGES: u64 = 128
+priv const WAL_IDX_HEADER: u64 = 64
+priv const WAL_IDX_ENTRY: u64 = 48
+priv const WAL_IDX_MAGIC: u64 = 0x5844_4953_5050_4c53
+priv const WAL_IDX_VERSION: u64 = 1
+priv const WAL_IDX_KIND_COMMIT: u64 = 1
+priv const WAL_IDX_KIND_PAGE: u64 = 2
 
 /// Main-file checksum sidecar (`<path>-sum`): header 24 bytes (magic, reserved,
 /// base_txid, page_count) followed by one CRC-32 per main-file page.
@@ -89,6 +95,8 @@ pub struct Engine {
     /// Per-page main-file checksum sidecar (`<path>-sum`), rewritten at each
     /// checkpoint and validated on open when it matches the WAL base.
     priv sum_raw: i32
+    priv idx_raw: i32
+    priv idx_end: u64
     priv shared: bool
     priv salt: u64
     priv base_txid: u64
@@ -288,6 +296,7 @@ priv fn close_raw(move e: Engine) needs { std.sys.Fs } {
     if e.shared {
         std.sys.close_quiet(std.os.from_raw(e.lock_raw))
         std.sys.close_quiet(std.os.from_raw(e.snaps_raw))
+        std.sys.close_quiet(std.os.from_raw(e.idx_raw))
     }
 }
 
@@ -731,6 +740,81 @@ priv fn init_engine(mut e: Engine) needs { std.sys.Fs } fails { Error } {
     validate_main_checksum(e)?
 }
 
+priv fn write_idx_header(e: view Engine, salt: u64, base_txid: u64, base_pages: u64) needs { std.sys.Fs } fails { Error } {
+    let b = std.bytes.Bytes.zeroed(WAL_IDX_HEADER)
+    b.put_u64_le(0, WAL_IDX_MAGIC)
+    b.put_u64_le(8, WAL_IDX_VERSION)
+    b.put_u64_le(16, salt)
+    b.put_u64_le(24, base_txid)
+    b.put_u64_le(32, base_pages)
+    write_at_raw(e.idx_raw, 0, b.view_of())?
+}
+
+priv fn idx_header_matches(e: view Engine) -> bool needs { std.sys.Fs } {
+    let sz: u64 = try {
+        file_size_raw(e.idx_raw)?
+    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false }
+    if sz < WAL_IDX_HEADER { return false }
+    let raw: Vec<u8> = try {
+        read_exact_raw(e.idx_raw, 0, WAL_IDX_HEADER)?
+    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false }
+    let hb = std.bytes.Bytes.from_vec(move raw)
+    let v = hb.view_of()
+    get_u64_le(v, 0) == WAL_IDX_MAGIC && get_u64_le(v, 8) == WAL_IDX_VERSION
+        && get_u64_le(v, 16) == e.salt && get_u64_le(v, 24) == e.base_txid
+        && get_u64_le(v, 32) == e.base_pages
+}
+
+priv fn idx_append_tx(e: view Engine, txid: u64, dirty_pages: Vec<u64>, offsets: Vec<u64>, new_pages: u64) needs { std.sys.Fs } fails { Error } {
+    let b = std.bytes.Bytes.zeroed((dirty_pages.len() + 1) * WAL_IDX_ENTRY)
+    let i: u64 = 0
+    while i < dirty_pages.len() {
+        let at = i * WAL_IDX_ENTRY
+        b.put_u64_le(at, WAL_IDX_KIND_PAGE)
+        b.put_u64_le(at + 8, txid)
+        b.put_u64_le(at + 16, dirty_pages[i])
+        b.put_u64_le(at + 24, offsets[i])
+        i += 1
+    }
+    let at = dirty_pages.len() * WAL_IDX_ENTRY
+    b.put_u64_le(at, WAL_IDX_KIND_COMMIT)
+    b.put_u64_le(at + 8, txid)
+    b.put_u64_le(at + 16, new_pages)
+    write_at_raw(e.idx_raw, e.idx_end, b.view_of())?
+}
+
+priv fn apply_idx_entries(mut e: Engine, move raw: Vec<u8>) -> bool {
+    if raw.len() == 0 || raw.len() % WAL_IDX_ENTRY != 0 { return false }
+    let lb = std.bytes.Bytes.from_vec(move raw)
+    let lv = lb.view_of()
+    let count = lv.len() / WAL_IDX_ENTRY
+    let i: u64 = 0
+    while i < count {
+        let at = i * WAL_IDX_ENTRY
+        let kind = get_u64_le(lv, at)
+        if kind != WAL_IDX_KIND_PAGE && kind != WAL_IDX_KIND_COMMIT { return false }
+        if get_u64_le(lv, at + 8) <= e.last_txid { return false }
+        i += 1
+    }
+    i = 0
+    while i < count {
+        let at = i * WAL_IDX_ENTRY
+        let kind = get_u64_le(lv, at)
+        let txid = get_u64_le(lv, at + 8)
+        let a = get_u64_le(lv, at + 16)
+        if kind == WAL_IDX_KIND_PAGE {
+            let offset = get_u64_le(lv, at + 24)
+            add_version(mut e.versions, a, Version { txid, offset })
+        } else {
+            e.sizes.push(SizeMark { txid, pages: a })
+            e.last_txid = txid
+            e.page_count = a
+        }
+        i += 1
+    }
+    true
+}
+
 /// Re-reads the WAL header and catches the in-memory index up to the file:
 /// a changed header salt (`base_*`) means another process checkpointed and reset
 /// the WAL, so the index is rebuilt from the new base; otherwise only newly
@@ -752,11 +836,34 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs } fails { Error } {
         e.versions.clear()
         e.sizes.clear()
         e.wal_end = WAL_HEADER_SIZE
-        scan_wal_from(mut e, WAL_HEADER_SIZE, wal_size, false)?
+        let _ = scan_wal_headers_buffered(mut e, WAL_HEADER_SIZE, wal_size, true)?
+        if e.shared { e.idx_end = file_size_raw(e.idx_raw)? }
     } else if wal_size > e.wal_end {
-        scan_wal_from(mut e, e.wal_end, wal_size, false)?
+        let used_idx = false
+        if e.shared {
+            let idx_size = file_size_raw(e.idx_raw)?
+            if idx_size > e.idx_end && (idx_size - e.idx_end) % WAL_IDX_ENTRY == 0 && idx_header_matches(e) {
+                let raw = read_exact_raw(e.idx_raw, e.idx_end, idx_size - e.idx_end)?
+                if apply_idx_entries(mut e, move raw) {
+                    e.idx_end = idx_size
+                    e.wal_end = wal_size
+                    used_idx = true
+                }
+            }
+        }
+        if !used_idx {
+            let _ = scan_wal_headers_buffered(mut e, e.wal_end, wal_size, true)?
+            if e.shared {
+                let idx_size = file_size_raw(e.idx_raw)?
+                if idx_size >= e.idx_end { e.idx_end = idx_size }
+            }
+        }
     } else if wal_size < e.wal_end {
         fail Error.Corrupt
+    }
+    if e.shared && wal_size == e.wal_end {
+        let idx_size = file_size_raw(e.idx_raw)?
+        if idx_size > e.idx_end { e.idx_end = idx_size }
     }
 }
 
@@ -771,6 +878,23 @@ priv fn init_shared(mut e: Engine) needs { std.sys.Fs } fails { Error } {
         sync_raw(e.snaps_raw)?
     }
     init_engine(mut e)?
+    let idx_size = file_size_raw(e.idx_raw)?
+    let header_ok = idx_header_matches(e)
+    let last_ok = false
+    if header_ok && idx_size >= WAL_IDX_HEADER + WAL_IDX_ENTRY && (idx_size - WAL_IDX_HEADER) % WAL_IDX_ENTRY == 0 {
+        let last = std.bytes.Bytes.from_vec(read_exact_raw(e.idx_raw, idx_size - WAL_IDX_ENTRY, WAL_IDX_ENTRY)?)
+        let lv = last.view_of()
+        if get_u64_le(lv, 0) == WAL_IDX_KIND_COMMIT && get_u64_le(lv, 8) == e.last_txid && get_u64_le(lv, 16) == e.page_count {
+            last_ok = true
+        }
+    }
+    if header_ok && (last_ok || idx_size == WAL_IDX_HEADER) {
+        e.idx_end = idx_size
+    } else {
+        write_idx_header(e, e.salt, e.base_txid, e.base_pages)?
+        truncate_raw(e.idx_raw, WAL_IDX_HEADER)?
+        e.idx_end = WAL_IDX_HEADER
+    }
 }
 
 priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs } fails { Error } {
@@ -815,12 +939,21 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs } fail
         }
         fail err
     } }
+    let idx_raw: i32 = if shared {
+        try { open_file_raw("$path-idx", .ReadWriteCreate)? } catch { err => {
+            std.sys.close_quiet(std.os.from_raw(db_raw)); std.sys.close_quiet(std.os.from_raw(wal_raw))
+            std.sys.close_quiet(std.os.from_raw(lock_raw)); std.sys.close_quiet(std.os.from_raw(snaps_raw))
+            std.sys.close_quiet(std.os.from_raw(sum_raw)); fail err
+        } }
+    } else { -1 }
     let e = Engine {
         db_raw,
         wal_raw,
         lock_raw,
         snaps_raw,
         sum_raw,
+        idx_raw,
+        idx_end: WAL_IDX_HEADER,
         shared,
         salt: 1,
         base_txid: 0,
@@ -1202,6 +1335,10 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
         .None => {},
     }
 
+    if e.shared {
+        idx_append_tx(e, txid, dirty_pages, offsets, new_pages)?
+        e.idx_end += (dirty_pages.len() + 1) * WAL_IDX_ENTRY
+    }
     for i in 0..dirty_pages.len() {
         add_version(mut e.versions, dirty_pages[i], Version { txid, offset: offsets[i] })
     }
@@ -1300,6 +1437,11 @@ priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs
     e.wal_end = WAL_HEADER_SIZE
     e.versions.clear()
     e.sizes.clear()
+    if e.shared {
+        write_idx_header(e, new_salt, target, target_pages)?
+        truncate_raw(e.idx_raw, WAL_IDX_HEADER)?
+        e.idx_end = WAL_IDX_HEADER
+    }
     .Done { txid: target, pages: target_pages }
 }
 
