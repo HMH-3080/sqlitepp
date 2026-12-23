@@ -11,6 +11,11 @@ Done in M1 (storage engine):
 - Validation at commit for the write set (always) and read set (`.Serializable`).
 - Recovery that cuts torn/uncommitted tails, and a safe full checkpoint gated on oldest active snapshot.
 
+Done in M4 (B+tree tables):
+
+- `btree.blood`: ordered B+tree over engine pages (leaf/internal nodes, insert with leaf and internal splits, point get, ordered collect, max key). Table rows are keyed by rowid (`u64` key with sign-bit transform so unsigned order matches signed rowid order).
+- SQL tables now live in B+trees instead of heap page chains: catalog stores each table's root page and `pk_col` (column index aliasing the rowid, or `NO_PK` for a hidden auto rowid). `INTEGER PRIMARY KEY` rejects duplicates and auto-assigns max+1 for NULL; `SELECT` returns rows in key order; `UPDATE`/`DELETE` rewrite affected leaf entries in place.
+
 Done in M3 (cross-process shared mode):
 
 - `Engine.open_shared` / `Db.open_shared` coordinate several processes through `<path>-lock` (whole-file `flock`) and `<path>-snaps` (64×24-byte snapshot registry): refresh/validate/append/checkpoint hold the exclusive lock briefly; active snapshots register in the sidecar instead of an in-process map.
@@ -24,7 +29,7 @@ Done in M2 (minimal SQL layer):
 
 Not yet (see Roadmap):
 
-- B-tree indexes, joins/aggregates/ORDER BY, secondary indexes; page free-space reclamation and merges after DELETE.
+- Secondary indexes, joins/aggregates/ORDER BY, point/range fast paths using the B-tree, updating an `INTEGER PRIMARY KEY`; leaf merges/freelist/free-space reclamation and vacuum; overflow pages for rows larger than a leaf.
 - Cross-process writers (shared-memory index + file locks), or internal thread synchronization.
 - Row-level conflict resolution/merge on hot pages.
 - Incremental checkpointing, WAL recycling beyond full reset, vacuum/GC of old versions.
@@ -139,9 +144,9 @@ Ordering makes a crash between steps safe: if it happens before the WAL reset, t
 Pages are opaque to the engine; the SQL layer gives them meaning:
 
 - **Page 0 — catalog.** Serialized (`CAT1` magic, table count, then per table: name, root page, column count, columns with `Int`/`Text` kind) and zero-padded to 4096 bytes. `CREATE TABLE` rewrites page 0; `INSERT`/`SELECT` only read it, and Snapshot isolation does not validate the read set, so concurrent inserts into different tables do not conflict on the catalog.
-- **Table pages — slotted heap.** Each table owns a chain starting at its root page (stored in the catalog). A page has a 16-byte header (`u16 cell_count`, `u16 free_start`, `u32 reserved`, `u64 next_page` with `NONE_PAGE = 2^64-1`), 4-byte slots (`u16 offset`, `u16 length`) from offset 16, and cells packed downward from offset 4096. Cells never move in M2 because rows are never updated or deleted.
+- **Table pages — slotted heap (M2; superseded by B+tree in M4).** `storage.blood` keeps the slotted page helpers and tests; SQL tables now use the B+tree described in the M4 section.
 - **Row cells.** Tagged fields: `0` NULL, `1` followed by little-endian i64, `2` followed by u32 byte length and UTF-8 bytes.
-- **Page allocation.** A transaction takes the next page id as `max(snapshot_page_count, highest_written_page + 1)`, with page 1 as the first data page when the catalog page 0 is being created on a fresh database (page 0 is reserved). No allocator page is updated on INSERT, so writers touching different tables stay on disjoint pages. Two writers that both grow from the same snapshot pick the same new page id; the engine's page validation turns that into `.Conflict` for the second committer, which retries on a fresh snapshot.
+- **Page allocation (unchanged in M4).** A transaction takes the next page id as `max(snapshot_page_count, highest_written_page + 1)`, with page 1 as the first data page when the catalog page 0 is being created on a fresh database (page 0 is reserved). No allocator page is updated on INSERT, so writers touching different tables stay on disjoint pages. Two writers that both grow from the same snapshot pick the same new page id; the engine's page validation turns that into `.Conflict` for the second committer, which retries on a fresh snapshot. B+tree splits allocate pages the same way, immediately writing each new page so ids stay distinct within a transaction; a root split rewrites catalog page 0, which can serialize concurrent splitters.
 - **SQL execution.** `exec_stmt` loads the catalog through the transaction (so DDL/DML/rows of the same transaction are visible to it), then dispatches:
   - `CREATE TABLE`: rejects duplicates, allocates the root page, writes the empty root page and the updated catalog page.
   - `INSERT`: resolves the target columns (full row or named subset), type-checks each value against the column kind (NULL always allowed), encodes the row and appends it to the table's last page with room; if none has room, it allocates a new page, links it from the previous last page, and writes both.
@@ -168,6 +173,24 @@ Engine changes:
 
 Limits of this mode: no stale-slot cleanup after a process crashes while holding a snapshot (a crashed holder can keep checkpoints `.Busy`), at most 64 concurrent transactions across processes, refresh cost is O(new WAL records) per transaction, no group commit yet, and one Engine handle is not safe for concurrent threads without external synchronization.
 
+## M4 B+tree tables
+
+File `btree.blood`. Pages are either leaves (`type=1`) or internal nodes (`type=2`) with a 16-byte header (`type`, `u16 sep_count` at offset 2, `u64 rightmost_child` at offset 8).
+
+- **Leaf**: entries sorted ascending by `u64 key`: `u64 key`, `u32 value_len`, value bytes, packed after offset 16; count at offset 2. A leaf needing > 4096 bytes splits at `len/2`: left stays in the original page, right is a freshly allocated page, and the first key of the right leaf becomes the separator returned to the parent. Inserting a duplicate key fails `Error.Sql`.
+- **Internal**: up to `MAX_INTERNAL_KEYS = 16` prototype separators stored as fixed 16-byte `(u64 sep, u64 left_child)` entries after offset 16, plus `rightmost_child`. Invariant: every key in `left_child` is `< sep`, and the next child's keys are `>= sep`. Search descends to the first `left_child` whose `sep > key`, else `rightmost_child`. When a child splits at index `at`, the parent inserts `(sp.sep, old_child)` at `at` and replaces the old entry's child (or its rightmost) with `sp.right`; if the parent exceeds 16 separators it splits at `len/2`, promoting that middle separator and returning a new `SplitInfo` upward. A root split allocates a new root internal page with one entry `(sep, old_root)` and rightmost `sp.right`, and the SQL layer updates the catalog root.
+- **Lookups/scans**: `btree_get` walks one path to a leaf and linearly checks entries; `btree_collect` recursively walks all leaves in order; `btree_max_key` walks from the rightmost child leftward to the first non-empty leaf (empty leaves can result from DELETE).
+- **Rowid mapping**: `btree_key_of_rowid(n) = n.to_u64() ^ 0x8000_0000_0000_0000` so unsigned key order equals signed rowid order; `btree_rowid_of_key` reverses it.
+
+SQL integration (`db.blood`, `storage.blood`, `sql.blood`):
+
+- Catalog format `CAT2`: each `TableInfo` stores `name`, `root`, `pk_col` (`NO_PK = 2^64-1` for a hidden rowid), columns. `ColSpec` carries `primary`; `CREATE TABLE` accepts at most one `INTEGER PRIMARY KEY` and refuses other primary-key declarations.
+- `INSERT`: builds the row, then picks the key. With an `INTEGER PRIMARY KEY` column: an `Int` column value is the key, `NULL` assigns `max_key.rowid + 1` into that column. Without an explicit key, the hidden rowid is `max_key.rowid + 1` (1 on an empty tree). Encoding the row and calling `btree_insert` returns the possibly new root; when it changed, the catalog page 0 is rewritten. NULL/type checks happen before the insert.
+- `SELECT`: `btree_collect` returns leaf entries in key order, each value decoded as a row and filtered by the same predicate/AND logic; output columns are projected as before. No index point/range fast path yet — ordering comes from tree traversal.
+- `UPDATE`: refuses changing an `INTEGER PRIMARY KEY` column (`Error.Sql`); otherwise recursively walks internal children to leaves, decodes matching rows, applies assignments, re-encodes entries (keys unchanged) and rewrites only changed leaves.
+- `DELETE`: recursively rewrites leaves omitting matching entries; empty leaves stay in the tree (no rebalancing/merging/freelist yet), and internal separators remain valid because deleting keys only raises subtree minima.
+- **Limits**: no leaf merging/free-space reclamation; a single value/row still must fit a 4096-byte leaf (no overflow pages); low prototype fanout (16 keys per internal page); no secondary indexes or range/point fast path.
+
 ## Testing
 
 `engine_tests.blood` covers:
@@ -181,6 +204,8 @@ Limits of this mode: no stale-slot cleanup after a process crashes while holding
 
 `storage_tests.blood` covers row encode/decode (NULL, negative ints, text, truncated cells), slotted page insert/read/full behaviour, and catalog round-trips.
 
+`btree_tests.blood` covers B+tree ordering, point lookups, duplicate rejection, ~400-entry bulk insert forcing leaf and internal splits, max-key lookup, and persistence across close/reopen. `sql_tests.blood` additionally covers `INTEGER PRIMARY KEY` ordering, duplicate rejection, NULL auto-rowid, hidden rowids on tables without a primary key, and 160 inserts with 500-byte values through one explicit transaction forcing B-tree splits.
+
 `shared_tests.blood` covers two `Engine.open_shared`/`Db.open_shared` handles on one path: disjoint page commits refreshing each other, same-page conflict after WAL refresh with successful retry, snapshot isolation across handles, conservative checkpoint `.Busy` with active snapshots and recovery after another handle's checkpoint (salt change), and SQL transactions on two shared `Db` handles.
 
 `sql_tests.blood` covers CREATE/INSERT/SELECT/WHERE with NULL semantics, case-insensitive keywords, `''` escapes, named column lists, parser/type errors, explicit transactions committing disjoint tables concurrently, same-table conflicts and retries, own-write visibility and rollback; UPDATE/DELETE with predicates, multi-column sets, affected counts, type/column errors; concurrent UPDATE/DELETE on disjoint tables committing and same-table conflict; script splitting with semicolons inside strings and TSV formatting.
@@ -190,5 +215,5 @@ Limits of this mode: no stale-slot cleanup after a process crashes while holding
 1. **M1 (done):** optimistic multi-writer page store + WAL v2 + recovery + checkpoint + tests.
 2. **M2 (done):** minimal SQL layer with slotted heap pages, catalog and `Db` transactions. `pkg/bsqlite`'s SQL engine is ~26k lines coupled to its own pager/schema, so this is a compact standalone subset; reusing its front-end/B-tree remains an option for later SQLite-format compatibility.
 3. **M3 (done, coarse):** cross-process coordination with whole-file `flock` on `<path>-lock` and a file-backed snapshot registry `<path>-snaps`; each transaction refreshes from the WAL. A later refinement can replace the coarse lock + rescan with a shared-memory index (`std.SharedReadWriteMap`) and byte-range locks, plus group commit.
-4. **M4 — Less contention / richer SQL:** B-tree index and page free-space reclamation/merges; row-level conflict detection/merge for updates to different rows on the same hot page; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum.
+4. **M4 (B+tree tables done) — Less contention / richer SQL:** secondary indexes, B+tree point/range fast paths and UPDATE of key columns; leaf merges/freelist/free-space reclamation and vacuum; overflow pages; row-level conflict detection/merge for updates to different rows on the same hot page; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum.
 5. **M5 — Verification:** model-check the commit/checkpoint/recovery protocol with `pkg/verify`; crash-injection tests over `std.sys.MemFs`; differential checks against stock `sqlite3` through bsqlite's oracle once the SQL/file format is compatible.

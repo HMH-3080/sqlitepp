@@ -81,6 +81,7 @@ test "catalog round-trips table and column metadata" {
         TableInfo {
             name: "users",
             root: 3,
+            pk_col: 0,
             cols: [
                 Column { name: "id", kind: .Int },
                 Column { name: "name", kind: .Text },
@@ -89,6 +90,7 @@ test "catalog round-trips table and column metadata" {
         TableInfo {
             name: "notes",
             root: 9,
+            pk_col: NO_PK,
             cols: [
                 Column { name: "body", kind: .Text },
             ],
@@ -99,6 +101,7 @@ test "catalog round-trips table and column metadata" {
     assert back.len() == 2
     assert back[0].name == "users"
     assert back[0].root == 3
+    assert back[0].pk_col == 0
     assert back[0].cols.len() == 2
     assert back[0].cols[0].name == "id"
     assert back[0].cols[0].kind is .Int
@@ -106,6 +109,7 @@ test "catalog round-trips table and column metadata" {
     assert back[0].cols[1].kind is .Text
     assert back[1].name == "notes"
     assert back[1].root == 9
+    assert back[1].pk_col == NO_PK
     assert back[1].cols.len() == 1
     assert back[1].cols[0].name == "body"
 }

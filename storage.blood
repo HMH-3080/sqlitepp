@@ -8,11 +8,12 @@
 namespace sqlpp
 
 pub const NONE_PAGE: u64 = 0xffff_ffff_ffff_ffff
+pub const NO_PK: u64 = 0xffff_ffff_ffff_ffff
 
 const PAGE_HEADER: u64 = 16
 const SLOT_SIZE: u64 = 4
-/// Little-endian u32 for the ASCII bytes `CAT1`.
-priv const CATALOG_MAGIC: u32 = 0x3154_4143
+/// Little-endian u32 for the ASCII bytes `CAT2`.
+priv const CATALOG_MAGIC: u32 = 0x3254_4143
 
 /// Column storage kind supported by the SQL subset.
 @derive(Copy, Eq)
@@ -49,6 +50,9 @@ pub struct Column {
 pub struct TableInfo {
     pub name: str
     pub root: u64
+    /// Column index that aliases the B-tree rowid (`INTEGER PRIMARY KEY`), or
+    /// `NO_PK` when the table has only the hidden rowid.
+    pub pk_col: u64
     pub cols: Vec<Column>
 }
 
@@ -213,6 +217,7 @@ pub fn encode_catalog(tables: Vec<TableInfo>) -> std.bytes.Bytes fails { Error }
         out.push_u16_le(t.name.len().to_u16())
         out.push_str(t.name)
         out.push_u64_le(t.root)
+        out.push_u64_le(t.pk_col)
         out.push_u16_le(t.cols.len().to_u16())
         for c in t.cols {
             out.push_u16_le(c.name.len().to_u16())
@@ -259,6 +264,7 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Vec<TableInfo> fails { Error } {
         let name_len = take_u16(page, mut pos)?
         let tname = take_str(page, mut pos, name_len)?
         let root = take_u64(page, mut pos)?
+        let pk_col = take_u64(page, mut pos)?
         let col_count = take_u16(page, mut pos)?
         let cols: Vec<Column> = []
         let ci: u64 = 0
@@ -278,7 +284,7 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Vec<TableInfo> fails { Error } {
             cols.push(Column { name: cname, kind })
             ci += 1
         }
-        out.push(TableInfo { name: tname, root, cols })
+        out.push(TableInfo { name: tname, root, pk_col, cols })
         ti += 1
     }
     out

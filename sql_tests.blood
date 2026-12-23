@@ -286,6 +286,84 @@ test "SQL concurrent UPDATE/DELETE on disjoint tables commit, same table conflic
     }
 }
 
+priv fn t_long_text(n: u64) -> str {
+    let s: str = ""
+    let i: u64 = 0
+    while i < n {
+        s.push("x")
+        i += 1
+    }
+    s
+}
+
+test "SQL B-tree tables order by INTEGER PRIMARY KEY, reject duplicates and split pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-btree-sql")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO kv VALUES (5, 'five')")?)?
+        t_changed(db.exec("INSERT INTO kv VALUES (1, 'one')")?)?
+        t_changed(db.exec("INSERT INTO kv VALUES (3, 'three')")?)?
+        let (_, rows) = t_rows(db.exec("SELECT id, v FROM kv")?)?
+        assert rows.len() == 3
+        assert t_is_int(rows[0][0], 1) && t_is_text(rows[0][1], "one")
+        assert t_is_int(rows[1][0], 3) && t_is_text(rows[1][1], "three")
+        assert t_is_int(rows[2][0], 5) && t_is_text(rows[2][1], "five")
+
+        // Duplicate INTEGER PRIMARY KEY is rejected by the B-tree.
+        assert t_sql_fails(mut db, "INSERT INTO kv VALUES (3, 'dup')")?
+
+        // NULL in an INTEGER PRIMARY KEY column assigns max + 1.
+        t_changed(db.exec("INSERT INTO kv VALUES (NULL, 'auto')")?)?
+        let (_, rows2) = t_rows(db.exec("SELECT id FROM kv WHERE v = 'auto'")?)?
+        assert rows2.len() == 1 && t_is_int(rows2[0][0], 6)
+
+        // Updating the key column is refused; other columns update fine.
+        assert t_sql_fails(mut db, "UPDATE kv SET id = 9 WHERE id = 1")?
+        assert t_affected(db.exec("UPDATE kv SET v = 'ONE' WHERE id = 1")?)? == 1
+        let (_, r_one) = t_rows(db.exec("SELECT v FROM kv WHERE id = 1")?)?
+        assert r_one.len() == 1 && t_is_text(r_one[0][0], "ONE")
+
+        // A table without INTEGER PRIMARY KEY gets hidden auto rowids.
+        t_changed(db.exec("CREATE TABLE log (v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO log VALUES ('a')")?)?
+        t_changed(db.exec("INSERT INTO log VALUES ('b')")?)?
+        t_changed(db.exec("INSERT INTO log VALUES ('c')")?)?
+        assert t_affected(db.exec("DELETE FROM log WHERE v = 'b'")?)? == 1
+        let (_, rlog) = t_rows(db.exec("SELECT v FROM log")?)?
+        assert rlog.len() == 2
+        assert t_is_text(rlog[0][0], "a") && t_is_text(rlog[1][0], "c")
+        t_changed(db.exec("INSERT INTO log VALUES ('d')")?)?
+        let (_, rlog2) = t_rows(db.exec("SELECT v FROM log")?)?
+        assert rlog2.len() == 3 && t_is_text(rlog2[2][0], "d")
+
+        // Force leaf and internal splits inside one explicit transaction.
+        let long = t_long_text(500)
+        let tx = db.begin_tx(.Snapshot)?
+        let i: u64 = 0
+        while i < 160 {
+            let sql: str = "INSERT INTO kv VALUES (${1000 + i}, '${long}')"
+            t_changed(tx.exec(db, sql)?)?
+            i += 1
+        }
+        let _ = t_committed(db.commit_tx(move tx)?)?
+        let (_, rsplit) = t_rows(db.exec("SELECT id FROM kv")?)?
+        assert rsplit.len() == 164
+        assert t_is_int(rsplit[0][0], 1)
+        assert t_is_int(rsplit[1][0], 3)
+        assert t_is_int(rsplit[2][0], 5)
+        assert t_is_int(rsplit[3][0], 6)
+        assert t_is_int(rsplit[4][0], 1000)
+        assert t_is_int(rsplit[163][0], 1159)
+        let (_, rspot) = t_rows(db.exec("SELECT v FROM kv WHERE id = 1080")?)?
+        assert rspot.len() == 1 && t_is_text(rspot[0][0], long)
+    }
+}
+
 test "SQL rollback hides buffered writes that were visible inside the tx" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-rb")?

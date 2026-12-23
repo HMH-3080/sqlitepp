@@ -15,6 +15,7 @@ pub enum CmpOp {
 pub struct ColSpec {
     pub name: str
     pub kind: ColKind
+    pub primary: bool
 }
 
 pub struct Pred {
@@ -268,11 +269,13 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
         } else {
             fail Error.Sql { msg: "unsupported column type: $tname" }
         }
+        let primary = false
         if tok_is_word(p, "PRIMARY") {
             p.pos += 1
             expect_word(mut p, "KEY")?
+            primary = true
         }
-        cols.push(ColSpec { name: cname, kind })
+        cols.push(ColSpec { name: cname, kind, primary })
         if tok_is_sym(p, ",") {
             p.pos += 1
         } else {
