@@ -61,6 +61,9 @@ pub struct Column {
 pub struct TableInfo {
     pub name: str
     pub root: u64
+    /// Per-table metadata page storing the mutable B-tree root pointer
+    /// (0 for legacy/synthetic catalogs whose root lives directly in page 0).
+    pub meta: u64 = 0
     /// Column index that aliases the B-tree rowid (`INTEGER PRIMARY KEY`), or
     /// `NO_PK` when the table has only the hidden rowid.
     pub pk_col: u64
@@ -272,7 +275,7 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
     for t in catalog.tables {
         out.push_u16_le(t.name.len().to_u16())
         out.push_str(t.name)
-        out.push_u64_le(t.root)
+        out.push_u64_le(if t.meta != 0 { t.meta } else { t.root })
         out.push_u64_le(t.pk_col)
         out.push_u16_le(t.cols.len().to_u16())
         for c in t.cols {
@@ -379,7 +382,7 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
             })
             ci += 1
         }
-        out.push(TableInfo { name: tname, root, pk_col, cols })
+        out.push(TableInfo { name: tname, root, meta: root, pk_col, cols })
         ti += 1
     }
     if pos + 4 > page.len() { fail Error.Corrupt }
@@ -414,6 +417,23 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
         ii += 1
     }
     Catalog { tables: out, indexes, free_head }
+}
+
+/// Per-table metadata page: 4-byte magic `TMET`, reserved u32, root page id
+/// at offset 8, rest zero. Keeps table root updates off shared catalog page 0.
+priv const META_MAGIC: u32 = 0x5445_4d54
+
+pub fn encode_meta_page(root: u64) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    p.put_u32_le(0, META_MAGIC)
+    p.put_u64_le(8, root)
+    p
+}
+
+pub fn decode_meta_page(p: std.bytes.Bytes) -> Option<u64> {
+    if p.len() < 16 { return .None }
+    if b_u32(p, 0) != META_MAGIC { return .None }
+    .Some(b_u64(p, 8))
 }
 
 // ---------------------------------------------------------------------------

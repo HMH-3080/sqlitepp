@@ -519,6 +519,17 @@ pub fn SqlTx.exec_prepared(mut tx: SqlTx, db: Db, p: Prepared, params: Vec<Value
     exec_sql_tx_stmt(mut tx, db, move stmt)?
 }
 
+priv fn sql_cache_invalid(wtx: WriteTx, cat: Catalog) -> bool {
+    if wtx.has_dirty(0) { return true }
+    let i: u64 = 0
+    while i < cat.tables.len() {
+        let m = cat.tables[i].meta
+        if m != 0 && wtx.has_dirty(m) { return true }
+        i += 1
+    }
+    false
+}
+
 priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
     match stmt {
         .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
@@ -529,9 +540,22 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult n
             exec_stmt(db.engine, mut tx.tx, Stmt.Vacuum)?
         },
         other => {
-            if tx.tx.has_dirty(0) {
+            let cache_bad = match tx.cat_cache {
+                .Some(c) => sql_cache_invalid(tx.tx, c),
+                .None => false,
+            }
+            if cache_bad || tx.tx.has_dirty(0) {
                 tx.cat_cache = .None
-                exec_stmt(db.engine, mut tx.tx, move other)?
+                let res: Result<ExecResult, Error> = try {
+                    .Ok(exec_stmt(db.engine, mut tx.tx, move other)?)
+                } catch { err => .Err(err) }
+                match res {
+                    .Ok(out) => {
+                        if tx.tx.has_dirty(0) { tx.cat_cache = .None }
+                        out
+                    },
+                    .Err(err) => { tx.cat_cache = .None; fail err },
+                }
             } else {
                 let catalog: Catalog = match tx.cat_cache {
                     .Some(c) => c.clone(),
@@ -546,7 +570,10 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult n
                 } catch { err => .Err(err) }
                 match res {
                     .Ok(out) => {
-                        if tx.tx.has_dirty(0) { tx.cat_cache = .None }
+                        match tx.cat_cache {
+                            .Some(c) => if sql_cache_invalid(tx.tx, c) { tx.cat_cache = .None },
+                            .None => {},
+                        }
                         out
                     },
                     .Err(err) => {
@@ -794,7 +821,32 @@ priv fn load_catalog(e: view Engine, mut tx: WriteTx) -> Catalog needs { std.sys
         .None => Catalog { tables: [], indexes: [], free_head: NONE_PAGE },
         .Some(v) => {
             let page = std.bytes.Bytes.from_vec(move v)
-            decode_catalog(page)?
+            let cat = decode_catalog(page)?
+            let ti: u64 = 0
+            while ti < cat.tables.len() {
+                let meta = cat.tables[ti].meta
+                if meta != 0 {
+                    let mpv: Option<Vec<u8>> = try {
+                        .Some(tx.read(e, meta)?)
+                    } catch {
+                        Error.NotFound => .None,
+                        err => fail err,
+                    }
+                    let resolved: Option<u64> = match mpv {
+                        .Some(pv) => {
+                            let mp = std.bytes.Bytes.from_vec(move pv)
+                            decode_meta_page(mp)
+                        },
+                        .None => Option<u64>.None,
+                    }
+                    match resolved {
+                        .Some(root) => { cat.tables[ti].root = root },
+                        .None => { cat.tables[ti].meta = 0 },
+                    }
+                }
+                ti += 1
+            }
+            cat
         },
     }
 }
@@ -807,19 +859,41 @@ priv fn write_catalog(mut tx: WriteTx, catalog: Catalog) fails { Error } {
 /// Writes `catalog`'s table/index roots onto a freshly decoded page 0 so the
 /// freelist head (updated by B-tree page alloc/free during the statement) is
 /// preserved instead of overwritten by the stale in-memory value.
+priv fn write_meta_root(mut tx: WriteTx, meta_page: u64, root: u64) fails { Error } {
+    let mp = encode_meta_page(root)
+    tx.write(meta_page, mp.view_of())?
+}
+
+/// Persists table root changes into each table's own metadata page (avoiding
+/// shared catalog page 0); legacy tables without meta pages and secondary
+/// index roots still use page 0.
 priv fn write_catalog_roots(e: view Engine, mut tx: WriteTx, catalog: Catalog) needs { std.sys.Fs } fails { Error } {
     let fresh = load_catalog(e, mut tx)?
+    let page0_dirty = false
     let i: u64 = 0
     while i < catalog.tables.len() {
-        fresh.tables[i].root = catalog.tables[i].root
+        let m = catalog.tables[i].meta
+        if m != 0 {
+            if catalog.tables[i].root != fresh.tables[i].root {
+                write_meta_root(mut tx, m, catalog.tables[i].root)?
+            }
+        } else if catalog.tables[i].root != fresh.tables[i].root {
+            fresh.tables[i].root = catalog.tables[i].root
+            page0_dirty = true
+        }
         i += 1
     }
     let j: u64 = 0
-    while j < catalog.indexes.len() {
-        fresh.indexes[j].root = catalog.indexes[j].root
+    while j < catalog.indexes.len() && j < fresh.indexes.len() {
+        if catalog.indexes[j].root != fresh.indexes[j].root {
+            fresh.indexes[j].root = catalog.indexes[j].root
+            page0_dirty = true
+        }
         j += 1
     }
-    write_catalog(mut tx, fresh)?
+    if page0_dirty {
+        write_catalog(mut tx, fresh)?
+    }
 }
 
 priv fn table_index(schema: Vec<TableInfo>, name: str) -> u64 fails { Error } {
@@ -911,6 +985,8 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     let root = btree_alloc_page(e, mut tx)?
     let root_page = btree_empty_leaf()
     tx.write(root, root_page.view_of())?
+    let meta_page = btree_alloc_page(e, mut tx)?
+    write_meta_root(mut tx, meta_page, root)?
     let auto_cols: Vec<u64> = []
     let auto_roots: Vec<u64> = []
     let auto_names: Vec<str> = []
@@ -933,7 +1009,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     // Reload page 0: allocations may have popped freelist pages and updated the
     // free head, which must be preserved in the new catalog.
     let fresh = load_catalog(e, mut tx)?
-    fresh.tables.push(TableInfo { name: table.clone(), root, pk_col, cols: tcols })
+    fresh.tables.push(TableInfo { name: table.clone(), root, meta: meta_page, pk_col, cols: tcols })
     let j: u64 = 0
     while j < auto_cols.len() {
         let ac = auto_cols[j]
@@ -1337,7 +1413,9 @@ priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, catalog: Ca
         }
         k += 1
     }
+    let meta_page = catalog.tables[ti].meta
     btree_free_tree(e, mut tx, catalog.tables[ti].root)?
+    if meta_page != 0 { btree_free_page(e, mut tx, meta_page)? }
     let fresh = load_catalog(e, mut tx)?
     let ti2 = table_index(fresh.tables, table)?
     let dropped_table = try { fresh.tables.remove(ti2)? } catch { _ => fail Error.Corrupt }
@@ -2778,13 +2856,16 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
     for es in move tentries {
         let info = catalog.tables[t]
         let built = btree_bulk_build(e, mut tx, move es, next_id)?
+        let meta_id = built.next_page
+        write_meta_root(mut tx, meta_id, built.root)?
         new_tables.push(TableInfo {
             name: info.name.clone(),
             root: built.root,
+            meta: meta_id,
             pk_col: info.pk_col,
             cols: info.cols.clone(),
         })
-        next_id = built.next_page
+        next_id = meta_id + 1
         t += 1
     }
     let new_indexes: Vec<IndexInfo> = []

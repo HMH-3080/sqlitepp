@@ -431,3 +431,41 @@ test "shared checkpoint checksum detects corrupted main page on reopen" {
         assert detected
     }
 }
+
+test "shared engines: root splits on separate tables write per-table meta pages without conflicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-meta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db0 = Db.open_shared(path)?
+        let setup: Result<(), Error> = try {
+            let _ = db0.exec("CREATE TABLE mt1 (id INTEGER PRIMARY KEY, v TEXT)")?
+            let _ = db0.exec("CREATE TABLE mt2 (id INTEGER PRIMARY KEY, v TEXT)")?
+            .Ok(())
+        } catch { err => .Err(err) }
+        Db.close(move db0)
+        match setup { .Ok(_) => {}, .Err(err) => fail err }
+
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        let n: u64 = 1
+        let long = t_long_text(300)
+        while n <= 80 {
+            let s1: str = "INSERT INTO mt1 VALUES (${n}, '${long}')"
+            let s2: str = "INSERT INTO mt2 VALUES (${n}, '${long}')"
+            match tx1.exec(db1, s1)? { .Changed { .. } => {}, .Rows { .. } => assert false }
+            match tx2.exec(db2, s2)? { .Changed { .. } => {}, .Rows { .. } => assert false }
+            n += 1
+        }
+        let c1 = db1.commit_tx(move tx1)?
+        let c2 = db2.commit_tx(move tx2)?
+        assert c1 is .Committed && c2 is .Committed
+        let (_, r1) = t_rows(db1.exec("SELECT COUNT(*) FROM mt1")?)?
+        let (_, r2) = t_rows(db2.exec("SELECT COUNT(*) FROM mt2")?)?
+        assert t_is_int(r1[0][0], 80) && t_is_int(r2[0][0], 80)
+        Db.close(move db1)
+        Db.close(move db2)
+    }
+}

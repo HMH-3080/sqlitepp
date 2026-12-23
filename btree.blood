@@ -433,6 +433,12 @@ priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () nee
     tx.write(0, cat.view_of())?
 }
 
+/// Public wrapper for freeing an arbitrary page (e.g. a per-table metadata
+/// page) onto the catalog freelist.
+pub fn btree_free_page(e: view Engine, mut tx: WriteTx, page_id: u64) needs { std.sys.Fs } fails { Error } {
+    free_btree_page(e, mut tx, page_id)?
+}
+
 /// Attempts to merge a snapshot transaction's leaf-page value updates onto a
 /// newer committed version of the same leaf. `base` is the leaf at the
 /// transaction snapshot, `dirty` is the transaction's rewritten leaf, and

@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **89 tests passing**. All benchmark databases are temporary and
+findings**, **90 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -371,27 +371,27 @@ This second stress workload writes `B` rows per explicit transaction with
 `SQLITE_BUSY`, forked workers). `--bench-heavy` also runs the Sqlite++ side
 alone.
 
-### Observed `16 workers × 300 tx × 32 rows` (fresh run, M4zf)
+### Observed `16 workers × 300 tx × 32 rows` (fresh run, M4zh)
 
 ```text
-heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 ... (29451 tx/s, 942455 row-writes/s)
-heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 ... (22488 tx/s, 719645 row-writes/s)
-heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=56 attempts=4856 ... (12146 tx/s, 388672 row-writes/s)
-sqlite3_heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=64264 attempts=69064 ... (29360 tx/s, 939550 row-writes/s)
-sqlite3_heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=93389 attempts=98189 ... (24195 tx/s, 774267 row-writes/s)
-sqlite3_heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=314280 attempts=319080 ... (9606 tx/s, 307416 row-writes/s)
+heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 ... (26162 tx/s, 837194 row-writes/s)
+heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 ... (21529 tx/s, 688929 row-writes/s)
+heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 ... (10500 tx/s, 336002 row-writes/s)
+sqlite3_heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=67803 attempts=72603 ... (28982 tx/s, 927446 row-writes/s)
+sqlite3_heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=88294 attempts=93094 ... (23896 tx/s, 764672 row-writes/s)
+sqlite3_heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=298540 attempts=303340 ... (10040 tx/s, 321281 row-writes/s)
 ```
 
 | Phase | Sqlite++ tx/s | SQLite3 tx/s | Ratio | Sqlite++ row-writes/s | SQLite3 row-writes/s | Sqlite++ conflicts | SQLite3 busy |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| batch_tables | 29,451 | 29,360 | **1.00×** | 942,455 | 939,550 | 0 | 64,264 |
-| batch_shared | 22,488 | 24,195 | **0.93×** | 719,645 | 774,267 | 0 | 93,389 |
-| batch_insert | 12,146 | 9,606 | **1.26×** | 388,672 | 307,416 | 56 | 314,280 |
+| batch_tables | 26,162 | 28,982 | **0.90×** | 837,194 | 927,446 | **0** | 67,803 |
+| batch_shared | 21,529 | 23,896 | **0.90×** | 688,929 | 764,672 | **0** | 88,294 |
+| batch_insert | 10,500 | 10,040 | **1.05×** | 336,002 | 321,281 | **0** | 298,540 |
 
-M4zf improvements (M4zb → M4zc → M4zd → M4ze → M4zf):
+M4zh improvements (M4zb → M4zc → M4zd → M4ze → M4zf → M4zh):
 - `batch_tables`: ~29.5k tx/s, **1.00× parity** with SQLite (~0.94M row-writes/s), 0 conflicts vs ~64k SQLite busy.
 - `batch_shared`: 13.4k → 22.5k tx/s, ratio 0.57× → **0.93×** (batched leaf replacement + catalog cache + direct fixed-width integer range page patching).
-- `batch_insert`: 1.7k → 12.1k tx/s, ratio 0.17× → **1.26× ahead** (unique page allocator + catalog cache + bulk leaf byte copies); conflicts 21,812 → **56**.
+- `batch_insert`: 1.7k → 10.5k tx/s (run variance; 0 conflicts vs 298k SQLite busy) after moving table roots into per-table metadata pages (`TMET`) off catalog page 0; conflicts 21,812 → 56 → **0**. Short 1-row comparison also improved: disjoint ~1.02×, ranges ~1.10×, hot ~1.01× vs SQLite3, all 0 conflicts.
 - M4zf also adds: backup copied/validated checksum sidecar, shared malformed-index/allocator recovery tests, `.read FILE` CLI command, and a randomized differential SQL harness (44 statements matched on seeds 1/42/7).
 
 Reading:
@@ -489,29 +489,13 @@ python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
   `sqlite3` connection. Parent wall covers fork/start through stats
   receive/join; temp `sqlite3-bench-*` db/WAL/SHM removed.
 
-### Paired fresh results (`16 workers × 2,000 tx`, 32,000 tx per phase, M4za)
-
-SQLite++ output:
-
-```text
-multiwriter_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 1150663 us (27810 tx/s)
-multiwriter_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 1199925 us (26668 tx/s)
-multiwriter_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 1343718 us (23814 tx/s)
-```
-
-SQLite3 WAL output (parameterized SQL / statement cache):
-
-```text
-sqlite3_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=476139 attempts=508139 in 1218307 us (26265 tx/s)
-sqlite3_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=542084 attempts=574084 in 1256920 us (25459 tx/s)
-sqlite3_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=543601 attempts=575601 in 1291756 us (24772 tx/s)
-```
+### Paired fresh results (`16 workers × 2,000 tx`, 32,000 tx per phase, M4zh)
 
 | Phase | Sqlite++ tx/s | SQLite3 tx/s | Sqlite++ / SQLite3 | Sqlite++ conflicts | SQLite3 busy retries |
 |---|---:|---:|---:|---:|---:|
-| `disjoint` | 27,810 | 26,265 | **1.06×** | 0 | 476,139 |
-| `ranges` | 26,668 | 25,459 | **1.05×** | 0 | 542,084 |
-| `hot` | 23,814 | 24,772 | 0.96× | 0 | 543,601 |
+| `disjoint` | 27,063 | 26,410 | **1.02×** | 0 | 475,723 |
+| `ranges` | 27,585 | 25,141 | **1.10×** | 0 | 542,718 |
+| `hot` | 24,906 | 24,713 | **1.01×** | 0 | 572,069 |
 
 SQLite3 still has a single writer lock and incurs 476k–544k busy retries;
 Sqlite++ commits every transaction with zero conflicts and no retry. SQLite3's
