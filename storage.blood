@@ -12,8 +12,8 @@ pub const NO_PK: u64 = 0xffff_ffff_ffff_ffff
 
 const PAGE_HEADER: u64 = 16
 const SLOT_SIZE: u64 = 4
-/// Little-endian u32 for the ASCII bytes `CAT5`.
-priv const CATALOG_MAGIC: u32 = 0x3554_4143
+/// Little-endian u32 for the ASCII bytes `CAT6`.
+priv const CATALOG_MAGIC: u32 = 0x3654_4143
 /// Little-endian u32 for the ASCII bytes `FREE` that starts a free page.
 priv const FREE_MAGIC: u32 = 0x4545_5246
 /// Free-page header: u32 magic, u32 reserved, u64 next free page id.
@@ -68,7 +68,9 @@ pub struct TableInfo {
 pub struct IndexInfo {
     pub name: str
     pub table: str
-    pub col: u64
+    /// Indexed column ordinals in tuple order (one entry for single-column
+    /// indexes; two or more for composite indexes).
+    pub cols: Vec<u64>
     pub root: u64
     pub unique: bool
     pub auto: bool
@@ -253,9 +255,9 @@ priv fn kind_byte(kind: ColKind) -> u8 {
     if kind is .Int { 1 } else { 2 }
 }
 
-/// Serializes the catalog (CAT5: magic, table count, freelist head, tables with
-/// column constraint flags, index count, indexes with unique/auto flags); fails
-/// `Error.Sql` when it cannot fit page 0.
+/// Serializes the catalog (CAT6: magic, table count, freelist head, tables with
+/// column constraint flags, index count, indexes with column tuples and
+/// unique/auto flags); fails `Error.Sql` when it cannot fit page 0.
 pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
     let out = std.bytes.Bytes.new()
     out.push_u32_le(CATALOG_MAGIC)
@@ -281,7 +283,10 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
         out.push_str(idx.name)
         out.push_u16_le(idx.table.len().to_u16())
         out.push_str(idx.table)
-        out.push_u64_le(idx.col)
+        out.push_u16_le(idx.cols.len().to_u16())
+        for col in idx.cols {
+            out.push_u64_le(col)
+        }
         out.push_u64_le(idx.root)
         let flags: u8 = (if idx.unique { 1 } else { 0 }) | (if idx.auto { 2 } else { 0 })
         out.push_byte(flags)
@@ -381,7 +386,13 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
         let iname = take_str(page, mut pos, iname_len)?
         let tname_len = take_u16(page, mut pos)?
         let itable = take_str(page, mut pos, tname_len)?
-        let col = take_u64(page, mut pos)?
+        let col_count = take_u16(page, mut pos)?
+        let cols: Vec<u64> = []
+        let k: u64 = 0
+        while k < col_count {
+            cols.push(take_u64(page, mut pos)?)
+            k += 1
+        }
         let root = take_u64(page, mut pos)?
         if pos >= page.len() { fail Error.Corrupt }
         let flags = page.byte(pos)
@@ -389,7 +400,7 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
         indexes.push(IndexInfo {
             name: iname,
             table: itable,
-            col,
+            cols,
             root,
             unique: (flags & 1) != 0,
             auto: (flags & 2) != 0,

@@ -113,7 +113,7 @@ pub struct JoinClause {
 
 pub enum Stmt {
     Create { table: str, cols: Vec<ColSpec> }
-    CreateIndex { name: str, table: str, col: str, unique: bool }
+    CreateIndex { name: str, table: str, cols: Vec<str>, unique: bool }
     DropTable { table: str }
     DropIndex { name: str }
     AlterRename { table: str, new_name: str }
@@ -397,9 +397,18 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
         expect_word(mut p, "ON")?
         let table = take_name(mut p)?
         expect_sym(mut p, "(")?
-        let col = take_name(mut p)?
+        let cols: Vec<str> = []
+        let more = true
+        while more {
+            cols.push(take_name(mut p)?)
+            if tok_is_sym(p, ",") {
+                p.pos += 1
+            } else {
+                more = false
+            }
+        }
         expect_sym(mut p, ")")?
-        return Stmt.CreateIndex { name, table, col, unique: unique_idx }
+        return Stmt.CreateIndex { name, table, cols, unique: unique_idx }
     }
     if unique_idx { fail Error.Sql { msg: "expected INDEX after UNIQUE" } }
     expect_word(mut p, "TABLE")?

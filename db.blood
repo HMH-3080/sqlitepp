@@ -182,8 +182,13 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
             out.push(" ON ")
             out.push(catalog.indexes[k].table.clone())
             out.push(" (")
-            let cname = column_name_of(catalog, catalog.indexes[k].table, catalog.indexes[k].col)?
-            out.push(cname)
+            let ic: u64 = 0
+            while ic < catalog.indexes[k].cols.len() {
+                if ic > 0 { out.push(", ") }
+                let cname = column_name_of(catalog, catalog.indexes[k].table, catalog.indexes[k].cols[ic])?
+                out.push(cname)
+                ic += 1
+            }
             out.push(");\n")
         }
         k += 1
@@ -324,7 +329,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs } fails
     let data: Vec<u8> = try {
         std.sys.Fs.read(source)?
     } catch { std.sys.IoError { .. } => fail Error.Io }
-    let is_binary: bool = data.len() >= 4 && data[0] == 0x43 && data[1] == 0x41 && data[2] == 0x54 && data[3] == 0x35
+    let is_binary: bool = data.len() >= 4 && data[0] == 0x43 && data[1] == 0x41 && data[2] == 0x54 && data[3] == 0x36
     let script: str = if is_binary {
         let bdb = Db.open(source)?
         let text = Db.dump_sql(mut bdb)?
@@ -714,7 +719,7 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
             let catalog = load_catalog(e, mut tx)?
             match move other {
                 .Create { table, cols } => exec_create(e, mut tx, table, cols, catalog)?,
-                .CreateIndex { name, table, col, unique } => exec_create_index(e, mut tx, name, table, col, unique, catalog)?,
+                .CreateIndex { name, table, cols, unique } => exec_create_index(e, mut tx, name, table, cols, unique, catalog)?,
                 .DropTable { table } => exec_drop_table(e, mut tx, table, catalog)?,
                 .DropIndex { name } => exec_drop_index(e, mut tx, name, catalog)?,
                 .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
@@ -802,7 +807,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
         fresh.indexes.push(IndexInfo {
             name: iname,
             table: table.clone(),
-            col: ac,
+            cols: [ac],
             root: ar,
             unique: true,
             auto: true,
@@ -813,26 +818,67 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     .Changed { affected: 0 }
 }
 
+/// Order-preserving 64-bit prefix key for a TEXT value: the first 8 UTF-8
+/// bytes padded with zeros, so unsigned key order is non-decreasing with
+/// bytewise text order. Strings sharing the first 8 bytes share a bucket and
+/// are distinguished by full predicate rechecking.
+priv fn text_prefix_key(s: str) -> u64 {
+    let h: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        let b: u8 = if i < s.len() { s.byte(i) } else { 0 }
+        h = (h << 8) | b.to_u64()
+        i += 1
+    }
+    h
+}
+
 /// Secondary index key for one column value: NULLs are not indexed; Int uses
-/// the same order-preserving rowid key transform as the table B-tree; Text is
-/// hashed with FNV-1a 64 (equality-only index, rows are still rechecked by the
-/// full predicate after fetching).
+/// the same order-preserving rowid key transform as the table B-tree; Text
+/// uses `text_prefix_key` (order-preserving buckets, equality + range).
 priv fn index_key_for(v: Value, kind: ColKind) -> Option<u64> {
     match v {
         .Null => .None,
         .Int(n) => if kind is .Int { .Some(btree_key_of_rowid(n)) } else { .None },
-        .Text(s) => if kind is .Text { .Some(index_text_hash(s)) } else { .None },
+        .Text(s) => if kind is .Text { .Some(text_prefix_key(s)) } else { .None },
     }
 }
 
-priv fn index_text_hash(s: str) -> u64 {
-    let h: u64 = std.hash.FNV_BASIS
+/// Hash key for a composite index tuple; any NULL component skips the row.
+priv fn composite_key_values(vals: Vec<Value>) -> Option<u64> {
+    let b = std.bytes.Bytes.new()
+    for v in vals {
+        match v {
+            .Null => return .None,
+            .Int(n) => {
+                b.push_byte(1)
+                b.push_u64_le(n.to_u64())
+            },
+            .Text(s) => {
+                b.push_byte(2)
+                b.push_u32_le(s.len().to_u32())
+                b.push_str(s)
+            },
+        }
+    }
+    .Some(std.hash.xxh64(b.view_of(), 0x9e37_79b9_7f4a_7c15))
+}
+
+priv fn index_key_values(ci_list: Vec<u64>, cols: Vec<Column>, vals: Vec<Value>) -> Option<u64> {
+    if ci_list.len() == 1 {
+        return index_key_for(vals[0], cols[ci_list[0]].kind)
+    }
+    composite_key_values(vals)
+}
+
+priv fn same_index_tuple(a: Vec<Value>, b: Vec<Value>) -> bool {
+    if a.len() != b.len() { return false }
     let i: u64 = 0
-    while i < s.len() {
-        h = (h ^ s.byte(i).to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+    while i < a.len() {
+        if !same_col_value(a[i], b[i]) { return false }
         i += 1
     }
-    h
+    true
 }
 
 /// Adds `rowid_key` to the sorted rowid list stored at `key`, creating the key
@@ -904,14 +950,14 @@ priv fn same_col_value(a: Value, b: Value) -> bool {
     }
 }
 
-/// Whether adding `new_value` to unique index `idx` would collide with a row
-/// whose rowid key is not in `old_ids` (rows being replaced by UPDATE). Int
-/// index keys are exact; Text indexes compare actual column values so FNV hash
-/// collisions between distinct strings do not reject valid rows.
-priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: IndexInfo, cols: Vec<Column>, new_value: Value, old_ids: Set<u64>) -> bool needs { std.sys.Fs } fails { Error } {
-    let ci = idx.col
-    let kind = cols[ci].kind
-    match index_key_for(new_value, kind) {
+/// Whether adding a row with indexed tuple `new_vals` to unique index `idx`
+/// would collide with a row whose rowid key is not in `old_ids` (rows being
+/// replaced by UPDATE). Existing rows are fetched and compared by full tuple
+/// values so single-column buckets and composite hash collisions do not
+/// reject distinct tuples.
+priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: IndexInfo, cols: Vec<Column>, new_vals: Vec<Value>, old_ids: Set<u64>) -> bool needs { std.sys.Fs } fails { Error } {
+    let ci_list = idx.cols
+    match index_key_values(ci_list, cols, new_vals) {
         .None => false,
         .Some(key) => {
             match btree_get(e, mut tx, idx.root, key)? {
@@ -920,12 +966,21 @@ priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: I
                     let ids = decode_rowid_list(list)?
                     for rid in move ids {
                         if !old_ids.contains(rid) {
-                            if kind is .Int { return true }
                             match btree_get(e, mut tx, table_root, rid)? {
                                 .Some(rb) => {
                                     let row = decode_row(std.bytes.Bytes.from_vec(move rb))?
-                                    if ci >= row.len() { fail Error.Corrupt }
-                                    if same_col_value(row[ci], new_value) { return true }
+                                    let all = true
+                                    let i: u64 = 0
+                                    while i < ci_list.len() {
+                                        let ci = ci_list[i]
+                                        if ci >= row.len() { fail Error.Corrupt }
+                                        if !same_col_value(row[ci], new_vals[i]) {
+                                            all = false
+                                            break
+                                        }
+                                        i += 1
+                                    }
+                                    if all { return true }
                                 },
                                 .None => fail Error.Corrupt,
                             }
@@ -948,24 +1003,34 @@ priv fn add_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, t
     let i: u64 = 0
     while i < catalog.indexes.len() {
         if catalog.indexes[i].table == table_name {
-            let ci = catalog.indexes[i].col
-            let kind = cols[ci].kind
-            match index_key_for(row[ci].clone(), kind) {
-                .Some(key) => {
-                    if catalog.indexes[i].unique {
-                        let no_old: Set<u64> = Set.new()
-                        if index_conflicts(e, mut tx, table_root, catalog.indexes[i], cols, row[ci].clone(), no_old)? {
-                            fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci].name}" }
+            let ci_list = catalog.indexes[i].cols
+            let vals: Vec<Value> = []
+            let any_null = false
+            let k: u64 = 0
+            while k < ci_list.len() {
+                let v = row[ci_list[k]].clone()
+                if value_is_null(v) { any_null = true }
+                vals.push(v)
+                k += 1
+            }
+            if !any_null {
+                match index_key_values(ci_list, cols, vals) {
+                    .Some(key) => {
+                        if catalog.indexes[i].unique {
+                            let no_old: Set<u64> = Set.new()
+                            if index_conflicts(e, mut tx, table_root, catalog.indexes[i], cols, vals, no_old)? {
+                                fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci_list[0]].name}" }
+                            }
                         }
-                    }
-                    let old_root = catalog.indexes[i].root
-                    let new_root = index_add(e, mut tx, old_root, key, rowid_key)?
-                    if new_root != old_root {
-                        catalog.indexes[i].root = new_root
-                        changed = true
-                    }
-                },
-                .None => {},
+                        let old_root = catalog.indexes[i].root
+                        let new_root = index_add(e, mut tx, old_root, key, rowid_key)?
+                        if new_root != old_root {
+                            catalog.indexes[i].root = new_root
+                            changed = true
+                        }
+                    },
+                    .None => {},
+                }
             }
         }
         i += 1
@@ -979,18 +1044,28 @@ priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
     let i: u64 = 0
     while i < catalog.indexes.len() {
         if catalog.indexes[i].table == table_name {
-            let ci = catalog.indexes[i].col
-            let kind = cols[ci].kind
-            match index_key_for(row[ci].clone(), kind) {
-                .Some(key) => {
-                    let old_root = catalog.indexes[i].root
-                    let new_root = index_remove(e, mut tx, old_root, key, rowid_key)?
-                    if new_root != old_root {
-                        catalog.indexes[i].root = new_root
-                        changed = true
-                    }
-                },
-                .None => {},
+            let ci_list = catalog.indexes[i].cols
+            let vals: Vec<Value> = []
+            let any_null = false
+            let k: u64 = 0
+            while k < ci_list.len() {
+                let v = row[ci_list[k]].clone()
+                if value_is_null(v) { any_null = true }
+                vals.push(v)
+                k += 1
+            }
+            if !any_null {
+                match index_key_values(ci_list, cols, vals) {
+                    .Some(key) => {
+                        let old_root = catalog.indexes[i].root
+                        let new_root = index_remove(e, mut tx, old_root, key, rowid_key)?
+                        if new_root != old_root {
+                            catalog.indexes[i].root = new_root
+                            changed = true
+                        }
+                    },
+                    .None => {},
+                }
             }
         }
         i += 1
@@ -998,7 +1073,7 @@ priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
     changed
 }
 
-priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str, col: str, unique: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str, colnames: Vec<str>, unique: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let i: u64 = 0
     while i < catalog.indexes.len() {
         if catalog.indexes[i].name == name { fail Error.Sql { msg: "index already exists: $name" } }
@@ -1006,27 +1081,40 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
     }
     let ti = table_index(catalog.tables, table)?
     let cols = catalog.tables[ti].cols
-    let ci = column_index(cols, col)?
-    let kind = cols[ci].kind
+    let ci_list: Vec<u64> = []
+    for cname in colnames {
+        let ci = column_index(cols, cname)?
+        if ci_list.contains(ci) { fail Error.Sql { msg: "duplicate column in index: $cname" } }
+        ci_list.push(ci)
+    }
+    if ci_list.len() == 0 { fail Error.Sql { msg: "index must name at least one column" } }
     let table_root = catalog.tables[ti].root
     let rows = btree_collect(e, mut tx, table_root)?
     if unique {
-        let seen: Vec<Value> = []
+        let seen: Vec<Vec<Value>> = []
         let ri: u64 = 0
         while ri < rows.len() {
             let cell = std.bytes.Bytes.from_vec(rows[ri].value.clone())
             let row = decode_row(cell)?
             if row.len() != cols.len() { fail Error.Corrupt }
-            let val = row[ci].clone()
-            if !value_is_null(val) {
+            let vals: Vec<Value> = []
+            let any_null = false
+            let k: u64 = 0
+            while k < ci_list.len() {
+                let v = row[ci_list[k]].clone()
+                if value_is_null(v) { any_null = true }
+                vals.push(v)
+                k += 1
+            }
+            if !any_null {
                 let si: u64 = 0
                 while si < seen.len() {
-                    if same_col_value(seen[si], val) {
-                        fail Error.Sql { msg: "UNIQUE constraint failed: ${table}.${cols[ci].name}" }
+                    if same_index_tuple(seen[si], vals) {
+                        fail Error.Sql { msg: "UNIQUE constraint failed: ${table}.${cols[ci_list[0]].name}" }
                     }
                     si += 1
                 }
-                seen.push(val)
+                seen.push(vals)
             }
             ri += 1
         }
@@ -1040,9 +1128,20 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        match index_key_for(row[ci].clone(), kind) {
-            .Some(key) => { idx_root = index_add(e, mut tx, idx_root, key, rowid_key)? },
-            .None => {},
+        let vals: Vec<Value> = []
+        let any_null = false
+        let k: u64 = 0
+        while k < ci_list.len() {
+            let v = row[ci_list[k]].clone()
+            if value_is_null(v) { any_null = true }
+            vals.push(v)
+            k += 1
+        }
+        if !any_null {
+            match index_key_values(ci_list, cols, vals) {
+                .Some(key) => { idx_root = index_add(e, mut tx, idx_root, key, rowid_key)? },
+                .None => {},
+            }
         }
     }
     // Reload page 0 to keep the latest freelist head, then append metadata.
@@ -1050,7 +1149,7 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
     fresh.indexes.push(IndexInfo {
         name: name.clone(),
         table: table.clone(),
-        col: ci,
+        cols: ci_list,
         root: idx_root,
         unique,
         auto: false,
@@ -1209,23 +1308,31 @@ priv fn check_unique_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, tab
     let ii: u64 = 0
     while ii < catalog.indexes.len() {
         if catalog.indexes[ii].table == table_name && catalog.indexes[ii].unique {
-            let ci = catalog.indexes[ii].col
-            let seen: Vec<Value> = []
+            let ci_list = catalog.indexes[ii].cols
+            let seen: Vec<Vec<Value>> = []
             let r: u64 = 0
             while r < rows.len() {
-                let val = rows[r].row[ci].clone()
-                if !value_is_null(val) {
+                let vals: Vec<Value> = []
+                let any_null = false
+                let k: u64 = 0
+                while k < ci_list.len() {
+                    let v = rows[r].row[ci_list[k]].clone()
+                    if value_is_null(v) { any_null = true }
+                    vals.push(v)
+                    k += 1
+                }
+                if !any_null {
                     let si: u64 = 0
                     while si < seen.len() {
-                        if same_col_value(seen[si], val) {
-                            fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci].name}" }
+                        if same_index_tuple(seen[si], vals) {
+                            fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci_list[0]].name}" }
                         }
                         si += 1
                     }
-                    if index_conflicts(e, mut tx, table_root, catalog.indexes[ii], cols, val, old_ids)? {
-                        fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci].name}" }
+                    if index_conflicts(e, mut tx, table_root, catalog.indexes[ii], cols, vals, old_ids)? {
+                        fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci_list[0]].name}" }
                     }
-                    seen.push(val)
+                    seen.push(vals)
                 }
                 r += 1
             }
@@ -2143,6 +2250,45 @@ priv fn key_range(pk_col: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> KeyRange
     rk
 }
 
+/// Inclusive key bounds for a TEXT index: TEXT predicates use order-preserving
+/// 8-byte prefix keys; both strict and non-strict comparisons include the
+/// boundary bucket because same-prefix strings may fall on either side and the
+/// full predicate filter resolves them.
+priv fn text_key_range(col_idx: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> KeyRange {
+    let rk = KeyRange { has_lo: false, lo: 0, has_hi: false, hi: 0, empty: false, narrowed: false }
+    if col_idx == NO_PK { return rk }
+    let pi: u64 = 0
+    while pi < preds.len() {
+        if pred_idx[pi] == col_idx {
+            match preds[pi].value {
+                .Text(t) => {
+                    let k = text_prefix_key(t)
+                    match preds[pi].op {
+                        .Eq => {
+                            rk.narrowed = true
+                            tighten_lo(mut rk, k)
+                            tighten_hi(mut rk, k)
+                        },
+                        .Ge | .Gt => {
+                            rk.narrowed = true
+                            tighten_lo(mut rk, k)
+                        },
+                        .Le | .Lt => {
+                            rk.narrowed = true
+                            tighten_hi(mut rk, k)
+                        },
+                        .Ne => {},
+                    }
+                },
+                _ => { rk.empty = true },
+            }
+        }
+        pi += 1
+    }
+    if rk.has_lo && rk.has_hi && rk.lo > rk.hi { rk.empty = true }
+    rk
+}
+
 /// Fetches table rows for the given rowid keys in ascending key order.
 priv fn fetch_rows_by_ids(e: view Engine, mut tx: WriteTx, table_root: u64, mut ids: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs } fails { Error } {
     ids.sort()
@@ -2177,15 +2323,20 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
     if rk.narrowed {
         return btree_scan_range(e, mut tx, table_root, KeyBounds { has_lo: rk.has_lo, lo: rk.lo, has_hi: rk.has_hi, hi: rk.hi })?
     }
-    // Try a secondary index with a usable predicate on its column.
+    // Try a secondary index with a usable predicate on its column(s).
     let ii: u64 = 0
     while ii < catalog.indexes.len() {
         if catalog.indexes[ii].table == catalog.tables[ti].name {
-            let ci = catalog.indexes[ii].col
-            let kind = catalog.tables[ti].cols[ci].kind
+            let ci_list = catalog.indexes[ii].cols
             let idx_root = catalog.indexes[ii].root
-            if kind is .Int {
-                let irk = key_range(ci, preds, pred_idx)
+            if ci_list.len() == 1 {
+                let ci = ci_list[0]
+                let kind = catalog.tables[ti].cols[ci].kind
+                let irk = if kind is .Int {
+                    key_range(ci, preds, pred_idx)
+                } else {
+                    text_key_range(ci, preds, pred_idx)
+                }
                 if irk.empty { return [] }
                 if irk.narrowed {
                     let ids: Vec<u64> = []
@@ -2207,39 +2358,72 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
                     return fetch_rows_by_ids(e, mut tx, table_root, mut ids)?
                 }
             } else {
-                let has_eq = false
-                let eq_text: str = ""
-                let bad = false
-                let pi: u64 = 0
-                while pi < preds.len() {
-                    if pred_idx[pi] == ci && preds[pi].op is .Eq {
-                        let lit = preds[pi].value.clone()
-                        match lit {
-                            .Text(t) => {
-                                if !has_eq {
-                                    eq_text = t.clone()
-                                    has_eq = true
-                                } else if !(eq_text == t) {
-                                    bad = true
-                                }
-                            },
-                            _ => { bad = true },
+                // Composite indexes support exact equality on every indexed column.
+                let vals: Vec<Value> = []
+                let usable = true
+                let k: u64 = 0
+                while k < ci_list.len() {
+                    let ci = ci_list[k]
+                    let kind = catalog.tables[ti].cols[ci].kind
+                    let found = false
+                    let chosen: Value = .Null
+                    let pi: u64 = 0
+                    while pi < preds.len() {
+                        if pred_idx[pi] == ci && preds[pi].op is .Eq {
+                            let lit = preds[pi].value.clone()
+                            match lit {
+                                .Null => return [],
+                                .Int(n) => {
+                                    if !(kind is .Int) { return [] }
+                                    if found {
+                                        match chosen {
+                                            .Int(prev) => { if prev != n { return [] } },
+                                            _ => return [],
+                                        }
+                                    } else {
+                                        chosen = Value.Int(n)
+                                        found = true
+                                    }
+                                },
+                                .Text(t) => {
+                                    if !(kind is .Text) { return [] }
+                                    if found {
+                                        match chosen {
+                                            .Text(prev) => { if !(prev == t) { return [] } },
+                                            _ => return [],
+                                        }
+                                    } else {
+                                        chosen = Value.Text(t)
+                                        found = true
+                                    }
+                                },
+                            }
                         }
+                        pi += 1
                     }
-                    pi += 1
+                    if found {
+                        vals.push(chosen)
+                    } else {
+                        usable = false
+                        break
+                    }
+                    k += 1
                 }
-                if bad { return [] }
-                if has_eq {
-                    let ids: Vec<u64> = []
-                    let hkey = index_text_hash(eq_text)
-                    match btree_get(e, mut tx, idx_root, hkey)? {
-                        .Some(val) => {
-                            let rowids = decode_rowid_list(val)?
-                            for rid in move rowids { ids.push(rid) }
+                if usable {
+                    match index_key_values(ci_list, catalog.tables[ti].cols, vals) {
+                        .Some(key) => {
+                            let ids: Vec<u64> = []
+                            match btree_get(e, mut tx, idx_root, key)? {
+                                .Some(val) => {
+                                    let rowids = decode_rowid_list(val)?
+                                    for rid in move rowids { ids.push(rid) }
+                                },
+                                .None => {},
+                            }
+                            return fetch_rows_by_ids(e, mut tx, table_root, mut ids)?
                         },
-                        .None => {},
+                        .None => return [],
                     }
-                    return fetch_rows_by_ids(e, mut tx, table_root, mut ids)?
                 }
             }
         }
@@ -2335,7 +2519,7 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
         new_indexes.push(IndexInfo {
             name: info.name.clone(),
             table: info.table.clone(),
-            col: info.col,
+            cols: info.cols.clone(),
             root: built.root,
             unique: info.unique,
             auto: info.auto,

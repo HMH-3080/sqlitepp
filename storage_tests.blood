@@ -97,7 +97,7 @@ test "catalog round-trips table and column metadata" {
         },
     ]
     let indexes: Vec<IndexInfo> = [
-        IndexInfo { name: "idx_users_name", table: "users", col: 1, root: 11, unique: true, auto: false },
+        IndexInfo { name: "idx_users_name", table: "users", cols: [1], root: 11, unique: true, auto: false },
     ]
     let page = encode_catalog(Catalog { tables, indexes, free_head: 42 })?
     assert catalog_free_head(page)? == 42
@@ -106,7 +106,7 @@ test "catalog round-trips table and column metadata" {
     assert back.indexes.len() == 1
     assert back.indexes[0].name == "idx_users_name"
     assert back.indexes[0].table == "users"
-    assert back.indexes[0].col == 1
+    assert back.indexes[0].cols.len() == 1 && back.indexes[0].cols[0] == 1
     assert back.indexes[0].root == 11
     assert back.indexes[0].unique && !back.indexes[0].auto
     assert back.tables.len() == 2

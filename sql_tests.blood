@@ -2001,3 +2001,138 @@ test "SQL subqueries in WHERE and derived tables in FROM" {
         assert t_sql_fails(mut db, "SELECT name FROM customers c WHERE EXISTS (SELECT id FROM orders o WHERE o.customer_id = c.id)")?
     }
 }
+
+test "SQL TEXT indexes support equality, ranges and prefix-collision buckets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-text-range")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE words (id INTEGER PRIMARY KEY, word TEXT, code INTEGER)")?)?
+        t_changed(db.exec("CREATE INDEX idx_word ON words (word)")?)?
+        t_changed(db.exec("INSERT INTO words VALUES (1, 'apple', 1), (2, 'apricot', 2), (3, 'banana', 3), (4, 'blueberry', 4), (5, 'cat', 5), (6, NULL, 6), (7, 'apple', 7), (8, 'app', 8), (9, 'applesauce', 9), (10, 'banana split', 10), (11, 'elephant', 11), (12, 'elephants', 12)")?)?
+
+        let (_, req) = t_rows(db.exec("SELECT id FROM words WHERE word = 'apple' ORDER BY id")?)?
+        assert req.len() == 2 && t_is_int(req[0][0], 1) && t_is_int(req[1][0], 7)
+        let (_, rrg) = t_rows(db.exec("SELECT id FROM words WHERE word >= 'apple' AND word < 'cat' ORDER BY id")?)?
+        assert rrg.len() == 7
+        assert t_is_int(rrg[0][0], 1) && t_is_int(rrg[1][0], 2) && t_is_int(rrg[2][0], 3)
+        assert t_is_int(rrg[3][0], 4) && t_is_int(rrg[4][0], 7) && t_is_int(rrg[5][0], 9)
+        assert t_is_int(rrg[6][0], 10)
+        let (_, rord) = t_rows(db.exec("SELECT word FROM words WHERE word >= 'apple' AND word < 'cat' ORDER BY word")?)?
+        assert rord.len() == 7
+        assert t_is_text(rord[0][0], "apple") && t_is_text(rord[1][0], "apple")
+        assert t_is_text(rord[2][0], "applesauce") && t_is_text(rord[3][0], "apricot")
+        assert t_is_text(rord[4][0], "banana") && t_is_text(rord[5][0], "banana split")
+        assert t_is_text(rord[6][0], "blueberry")
+        let (_, rlt) = t_rows(db.exec("SELECT word FROM words WHERE word < 'apple'")?)?
+        assert rlt.len() == 1 && t_is_text(rlt[0][0], "app")
+        let (_, rle) = t_rows(db.exec("SELECT id FROM words WHERE word <= 'apple' ORDER BY id")?)?
+        assert rle.len() == 3
+        assert t_is_int(rle[0][0], 1) && t_is_int(rle[1][0], 7) && t_is_int(rle[2][0], 8)
+        let (_, rstrict) = t_rows(db.exec("SELECT word FROM words WHERE word < 'applesauce' ORDER BY word")?)?
+        assert rstrict.len() == 3
+        assert t_is_text(rstrict[0][0], "app") && t_is_text(rstrict[2][0], "applesauce") == false
+        // 'elephant' and 'elephants' share an 8-byte prefix bucket.
+        let (_, rbucket) = t_rows(db.exec("SELECT id FROM words WHERE word >= 'elephant' AND word <= 'elephants' ORDER BY id")?)?
+        assert rbucket.len() == 2 && t_is_int(rbucket[0][0], 11) && t_is_int(rbucket[1][0], 12)
+        let (_, rgt) = t_rows(db.exec("SELECT id FROM words WHERE word > 'elephant' ORDER BY id")?)?
+        assert rgt.len() == 1 && t_is_int(rgt[0][0], 12)
+        let (_, rlike) = t_rows(db.exec("SELECT word FROM words WHERE word LIKE 'app%' ORDER BY word")?)?
+        assert rlike.len() == 4
+        let (_, rne) = t_rows(db.exec("SELECT id FROM words WHERE word != 'apple' ORDER BY id")?)?
+        assert rne.len() == 9
+        let (_, rnull) = t_rows(db.exec("SELECT id FROM words WHERE word IS NULL")?)?
+        assert rnull.len() == 1 && t_is_int(rnull[0][0], 6)
+
+        // UPDATE/DELETE via text index predicates.
+        assert t_affected(db.exec("UPDATE words SET code = 99 WHERE word >= 'elephant' AND word <= 'elephants'")?)? == 2
+        let (_, rcode) = t_rows(db.exec("SELECT code FROM words WHERE word = 'elephants'")?)?
+        assert rcode.len() == 1 && t_is_int(rcode[0][0], 99)
+
+        // UNIQUE text index: duplicates fail, but distinct texts sharing the same
+        // 8-byte prefix bucket are allowed thanks to full tuple comparison.
+        assert t_sql_fails(mut db, "CREATE UNIQUE INDEX uq_word ON words (word)")?
+        assert t_affected(db.exec("DELETE FROM words WHERE word = 'apple'")?)? == 2
+        t_changed(db.exec("CREATE UNIQUE INDEX uq_word ON words (word)")?)?
+        let (_, rempty_apple) = t_rows(db.exec("SELECT id FROM words WHERE word = 'apple'")?)?
+        assert rempty_apple.len() == 0
+        assert t_sql_fails(mut db, "INSERT INTO words VALUES (20, 'elephants', 1)")?
+        t_changed(db.exec("INSERT INTO words VALUES (21, 'elephants2', 21)")?)?
+        let (_, rcoll) = t_rows(db.exec("SELECT id FROM words WHERE word >= 'elephant' AND word <= 'elephants2' ORDER BY id")?)?
+        assert rcoll.len() == 3
+        assert t_is_int(rcoll[0][0], 11) && t_is_int(rcoll[1][0], 12) && t_is_int(rcoll[2][0], 21)
+        let (_, re2) = t_rows(db.exec("SELECT id FROM words WHERE word = 'elephants2'")?)?
+        assert re2.len() == 1 && t_is_int(re2[0][0], 21)
+    }
+}
+
+test "SQL composite indexes: creation, equality lookup, unique constraints and vacuum" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-composite")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (1, 1, 'x', 10), (2, 1, 'y', 20), (3, 2, 'x', 30), (4, 1, NULL, 40), (5, 1, NULL, 50), (6, NULL, 'x', 60), (7, NULL, 'x', 70)")?)?
+        assert t_sql_fails(mut db, "CREATE INDEX bad_dup ON items (a, a)")?
+        assert t_sql_fails(mut db, "CREATE INDEX bad_missing ON items (a, nope)")?
+        t_changed(db.exec("CREATE UNIQUE INDEX uq_ab ON items (a, b)")?)?
+        let (c0, r0) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b = 'y'")?)?
+        assert c0.len() == 1 && r0.len() == 1 && t_is_int(r0[0][0], 2)
+        let (_, r1) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b = 'x'")?)?
+        assert r1.len() == 1 && t_is_int(r1[0][0], 1)
+        let (_, r2) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b = 'missing'")?)?
+        assert r2.len() == 0
+        // Partial / extra predicates still filter correctly; full equality uses index.
+        let (_, r3) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 ORDER BY id")?)?
+        assert r3.len() == 4
+        let (_, r4) = t_rows(db.exec("SELECT id FROM items WHERE a = 2 AND b = 'x' AND c = 30")?)?
+        assert r4.len() == 1 && t_is_int(r4[0][0], 3)
+        let (_, r5) = t_rows(db.exec("SELECT id FROM items WHERE a = 2 AND b = 'x' AND c = 31")?)?
+        assert r5.len() == 0
+        // UNIQUE composite semantics: duplicate pair rejected, NULL components allowed.
+        assert t_sql_fails(mut db, "INSERT INTO items VALUES (8, 1, 'y', 1)")?
+        t_changed(db.exec("INSERT INTO items VALUES (8, 1, 'z', 80)")?)?
+        let (_, rz) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b = 'z'")?)?
+        assert rz.len() == 1 && t_is_int(rz[0][0], 8)
+        t_changed(db.exec("INSERT INTO items VALUES (9, 1, NULL, 90)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (10, NULL, 'x', 1)")?)?
+        let (_, rnulls) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b IS NULL ORDER BY id")?)?
+        assert rnulls.len() == 3
+        // UPDATE maintains composite index entries and preflights duplicate tuples.
+        assert t_affected(db.exec("UPDATE items SET b = 'zz' WHERE id = 2")?)? == 1
+        let (_, rold) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b = 'y'")?)?
+        assert rold.len() == 0
+        let (_, rnew) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b = 'zz'")?)?
+        assert rnew.len() == 1 && t_is_int(rnew[0][0], 2)
+        assert t_sql_fails(mut db, "INSERT INTO items VALUES (11, 1, 'zz', 1)")?
+        assert t_sql_fails(mut db, "UPDATE items SET b = 'x' WHERE a = 1")?
+        let (_, rstill) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b = 'x'")?)?
+        assert rstill.len() == 1 && t_is_int(rstill[0][0], 1)
+        assert t_affected(db.exec("DELETE FROM items WHERE a = 1 AND b = 'zz'")?)? == 1
+        let (_, rgone) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b = 'zz'")?)?
+        assert rgone.len() == 0
+        // Non-unique composite index with duplicate pairs.
+        t_changed(db.exec("CREATE TABLE events (id INTEGER PRIMARY KEY, tenant INTEGER, kind TEXT, val INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO events VALUES (1, 1, 'a', 5), (2, 1, 'a', 7), (3, 1, 'b', 9), (4, 2, 'a', 11)")?)?
+        t_changed(db.exec("CREATE INDEX idx_tenant_kind ON events (tenant, kind)")?)?
+        let (_, re1) = t_rows(db.exec("SELECT id FROM events WHERE tenant = 1 AND kind = 'a' ORDER BY id")?)?
+        assert re1.len() == 2 && t_is_int(re1[0][0], 1) && t_is_int(re1[1][0], 2)
+        // Schema dump and VACUUM preserve composite index metadata and queries.
+        assert db.schema_sql()?.contains("CREATE UNIQUE INDEX uq_ab ON items (a, b);")
+        assert db.schema_sql()?.contains("CREATE INDEX idx_tenant_kind ON events (tenant, kind);")
+        let pages_before = Db.page_count(db)
+        t_changed(db.exec("VACUUM")?)?
+        assert Db.page_count(db) <= pages_before
+        let (_, rv1) = t_rows(db.exec("SELECT id FROM items WHERE a = 1 AND b = 'x'")?)?
+        assert rv1.len() == 1 && t_is_int(rv1[0][0], 1)
+        let (_, rv2) = t_rows(db.exec("SELECT id FROM events WHERE tenant = 1 AND kind = 'a' ORDER BY id")?)?
+        assert rv2.len() == 2
+        assert t_sql_fails(mut db, "INSERT INTO items VALUES (12, 1, 'x', 1)")?
+    }
+}
