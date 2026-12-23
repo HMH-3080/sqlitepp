@@ -41,3 +41,24 @@ aggregate and DELETE/VACUUM, printing `ops in us (ops/s)` per stage.
 Expect this to be a small single-process prototype measurement, not a SQLite parity benchmark.
 Good next experiments: run the same workload with 1k-10k rows, try two CLI writers on different
 tables, and inspect `VACUUM`/`.checkpoint` sizes.
+
+## 4) Compare multi-writer benchmark with SQLite3 WAL
+
+Build the CLI first, then run the same `disjoint`/`ranges`/`hot` phases against
+SQLite3 (Python stdlib `sqlite3`, WAL mode, `synchronous=FULL`,
+`wal_autocheckpoint=0`, `busy_timeout=0`, retry on `SQLITE_BUSY`):
+
+```sh
+python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+```
+
+Both harnesses fork/spawn N worker processes, run explicit transactions with
+the same SQL strings, and report aggregated committed transactions, conflicts
+(SQLITE_BUSY retries for SQLite3), attempts, wall time and tx/s. Temp databases
+are deleted automatically. Wall time includes worker process startup/reap.
+
+Observed on the 16×2000 run (tmpfs, 12 cores):
+- `disjoint`: SQLite++ 11,494 tx/s (0 conflicts) vs SQLite3 26,139 tx/s (515,263 busy retries — SQLite3 still has a single writer lock, so even different tables contend).
+- `ranges`: SQLite++ 10,715 tx/s (72 conflicts) vs SQLite3 23,924 tx/s.
+- `hot`: SQLite++ 4,783 tx/s (129,287 conflicts / 161,287 attempts) vs SQLite3 23,813 tx/s (604,084 busy retries).
+- SQLite3 is currently ~2.3× faster on disjoint/ranges and ~5× faster on hot; Sqlite++ pays for SQL parsing, shared flock + WAL rescan, and page-level conflict retries on every attempt.

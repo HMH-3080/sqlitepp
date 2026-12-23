@@ -1,2 +1,5 @@
 .blood/
 sqlpp
+
+__pycache__/
+*.pyc

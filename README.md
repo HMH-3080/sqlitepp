@@ -76,7 +76,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `crash_tests.blood` | MemFs crash injection: WAL append truncation phases, partial checkpoint, stale WAL tail, torn header, main checksum sidecar corruption/torn-sidecar handling |
 | `model_tests.blood` | `pkg/verify` model of optimistic commits/snapshots/checkpoint with mutant proofs |
 | `cache_tests.blood` | WriteTx page cache hits/dirty/eviction tests, small benchmark report test, multiwriter worker loop test |
-| `examples/` | `demo.sql`, `repl_demo.txt`, step-by-step first experiment README |
+| `examples/` | `demo.sql`, `repl_demo.txt`, `compare_sqlite3.py` SQLite3 comparison harness, first experiment README |
 | `fault_tests.blood` | SimFs fault injection: directory fsync crash seeds, EIO commit/checkpoint sweeps, ENOSPC/short writes, subsector-tear failed-sync seeds, EINTR retry mask, read/meta fault sweeps, poisoned-handle recovery |
 
 ## CLI
@@ -112,6 +112,7 @@ Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): p
 ```sh
 ./sqlpp --bench-writers            # defaults: 4 worker processes, 50 transactions per worker
 ./sqlpp --bench-writers 8 100      # 8 workers × 100 explicit transactions each
+python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```
 
 Each phase uses a fresh temp shared database (removed afterwards), creates schema/seed rows in the parent, then spawns N concurrent `sqlpp --bench-worker` processes via `run_batch`/`Process`. Every worker runs explicit `Db.begin_tx(.Snapshot)` + `UPDATE ... WHERE id = ...` + `Db.commit_tx` loops, counts optimistic conflicts/retries, and reports raw stats; the parent prints:
@@ -125,7 +126,7 @@ Phases:
 - `ranges`: workers update disjoint contiguous row ranges in one shared table; conflicts depend on whether ranges share B-tree leaf pages (small row counts pack several workers onto one leaf).
 - `hot`: workers update their own row, but all rows sit on one leaf page — disjoint rows still conflict under page-level first-committer-wins.
 
-Parent elapsed time includes worker process spawn/reap + SQL parse/execution; this is a prototype multi-writer stress measurement, not a SQLite-parity benchmark.
+Parent elapsed time includes worker process spawn/reap + SQL parse/execution; this is a prototype multi-writer stress measurement, not a SQLite-parity benchmark. `examples/compare_sqlite3.py` runs the same three phases against Python's SQLite3 in WAL mode (forked worker processes, `synchronous=FULL`, `wal_autocheckpoint=0`, `busy_timeout=0`, retry on `SQLITE_BUSY`) and prints a side-by-side throughput/conflict table.
 
 ### Try it: first experiment and benchmark
 

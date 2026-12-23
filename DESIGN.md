@@ -11,6 +11,12 @@ Done in M1 (storage engine):
 - Validation at commit for the write set (always) and read set (`.Serializable`).
 - Recovery that cuts torn/uncommitted tails, and a safe full checkpoint gated on oldest active snapshot.
 
+Done in M4t (SQLite3 WAL comparison harness):
+
+- `examples/compare_sqlite3.py` runs the same `disjoint`/`ranges`/`hot` multi-writer phases against SQLite3 using Python stdlib `sqlite3` in WAL mode, forked worker processes (`multiprocessing` `fork` context), `synchronous=FULL`, `wal_autocheckpoint=0`, `busy_timeout=0`, explicit `BEGIN`/`UPDATE`/`COMMIT` with rowcount=1 assertions and immediate retry on `SQLITE_BUSY` (counted as `conflicts`/`busy`). Parent wall includes fork/join; temp DB/WAL/SHM files cleaned. Parses `sqlpp --bench-writers` output and prints side-by-side throughput, ratio and conflict counts.
+- Observed 16 workers × 2000 tx (32k tx/phase, tmpfs, 12 cores): Sqlite++ disjoint 11,494 tx/s (0 conflicts), ranges 10,715 tx/s (72), hot 4,783 tx/s (129,287 conflicts / 161,287 attempts); SQLite3 disjoint 26,139 tx/s (515,263 busy retries), ranges 23,924 tx/s (570,255), hot 23,813 tx/s (604,084). SQLite3's single writer lock means all phases serialize commits but still beat Sqlite++'s current shared-flock + WAL-rescan + SQL-parser path; hot exposes the page-level retry cost.
+- Limits of comparison: not apples-to-apples (C SQLite3 engine/prepared statement cache vs Blood SQL parser + shared flock/WAL rescan; SQLite3 busy_timeout=0 spin retries vs Sqlite++ optimistic conflicts; CPU oversubscription 16 workers on 12 cores; tmpfs instead of durable disk; SQLite3 page layout/auto-vacuum/checkpoint disabled; Python fork startup vs CLI exec). Busy retries are lock waits, not stale snapshot aborts, so conflict counts measure different mechanisms. Use as a prototype performance baseline, not a production parity claim.
+
 Done in M4s (cross-process multi-writer benchmark):
 
 - `bench.blood` adds a real multi-process benchmark exercised by `sqlpp --bench-writers [WORKERS] [TXNS]` (defaults 4 workers, 50 txns/worker; clamped workers 1..16, txns >=1). Three phases run on fresh temp databases with `.disjoint`, `.ranges`, `.hot` path suffixes: `disjoint` gives each worker its own table (separate B-tree pages); `ranges` updates disjoint contiguous row ranges inside one shared table (leaf-page sharing can cause page-level conflicts); `hot` seeds one row per worker on the same single leaf and each worker updates its own row repeatedly (disjoint rows but one page, so first-committer-wins conflicts are frequent).
