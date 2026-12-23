@@ -21,13 +21,13 @@ priv const RECORD_MAGIC: u32 = 0x3143_4552
 const KIND_PAGE: u8 = 1
 const KIND_COMMIT: u8 = 2
 
-@derive(Copy, Eq)
 pub enum Error {
     Io
     Corrupt
     NotFound
     StaleSnapshot
     BadPageSize
+    Sql { msg: str }
 }
 
 @derive(Copy, Eq)

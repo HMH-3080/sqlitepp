@@ -1,0 +1,111 @@
+/// Tests for Sqlite++ row encoding, slotted pages and the catalog.
+namespace sqlpp
+
+priv fn t_is_corrupt(r: Option<Error>) -> bool {
+    match r {
+        .Some(Error.Corrupt) => true,
+        _ => false,
+    }
+}
+
+test "row encoding round-trips null, negative int and text" {
+    let neg: i64 = -42
+    let vals: Vec<Value> = [Value.Null, Value.Int(neg), Value.Text("hello")]
+    let enc = encode_row(vals)
+    let dec = decode_row(enc)?
+    assert dec.len() == 3
+    match dec[0] {
+        .Null => {},
+        _ => assert false,
+    }
+    match dec[1] {
+        .Int(n) => assert n == neg,
+        _ => assert false,
+    }
+    match dec[2] {
+        .Text(s) => assert s == "hello",
+        _ => assert false,
+    }
+}
+
+test "row decoding rejects truncated cells" {
+    let cell = std.bytes.Bytes.new()
+    cell.push_byte(1)
+    cell.push_byte(7)
+    let res: Option<Error> = try {
+        let _ = decode_row(cell)?
+        .None
+    } catch { err => .Some(err) }
+    assert t_is_corrupt(res)
+}
+
+test "slotted page inserts, reads back and stops when full" {
+    let p = page_init(NONE_PAGE)
+    assert page_cell_count(p) == 0
+    assert page_next(p) == NONE_PAGE
+    assert page_free_start(p) == PAGE_SIZE
+
+    let a: Vec<u8> = [1, 2, 3]
+    assert page_insert_cell(mut p, a.view_of())
+    let b: Vec<u8> = [9, 8]
+    assert page_insert_cell(mut p, b.view_of())
+    assert page_cell_count(p) == 2
+
+    let got_a = page_cell(p, 0)?
+    assert got_a.len() == 3
+    assert got_a.byte(0) == 1
+    assert got_a.byte(1) == 2
+    assert got_a.byte(2) == 3
+    let got_b = page_cell(p, 1)?
+    assert got_b.len() == 2
+    assert got_b.byte(0) == 9
+    assert got_b.byte(1) == 8
+
+    page_set_next(mut p, 7)
+    assert page_next(p) == 7
+
+    // Fill the rest of the page with 100-byte cells until one no longer fits.
+    let big: Vec<u8> = Vec.filled(100, 5)
+    let inserted: u64 = 0
+    while page_insert_cell(mut p, big.view_of()) {
+        inserted += 1
+    }
+    assert inserted > 20
+    assert page_cell_count(p) == 2 + inserted
+    let last = page_cell(p, page_cell_count(p) - 1)?
+    assert last.len() == 100
+}
+
+test "catalog round-trips table and column metadata" {
+    let tables: Vec<TableInfo> = [
+        TableInfo {
+            name: "users",
+            root: 3,
+            cols: [
+                Column { name: "id", kind: .Int },
+                Column { name: "name", kind: .Text },
+            ],
+        },
+        TableInfo {
+            name: "notes",
+            root: 9,
+            cols: [
+                Column { name: "body", kind: .Text },
+            ],
+        },
+    ]
+    let page = encode_catalog(tables)?
+    let back = decode_catalog(page)?
+    assert back.len() == 2
+    assert back[0].name == "users"
+    assert back[0].root == 3
+    assert back[0].cols.len() == 2
+    assert back[0].cols[0].name == "id"
+    assert back[0].cols[0].kind is .Int
+    assert back[0].cols[1].name == "name"
+    assert back[0].cols[1].kind is .Text
+    assert back[1].name == "notes"
+    assert back[1].root == 9
+    assert back[1].cols.len() == 1
+    assert back[1].cols[0].name == "body"
+}

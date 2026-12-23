@@ -1,0 +1,271 @@
+/// Record and page layout for Sqlite++ above the raw page engine.
+///
+/// Heap pages are slotted: a 16-byte header (cell count, free-area start,
+/// reserved, next page id), a slot array from offset 16 with 4-byte entries
+/// (u16 cell offset, u16 cell length), and cells packed downward from the end
+/// of the 4096-byte page. Page 0 holds the catalog: table name, root page id,
+/// column names and column kinds.
+namespace sqlpp
+
+pub const NONE_PAGE: u64 = 0xffff_ffff_ffff_ffff
+
+const PAGE_HEADER: u64 = 16
+const SLOT_SIZE: u64 = 4
+/// Little-endian u32 for the ASCII bytes `CAT1`.
+priv const CATALOG_MAGIC: u32 = 0x3154_4143
+
+/// Column storage kind supported by the SQL subset.
+@derive(Copy, Eq)
+pub enum ColKind {
+    Int
+    Text
+}
+
+/// A SQL value: NULL, a 64-bit integer, or a UTF-8 text string.
+pub enum Value {
+    Null
+    Int(i64)
+    Text(str)
+}
+
+pub struct Column {
+    pub name: str
+    pub kind: ColKind
+}
+
+pub struct TableInfo {
+    pub name: str
+    pub root: u64
+    pub cols: Vec<Column>
+}
+
+// ---------------------------------------------------------------------------
+// Byte readers over std.bytes.Bytes pages.
+// ---------------------------------------------------------------------------
+
+priv fn b_u16(b: std.bytes.Bytes, at: u64) -> u16 {
+    b.byte(at).to_u16() | (b.byte(at + 1).to_u16() << 8)
+}
+
+priv fn b_u32(b: std.bytes.Bytes, at: u64) -> u32 {
+    b.byte(at).to_u32()
+        | (b.byte(at + 1).to_u32() << 8)
+        | (b.byte(at + 2).to_u32() << 16)
+        | (b.byte(at + 3).to_u32() << 24)
+}
+
+priv fn b_u64(b: std.bytes.Bytes, at: u64) -> u64 {
+    b_u32(b, at).to_u64() | (b_u32(b, at + 4).to_u64() << 32)
+}
+
+// ---------------------------------------------------------------------------
+// Row cells.
+// ---------------------------------------------------------------------------
+
+/// Encodes a row as tagged fields: 0 = NULL, 1 = i64 little-endian,
+/// 2 = u32 byte length followed by UTF-8 bytes.
+pub fn encode_row(values: Vec<Value>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for v in values {
+        match v {
+            .Null => out.push_byte(0),
+            .Int(n) => {
+                out.push_byte(1)
+                out.push_u64_le(n.to_u64())
+            },
+            .Text(text) => {
+                out.push_byte(2)
+                out.push_u32_le(text.len().to_u32())
+                out.push_str(text)
+            },
+        }
+    }
+    out
+}
+
+pub fn decode_row(cell: std.bytes.Bytes) -> Vec<Value> fails { Error } {
+    let out: Vec<Value> = []
+    let n: u64 = cell.len()
+    let pos: u64 = 0
+    while pos < n {
+        let tag = cell.byte(pos)
+        pos += 1
+        if tag == 0 {
+            out.push(Value.Null)
+        } else if tag == 1 {
+            if pos + 8 > n { fail Error.Corrupt }
+            let raw = b_u64(cell, pos)
+            pos += 8
+            out.push(Value.Int(raw.to_i64()))
+        } else if tag == 2 {
+            if pos + 4 > n { fail Error.Corrupt }
+            let len = b_u32(cell, pos).to_u64()
+            pos += 4
+            if pos + len > n { fail Error.Corrupt }
+            let txt: str = try {
+                std.bytes.to_str(cell.view_range(pos, pos + len))?
+            } catch { std.Malformed { .. } => fail Error.Corrupt }
+            out.push(Value.Text(txt))
+            pos += len
+        } else {
+            fail Error.Corrupt
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Slotted heap pages.
+// ---------------------------------------------------------------------------
+
+/// A new empty heap page whose next-page link is `next_page` (`NONE_PAGE` for
+/// the last page of a table's chain).
+pub fn page_init(next_page: u64) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    p.put_u16_le(0, 0)
+    p.put_u16_le(2, PAGE_SIZE.to_u16())
+    p.put_u64_le(8, next_page)
+    p
+}
+
+pub fn page_cell_count(p: std.bytes.Bytes) -> u64 {
+    b_u16(p, 0).to_u64()
+}
+
+pub fn page_free_start(p: std.bytes.Bytes) -> u64 {
+    b_u16(p, 2).to_u64()
+}
+
+pub fn page_next(p: std.bytes.Bytes) -> u64 {
+    b_u64(p, 8)
+}
+
+pub fn page_set_next(mut p: std.bytes.Bytes, next: u64) {
+    p.put_u64_le(8, next)
+}
+
+/// Inserts one cell if the page has room (slot + cell bytes); answers whether
+/// it fit. Cells never move once inserted.
+pub fn page_insert_cell(mut p: std.bytes.Bytes, cell: [u8]) -> bool {
+    let count = page_cell_count(p)
+    let free = page_free_start(p)
+    let len = cell.len()
+    let slot_at = PAGE_HEADER + count * SLOT_SIZE
+    let slots_end = slot_at + SLOT_SIZE
+    if free < slots_end + len { return false }
+    let new_off = free - len
+    let i: u64 = 0
+    while i < len {
+        p.set(new_off + i, cell[i])
+        i += 1
+    }
+    p.put_u16_le(slot_at, new_off.to_u16())
+    p.put_u16_le(slot_at + 2, len.to_u16())
+    p.put_u16_le(0, (count + 1).to_u16())
+    p.put_u16_le(2, new_off.to_u16())
+    true
+}
+
+/// Copies cell `index` out of the page.
+pub fn page_cell(p: std.bytes.Bytes, index: u64) -> std.bytes.Bytes fails { Error } {
+    let count = page_cell_count(p)
+    if index >= count { fail Error.NotFound }
+    let slot_at = PAGE_HEADER + index * SLOT_SIZE
+    let off = b_u16(p, slot_at).to_u64()
+    let len = b_u16(p, slot_at + 2).to_u64()
+    if off + len > PAGE_SIZE { fail Error.Corrupt }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(p.byte(off + i))
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Catalog page 0.
+// ---------------------------------------------------------------------------
+
+priv fn kind_byte(kind: ColKind) -> u8 {
+    if kind is .Int { 1 } else { 2 }
+}
+
+/// Serializes the catalog; fails `Error.Sql` when it cannot fit page 0.
+pub fn encode_catalog(tables: Vec<TableInfo>) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(CATALOG_MAGIC)
+    out.push_u32_le(tables.len().to_u32())
+    for t in tables {
+        out.push_u16_le(t.name.len().to_u16())
+        out.push_str(t.name)
+        out.push_u64_le(t.root)
+        out.push_u16_le(t.cols.len().to_u16())
+        for c in t.cols {
+            out.push_u16_le(c.name.len().to_u16())
+            out.push_str(c.name)
+            out.push_byte(kind_byte(c.kind))
+        }
+    }
+    if out.len() > PAGE_SIZE { fail Error.Sql { msg: "catalog page is full" } }
+    out
+}
+
+priv fn take_u16(page: std.bytes.Bytes, mut pos: u64) -> u64 fails { Error } {
+    if pos + 2 > page.len() { fail Error.Corrupt }
+    let v = b_u16(page, pos).to_u64()
+    pos += 2
+    v
+}
+
+priv fn take_u64(page: std.bytes.Bytes, mut pos: u64) -> u64 fails { Error } {
+    if pos + 8 > page.len() { fail Error.Corrupt }
+    let v = b_u64(page, pos)
+    pos += 8
+    v
+}
+
+priv fn take_str(page: std.bytes.Bytes, mut pos: u64, len: u64) -> str fails { Error } {
+    if pos + len > page.len() { fail Error.Corrupt }
+    let txt: str = try {
+        std.bytes.to_str(page.view_range(pos, pos + len))?
+    } catch { std.Malformed { .. } => fail Error.Corrupt }
+    pos += len
+    txt
+}
+
+pub fn decode_catalog(page: std.bytes.Bytes) -> Vec<TableInfo> fails { Error } {
+    if page.len() < 8 { fail Error.Corrupt }
+    if b_u32(page, 0) != CATALOG_MAGIC { fail Error.Corrupt }
+    let count = b_u32(page, 4).to_u64()
+    let out: Vec<TableInfo> = []
+    let pos: u64 = 8
+    let ti: u64 = 0
+    while ti < count {
+        let name_len = take_u16(page, mut pos)?
+        let tname = take_str(page, mut pos, name_len)?
+        let root = take_u64(page, mut pos)?
+        let col_count = take_u16(page, mut pos)?
+        let cols: Vec<Column> = []
+        let ci: u64 = 0
+        while ci < col_count {
+            let cname_len = take_u16(page, mut pos)?
+            let cname = take_str(page, mut pos, cname_len)?
+            if pos >= page.len() { fail Error.Corrupt }
+            let kb = page.byte(pos)
+            pos += 1
+            let kind: ColKind = if kb == 1 {
+                .Int
+            } else if kb == 2 {
+                .Text
+            } else {
+                fail Error.Corrupt
+            }
+            cols.push(Column { name: cname, kind })
+            ci += 1
+        }
+        out.push(TableInfo { name: tname, root, cols })
+        ti += 1
+    }
+    out
+}
