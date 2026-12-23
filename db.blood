@@ -171,9 +171,10 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
             out.push(tname)
             out.push(" (")
             let cols = catalog.tables[i].cols
+            let parts: u64 = 0
             let j: u64 = 0
             while j < cols.len() {
-                if j > 0 { out.push(", ") }
+                if parts > 0 { out.push(", ") }
                 out.push(cols[j].name.clone())
                 out.push(" ")
                 match cols[j].kind {
@@ -185,7 +186,51 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
                 if catalog.tables[i].pk_col == j { out.push(" PRIMARY KEY") }
                 if cols[j].not_null { out.push(" NOT NULL") }
                 if cols[j].unique { out.push(" UNIQUE") }
+                if catalog.tables[i].autoinc && catalog.tables[i].pk_col == j { out.push(" AUTOINCREMENT") }
+                match cols[j].default_value {
+                    .Some(dv) => {
+                        out.push(" DEFAULT ")
+                        out.push(sql_literal(dv)?)
+                    },
+                    .None => {},
+                }
                 j += 1
+                parts += 1
+            }
+            let ci: u64 = 0
+            while ci < catalog.tables[i].checks.len() {
+                if parts > 0 { out.push(", ") }
+                out.push("CHECK(")
+                out.push(catalog.tables[i].checks[ci].clone())
+                out.push(")")
+                ci += 1
+                parts += 1
+            }
+            let fi: u64 = 0
+            while fi < catalog.tables[i].fks.len() {
+                if parts > 0 { out.push(", ") }
+                let fk = catalog.tables[i].fks[fi]
+                out.push("FOREIGN KEY (")
+                let fc: u64 = 0
+                while fc < fk.cols.len() {
+                    if fc > 0 { out.push(", ") }
+                    out.push(fk.cols[fc].clone())
+                    fc += 1
+                }
+                out.push(") REFERENCES ")
+                out.push(fk.ref_table)
+                if fk.ref_cols.len() > 0 {
+                    out.push(" (")
+                    let rc: u64 = 0
+                    while rc < fk.ref_cols.len() {
+                        if rc > 0 { out.push(", ") }
+                        out.push(fk.ref_cols[rc].clone())
+                        rc += 1
+                    }
+                    out.push(")")
+                }
+                fi += 1
+                parts += 1
             }
             out.push(");\n")
         }
@@ -211,6 +256,17 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
             out.push(");\n")
         }
         k += 1
+    }
+    if table_filter.len() == 0 {
+        let vi: u64 = 0
+        while vi < catalog.views.len() {
+            out.push("CREATE VIEW ")
+            out.push(catalog.views[vi].name.clone())
+            out.push(" AS ")
+            out.push(catalog.views[vi].sql.clone())
+            out.push(";\n")
+            vi += 1
+        }
     }
     out
 }
@@ -370,7 +426,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLoc
     let data: Vec<u8> = try {
         std.sys.Fs.read(source)?
     } catch { std.sys.IoError { .. } => fail Error.Io }
-    let is_binary: bool = data.len() >= 4 && data[0] == 0x43 && data[1] == 0x41 && data[2] == 0x54 && data[3] == 0x36
+    let is_binary: bool = data.len() >= 4 && data[0] == 0x43 && data[1] == 0x41 && data[2] == 0x54 && data[3] == 0x37
     let script: str = if is_binary {
         let bdb = Db.open(source)?
         let text = Db.dump_sql(mut bdb)?
@@ -938,6 +994,10 @@ priv fn write_catalog_roots(e: view Engine, mut tx: WriteTx, catalog: Catalog) n
             fresh.tables[i].root = catalog.tables[i].root
             page0_dirty = true
         }
+        if catalog.tables[i].autoinc_next != fresh.tables[i].autoinc_next {
+            fresh.tables[i].autoinc_next = catalog.tables[i].autoinc_next
+            page0_dirty = true
+        }
         i += 1
     }
     let j: u64 = 0
@@ -999,14 +1059,16 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
 
 priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, move stmt: Stmt, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match move stmt {
-        .Create { table, cols, if_not_exists } => exec_create(e, mut tx, table, cols, if_not_exists, catalog)?,
+        .Create { table, cols, if_not_exists, checks, fks } => exec_create(e, mut tx, table, cols, if_not_exists, checks, fks, catalog)?,
         .CreateIndex { name, table, cols, unique, if_not_exists } => exec_create_index(e, mut tx, name, table, cols, unique, if_not_exists, catalog)?,
+        .CreateView { name, if_not_exists, sql, query } => exec_create_view(e, mut tx, name, if_not_exists, sql, query, catalog)?,
         .DropTable { table, if_exists } => exec_drop_table(e, mut tx, table, if_exists, catalog)?,
         .DropIndex { name, if_exists } => exec_drop_index(e, mut tx, name, if_exists, catalog)?,
+        .DropView { name, if_exists } => exec_drop_view(e, mut tx, name, if_exists, catalog)?,
         .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
         .AlterRenameColumn { table, old_name, new_name } => exec_alter_rename_column(e, mut tx, table, old_name, new_name, catalog)?,
         .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
-        .Insert { table, cols, rows } => exec_insert(e, mut tx, table, cols, rows, mut catalog)?,
+        .Insert { table, cols, rows, on_conflict } => exec_insert(e, mut tx, table, cols, rows, move on_conflict, mut catalog)?,
         .Update { table, sets, cond } => exec_update(e, mut tx, table, move sets, cond, mut catalog)?,
         .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog)?,
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
@@ -1027,7 +1089,253 @@ priv fn index_name_taken(indexes: Vec<IndexInfo>, name: str) -> bool {
     false
 }
 
-priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, if_not_exists: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn table_index_opt(schema: Vec<TableInfo>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < schema.len() {
+        if schema[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn view_sql_for(catalog: Catalog, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < catalog.views.len() {
+        if catalog.views[i].name == name { return .Some(catalog.views[i].sql.clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn view_name_taken(views: Vec<ViewInfo>, name: str) -> bool {
+    let i: u64 = 0
+    while i < views.len() {
+        if views[i].name == name { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn exec_create_view(e: view Engine, mut tx: WriteTx, name: str, if_not_exists: bool, sql: str, _query: Vec<Stmt>, catalog: Catalog) -> ExecResult needs { ShmLockSys } fails { Error } {
+    match table_index_opt(catalog.tables, name) {
+        .Some(_) => {
+            if if_not_exists { return .Changed { affected: 0 } }
+            fail Error.Sql { msg: "table already exists: $name" }
+        },
+        .None => {},
+    }
+    if view_name_taken(catalog.views, name) {
+        if if_not_exists { return .Changed { affected: 0 } }
+        fail Error.Sql { msg: "view already exists: $name" }
+    }
+    let new_views: Vec<ViewInfo> = []
+    let vi: u64 = 0
+    while vi < catalog.views.len() {
+        let v = catalog.views[vi]
+        new_views.push(ViewInfo { name: v.name.clone(), sql: v.sql.clone() })
+        vi += 1
+    }
+    new_views.push(ViewInfo { name: name.clone(), sql: sql.clone() })
+    let new_cat = Catalog { tables: catalog.tables.clone(), indexes: catalog.indexes.clone(), free_head: catalog.free_head, views: new_views }
+    write_catalog(mut tx, new_cat)?
+    .Changed { affected: 0 }
+}
+
+priv fn exec_drop_view(e: view Engine, mut tx: WriteTx, name: str, if_exists: bool, catalog: Catalog) -> ExecResult needs { ShmLockSys } fails { Error } {
+    let found = false
+    let new_views: Vec<ViewInfo> = []
+    let vi: u64 = 0
+    while vi < catalog.views.len() {
+        let v = catalog.views[vi]
+        if v.name == name {
+            found = true
+        } else {
+            new_views.push(ViewInfo { name: v.name.clone(), sql: v.sql.clone() })
+        }
+        vi += 1
+    }
+    if !found {
+        if if_exists { return .Changed { affected: 0 } }
+        fail Error.Sql { msg: "no such view: $name" }
+    }
+    let new_cat = Catalog { tables: catalog.tables.clone(), indexes: catalog.indexes.clone(), free_head: catalog.free_head, views: new_views }
+    write_catalog(mut tx, new_cat)?
+    .Changed { affected: 0 }
+}
+
+priv fn parse_table_checks(scope: ColumnScope, checks: Vec<str>) -> Vec<ScalarExpr> fails { Error } {
+    let out: Vec<ScalarExpr> = []
+    for chk in checks {
+        let ex = parse_expr_sql(chk)?
+        validate_scalar_scope(scope, ex)?
+        out.push(ex)
+    }
+    out
+}
+
+priv fn check_rows_checks(scope: ColumnScope, parsed_checks: Vec<ScalarExpr>, rows: Vec<PreparedInsert>) fails { Error } {
+    let no_subs: Vec<SubEval> = []
+    let ri: u64 = 0
+    while ri < rows.len() {
+        let ci: u64 = 0
+        while ci < parsed_checks.len() {
+            let v = eval_scalar_plain(scope, parsed_checks[ci], rows[ri].row, no_subs)?
+            if scalar_truth(v) is .F { fail Error.Sql { msg: "CHECK constraint failed" } }
+            ci += 1
+        }
+        ri += 1
+    }
+}
+
+priv struct FkTarget {
+    ti: u64
+    cols: Vec<u64>
+}
+
+priv fn resolve_fk_target(catalog: Catalog, fk: ForeignKey) -> FkTarget fails { Error } {
+    let pti: u64 = 0
+    match table_index_opt(catalog.tables, fk.ref_table) {
+        .Some(ti) => pti = ti,
+        .None => fail Error.Sql { msg: "foreign key references missing table: ${fk.ref_table}" },
+    }
+    let pcols = catalog.tables[pti].cols.clone()
+    let ref_ord: Vec<u64> = []
+    if fk.ref_cols.len() == 0 {
+        let pk = catalog.tables[pti].pk_col
+        if pk == NO_PK { fail Error.Sql { msg: "foreign key requires parent primary key" } }
+        ref_ord.push(pk)
+    } else {
+        if fk.ref_cols.len() != fk.cols.len() { fail Error.Sql { msg: "foreign key column count mismatch" } }
+        let i: u64 = 0
+        while i < fk.ref_cols.len() {
+            ref_ord.push(column_index(pcols, fk.ref_cols[i])?)
+            i += 1
+        }
+    }
+    if ref_ord.len() != fk.cols.len() { fail Error.Sql { msg: "foreign key column count mismatch" } }
+    FkTarget { ti: pti, cols: ref_ord }
+}
+
+priv fn fk_child_ordinals(cols: Vec<Column>, fk: ForeignKey) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < fk.cols.len() {
+        out.push(column_index(cols, fk.cols[i])?)
+        i += 1
+    }
+    out
+}
+
+priv fn fk_parent_exists(e: view Engine, mut tx: WriteTx, catalog: Catalog, target: FkTarget, vals: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let root = catalog.tables[target.ti].root
+    let plen = catalog.tables[target.ti].cols.len()
+    let entries = btree_collect(e, mut tx, root)?
+    for ent in move entries {
+        let cell = std.bytes.Bytes.from_vec(move ent.value)
+        let row = decode_row(cell)?
+        if row.len() != plen { fail Error.Corrupt }
+        let match_row = true
+        let k: u64 = 0
+        while k < target.cols.len() {
+            let pv = row[target.cols[k]].clone()
+            if value_is_null(pv) { match_row = false; break }
+            if !same_col_value(pv, vals[k]) { match_row = false; break }
+            k += 1
+        }
+        if match_row { return true }
+    }
+    false
+}
+
+priv fn check_child_fks(e: view Engine, mut tx: WriteTx, catalog: Catalog, fks: Vec<ForeignKey>, cols: Vec<Column>, rows: Vec<PreparedInsert>) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let fi: u64 = 0
+    while fi < fks.len() {
+        let fk = fks[fi]
+        let child_ord = fk_child_ordinals(cols, fk)?
+        let target = resolve_fk_target(catalog, fk)?
+        let ri: u64 = 0
+        while ri < rows.len() {
+            let vals: Vec<Value> = []
+            let has_null = false
+            let k: u64 = 0
+            while k < child_ord.len() {
+                let v = rows[ri].row[child_ord[k]].clone()
+                if value_is_null(v) { has_null = true }
+                vals.push(v)
+                k += 1
+            }
+            if !has_null {
+                if !fk_parent_exists(e, mut tx, catalog, target, vals)? {
+                    fail Error.Sql { msg: "FOREIGN KEY constraint failed" }
+                }
+            }
+            ri += 1
+        }
+        fi += 1
+    }
+}
+
+priv fn check_parent_refs(e: view Engine, mut tx: WriteTx, catalog: Catalog, parent_name: str, old_row: Vec<Value>, new_row: Vec<Value>, has_new: bool) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let cti: u64 = 0
+    while cti < catalog.tables.len() {
+        let child = catalog.tables[cti]
+        let fi: u64 = 0
+        while fi < child.fks.len() {
+            let fk = child.fks[fi]
+            if fk.ref_table == parent_name {
+                let target = resolve_fk_target(catalog, fk)?
+                let mut_refs = !has_new
+                if has_new {
+                    let k: u64 = 0
+                    while k < target.cols.len() {
+                        if !same_col_value(old_row[target.cols[k]], new_row[target.cols[k]]) {
+                            mut_refs = true
+                            break
+                        }
+                        k += 1
+                    }
+                }
+                if mut_refs {
+                    let child_ord = fk_child_ordinals(child.cols, fk)?
+                    let vals: Vec<Value> = []
+                    let has_null = false
+                    let k: u64 = 0
+                    while k < target.cols.len() {
+                        let pv = old_row[target.cols[k]].clone()
+                        if value_is_null(pv) { has_null = true }
+                        vals.push(pv)
+                        k += 1
+                    }
+                    if !has_null {
+                        let root = child.root
+                        let clen = child.cols.len()
+                        let entries = btree_collect(e, mut tx, root)?
+                        for ent in move entries {
+                            let cell = std.bytes.Bytes.from_vec(move ent.value)
+                            let crow = decode_row(cell)?
+                            if crow.len() != clen { fail Error.Corrupt }
+                            let matched = true
+                            let ck: u64 = 0
+                            while ck < child_ord.len() {
+                                let cv = crow[child_ord[ck]].clone()
+                                if value_is_null(cv) || !same_col_value(cv, vals[ck]) {
+                                    matched = false
+                                    break
+                                }
+                                ck += 1
+                            }
+                            if matched { fail Error.Sql { msg: "FOREIGN KEY constraint failed" } }
+                        }
+                    }
+                }
+            }
+            fi += 1
+        }
+        cti += 1
+    }
+}
+
+priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, if_not_exists: bool, checks: Vec<str>, fks: Vec<ForeignKey>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let i: u64 = 0
     while i < catalog.tables.len() {
         if catalog.tables[i].name == table {
@@ -1035,6 +1343,10 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             fail Error.Sql { msg: "table already exists: $table" }
         }
         i += 1
+    }
+    if view_name_taken(catalog.views, table) {
+        if if_not_exists { return .Changed { affected: 0 } }
+        fail Error.Sql { msg: "view already exists: $table" }
     }
     let pk_col: u64 = NO_PK
     let ci: u64 = 0
@@ -1049,7 +1361,59 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             if !(cols[ci].kind is .Int) { fail Error.Sql { msg: "only INTEGER PRIMARY KEY is supported" } }
             pk_col = ci
         }
+        if cols[ci].autoinc {
+            if !cols[ci].primary { fail Error.Sql { msg: "AUTOINCREMENT requires INTEGER PRIMARY KEY" } }
+        }
         ci += 1
+    }
+    let tcols: Vec<Column> = []
+    let all_checks: Vec<str> = []
+    let all_fks: Vec<ForeignKey> = []
+    let autoinc_flag = false
+    for chk in checks { all_checks.push(chk.clone()) }
+    for fk in fks { all_fks.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() }) }
+    for c in cols {
+        if c.autoinc { autoinc_flag = true }
+        let dv: Option<Value> = match c.default_value.clone() {
+            .Some(v) => .Some(coerce_value(v, c.kind, c.name)?),
+            .None => .None,
+        }
+        tcols.push(Column {
+            name: c.name.clone(),
+            kind: c.kind,
+            not_null: c.not_null,
+            unique: c.unique,
+            default_value: dv,
+        })
+        for chk in c.checks { all_checks.push(chk.clone()) }
+        if c.ref_table.len() > 0 {
+            let rcols: Vec<str> = []
+            if c.ref_col.len() > 0 { rcols.push(c.ref_col.clone()) }
+            let one: Vec<str> = [c.name.clone()]
+            all_fks.push(ForeignKey { cols: one, ref_table: c.ref_table.clone(), ref_cols: rcols })
+        }
+    }
+    let check_scope = ColumnScope {
+        cols: tcols.clone(),
+        joined: false,
+        sources: [JoinSource { qualifier: table.clone(), start: 0, ncols: tcols.len() }],
+        using_merges: [],
+        outer_cols_len: 0,
+        local_sources_n: 1,
+    }
+    let chi: u64 = 0
+    while chi < all_checks.len() {
+        let ex = parse_expr_sql(all_checks[chi].clone())?
+        validate_scalar_scope(check_scope, ex)?
+        chi += 1
+    }
+    let fki: u64 = 0
+    while fki < all_fks.len() {
+        match table_index_opt(catalog.tables, all_fks[fki].ref_table) {
+            .Some(_) => { let _ = resolve_fk_target(catalog, all_fks[fki])? },
+            .None => {},
+        }
+        fki += 1
     }
     let root = btree_alloc_page(e, mut tx)?
     let root_page = btree_empty_leaf()
@@ -1061,8 +1425,8 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     let auto_metas: Vec<u64> = []
     let auto_names: Vec<str> = []
     let ai: u64 = 0
-    while ai < cols.len() {
-        if cols[ai].unique && !cols[ai].primary {
+    while ai < tcols.len() {
+        if tcols[ai].unique && pk_col != ai {
             let ir = btree_alloc_page(e, mut tx)?
             let emp = btree_empty_leaf()
             tx.write(ir, emp.view_of())?
@@ -1071,18 +1435,17 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             auto_cols.push(ai)
             auto_roots.push(ir)
             auto_metas.push(am)
-            auto_names.push(cols[ai].name.clone())
+            auto_names.push(tcols[ai].name.clone())
         }
         ai += 1
-    }
-    let tcols: Vec<Column> = []
-    for c in cols {
-        tcols.push(Column { name: c.name.clone(), kind: c.kind, not_null: c.not_null, unique: c.unique })
     }
     // Reload page 0: allocations may have popped freelist pages and updated the
     // free head, which must be preserved in the new catalog.
     let fresh = load_catalog(e, mut tx)?
-    fresh.tables.push(TableInfo { name: table.clone(), root, meta: meta_page, pk_col, cols: tcols })
+    fresh.tables.push(TableInfo {
+        name: table.clone(), root, meta: meta_page, pk_col, cols: tcols,
+        checks: all_checks, fks: all_fks, autoinc: autoinc_flag, autoinc_next: 0,
+    })
     let j: u64 = 0
     while j < auto_cols.len() {
         let ac = auto_cols[j]
@@ -1722,12 +2085,434 @@ priv fn check_unique_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, tab
     }
 }
 
-priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Value>>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn upsert_scope(table_name: str, cols: Vec<Column>) -> ColumnScope {
+    let all: Vec<Column> = []
+    let i: u64 = 0
+    while i < cols.len() {
+        all.push(cols[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < cols.len() {
+        all.push(cols[j].clone())
+        j += 1
+    }
+    ColumnScope {
+        cols: all,
+        joined: false,
+        sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
+        using_merges: [],
+        outer_cols_len: 0,
+        local_sources_n: 1,
+        excluded_start: cols.len(),
+    }
+}
+
+priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, raw_values: Vec<Option<Value>>) -> Vec<Value> fails { Error } {
+    let row: Vec<Value> = []
+    if !has_cols {
+        if raw_values.len() != cols.len() { fail Error.Sql { msg: "column count mismatch" } }
+        let k: u64 = 0
+        while k < cols.len() {
+            let v: Value = match raw_values[k] {
+                .Some(val) => coerce_value(val, cols[k].kind, cols[k].name.clone())?,
+                .None => match cols[k].default_value {
+                    .Some(dv) => dv.clone(),
+                    .None => Value.Null,
+                },
+            }
+            row.push(v)
+            k += 1
+        }
+    } else {
+        if raw_values.len() != pos_map.len() { fail Error.Sql { msg: "column count mismatch" } }
+        let k: u64 = 0
+        while k < cols.len() {
+            let dv: Value = match cols[k].default_value {
+                .Some(v) => v.clone(),
+                .None => Value.Null,
+            }
+            row.push(dv)
+            k += 1
+        }
+        let j: u64 = 0
+        while j < raw_values.len() {
+            let pos = pos_map[j]
+            let v: Value = match raw_values[j] {
+                .Some(val) => coerce_value(val, cols[pos].kind, cols[pos].name.clone())?,
+                .None => match cols[pos].default_value {
+                    .Some(dv) => dv.clone(),
+                    .None => Value.Null,
+                },
+            }
+            row[pos] = v
+            j += 1
+        }
+    }
+    row
+}
+
+priv fn index_matches_target(idx: IndexInfo, target: Vec<u64>) -> bool {
+    if idx.cols.len() != target.len() { return false }
+    let i: u64 = 0
+    while i < target.len() {
+        if !idx.cols.contains(target[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_conflict_upsert(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, target_any: bool, check_pk: bool, target_idx: Option<u64>, row: Vec<Value>) -> Option<PreparedInsert> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let table_name = catalog.tables[ti].name.clone()
+    let cols_meta = catalog.tables[ti].cols.clone()
+    let table_root = catalog.tables[ti].root
+    let pk_col = catalog.tables[ti].pk_col
+    if check_pk && pk_col != NO_PK {
+        match row[pk_col].clone() {
+            .Int(n) => {
+                let key = btree_key_of_rowid(n)
+                match btree_get(e, mut tx, table_root, key)? {
+                    .Some(val) => {
+                        let cell = std.bytes.Bytes.from_vec(move val)
+                        let erow = decode_row(cell)?
+                        if erow.len() != cols_meta.len() { fail Error.Corrupt }
+                        return .Some(PreparedInsert { key, row: erow })
+                    },
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    let has_target_idx = false
+    let tidx: u64 = 0
+    match target_idx {
+        .Some(x) => { has_target_idx = true; tidx = x },
+        .None => {},
+    }
+    let ii: u64 = 0
+    while ii < catalog.indexes.len() {
+        if catalog.indexes[ii].table == table_name && catalog.indexes[ii].unique {
+            let use_idx = if target_any { true } else { has_target_idx && tidx == ii }
+            if use_idx {
+                let ci_list = catalog.indexes[ii].cols.clone()
+                let idx_root = catalog.indexes[ii].root
+                let vals: Vec<Value> = []
+                let has_null = false
+                let k: u64 = 0
+                while k < ci_list.len() {
+                    let v = row[ci_list[k]].clone()
+                    if value_is_null(v) { has_null = true }
+                    vals.push(v)
+                    k += 1
+                }
+                if !has_null {
+                    match index_key_values(ci_list, cols_meta, vals) {
+                        .Some(ik) => {
+                            match btree_get(e, mut tx, idx_root, ik)? {
+                                .Some(v) => {
+                                    let ids = decode_rowid_list(v)?
+                                    if ids.len() > 0 {
+                                        let ridkey = ids[0]
+                                        match btree_get(e, mut tx, table_root, ridkey)? {
+                                            .Some(rv) => {
+                                                let cell = std.bytes.Bytes.from_vec(move rv)
+                                                let erow = decode_row(cell)?
+                                                if erow.len() != cols_meta.len() { fail Error.Corrupt }
+                                                return .Some(PreparedInsert { key: ridkey, row: erow })
+                                            },
+                                            .None => {},
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+    .None
+}
+
+priv fn insert_upsert_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let check_rows: Vec<PreparedInsert> = [PreparedInsert { key, row: row.clone() }]
+    check_not_null_rows(table_name, cols, check_rows)?
+    if catalog.tables[ti].checks.len() > 0 {
+        let check_scope = ColumnScope {
+            cols: cols.clone(),
+            joined: false,
+            sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
+            using_merges: [],
+            outer_cols_len: 0,
+            local_sources_n: 1,
+        }
+        let parsed_checks = parse_table_checks(check_scope, catalog.tables[ti].checks.clone())?
+        check_rows_checks(check_scope, parsed_checks, check_rows)?
+    }
+    if catalog.tables[ti].fks.len() > 0 {
+        let fks_copy: Vec<ForeignKey> = []
+        let fki: u64 = 0
+        while fki < catalog.tables[ti].fks.len() {
+            let fk = catalog.tables[ti].fks[fki]
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fki += 1
+        }
+        check_child_fks(e, mut tx, catalog, fks_copy, cols, check_rows)?
+    }
+    match btree_get(e, mut tx, catalog.tables[ti].root, key)? {
+        .Some(_) => fail Error.Sql { msg: "duplicate INTEGER PRIMARY KEY or rowid" },
+        .None => {},
+    }
+    let no_old: Set<u64> = Set.new()
+    check_unique_rows(e, mut tx, catalog, catalog.tables[ti].root, table_name, cols, check_rows, no_old)?
+    let cell = encode_row(row)
+    let nr = btree_insert(e, mut tx, catalog.tables[ti].root, key, cell.view_of())?
+    catalog.tables[ti].root = nr
+    let _ = add_row_indexes(e, mut tx, mut catalog, table_name, cols, key, row)?
+    true
+}
+
+priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, old_key: u64, old_row: Vec<Value>, new_row: Vec<Value>, cols: Vec<Column>, table_name: str) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let pk_col = catalog.tables[ti].pk_col
+    let table_root = catalog.tables[ti].root
+    let new_key = old_key
+    if pk_col != NO_PK {
+        match new_row[pk_col].clone() {
+            .Int(n) => { new_key = btree_key_of_rowid(n) },
+            .Null => { fail Error.Sql { msg: "INTEGER PRIMARY KEY cannot be NULL" } },
+            .Text(_) | .Real(_) | .Blob(_) | .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
+        }
+    }
+    let check_rows: Vec<PreparedInsert> = [PreparedInsert { key: new_key, row: new_row.clone() }]
+    check_not_null_rows(table_name, cols, check_rows)?
+    if catalog.tables[ti].checks.len() > 0 {
+        let check_scope = ColumnScope {
+            cols: cols.clone(),
+            joined: false,
+            sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
+            using_merges: [],
+            outer_cols_len: 0,
+            local_sources_n: 1,
+        }
+        let parsed_checks = parse_table_checks(check_scope, catalog.tables[ti].checks.clone())?
+        check_rows_checks(check_scope, parsed_checks, check_rows)?
+    }
+    if catalog.tables[ti].fks.len() > 0 {
+        let fks_copy: Vec<ForeignKey> = []
+        let fki: u64 = 0
+        while fki < catalog.tables[ti].fks.len() {
+            let fk = catalog.tables[ti].fks[fki]
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fki += 1
+        }
+        check_child_fks(e, mut tx, catalog, fks_copy, cols, check_rows)?
+    }
+    check_parent_refs(e, mut tx, catalog, table_name, old_row, new_row, true)?
+    let old_ids: Set<u64> = Set.new()
+    old_ids.insert(old_key)
+    check_unique_rows(e, mut tx, catalog, table_root, table_name, cols, check_rows, old_ids)?
+    if new_key != old_key {
+        match btree_get(e, mut tx, table_root, new_key)? {
+            .Some(_) => fail Error.Sql { msg: "duplicate INTEGER PRIMARY KEY" },
+            .None => {},
+        }
+    }
+    let _ = remove_row_indexes(e, mut tx, mut catalog, table_name, cols, old_key, old_row)?
+    if new_key != old_key {
+        let del = btree_delete(e, mut tx, catalog.tables[ti].root, old_key)?
+        if !del.removed { fail Error.Corrupt }
+        catalog.tables[ti].root = del.root
+        let cell = encode_row(new_row)
+        let nr = btree_insert(e, mut tx, catalog.tables[ti].root, new_key, cell.view_of())?
+        catalog.tables[ti].root = nr
+    } else {
+        let cell = encode_row(new_row)
+        let nr = btree_put(e, mut tx, catalog.tables[ti].root, old_key, cell.view_of())?
+        catalog.tables[ti].root = nr
+    }
+    let _ = add_row_indexes(e, mut tx, mut catalog, table_name, cols, new_key, new_row)?
+    true
+}
+
+priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, move on_conflict: Option<OnConflict>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    match on_conflict {
+        .Some(oc) => exec_insert_upsert(e, mut tx, mut catalog, table, colnames, rows, oc)?,
+        .None => exec_insert_plain(e, mut tx, table, colnames, rows, mut catalog)?,
+    }
+}
+
+priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let ti = table_index(catalog.tables, table)?
+    let cols: Vec<Column> = catalog.tables[ti].cols.clone()
+    let table_name = catalog.tables[ti].name.clone()
+    let pk_col = catalog.tables[ti].pk_col
+    let table_autoinc = catalog.tables[ti].autoinc
+    let prev_seq = catalog.tables[ti].autoinc_next
+    let pos_map: Vec<u64> = []
+    let has_cols = false
+    match colnames {
+        .None => {},
+        .Some(names) => {
+            has_cols = true
+            let j: u64 = 0
+            while j < names.len() {
+                pos_map.push(column_index(cols, names[j])?)
+                j += 1
+            }
+        },
+    }
+    let ups_scope = upsert_scope(table_name, cols)
+    let target_any = oc.target.len() == 0
+    let target_ords: Vec<u64> = []
+    if !target_any {
+        let tn: u64 = 0
+        while tn < oc.target.len() {
+            target_ords.push(column_index(cols, oc.target[tn].clone())?)
+            tn += 1
+        }
+    }
+    let target_pk = target_any || (pk_col != NO_PK && target_ords.len() == 1 && target_ords[0] == pk_col)
+    let target_idx: Option<u64> = .None
+    if !target_any && !target_pk {
+        let ii: u64 = 0
+        let found = false
+        while ii < catalog.indexes.len() {
+            if catalog.indexes[ii].table == table_name && catalog.indexes[ii].unique && index_matches_target(catalog.indexes[ii], target_ords) {
+                target_idx = .Some(ii)
+                found = true
+                break
+            }
+            ii += 1
+        }
+        if !found { fail Error.Sql { msg: "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint" } }
+    }
+    match oc.action {
+        .Nothing => {},
+        .Update { sets, cond } => {
+            let si: u64 = 0
+            while si < sets.len() {
+                let _ = column_index(cols, sets[si].col.clone())?
+                validate_scalar_scope(ups_scope, sets[si].expr)?
+                if scalar_has_agg(sets[si].expr) { fail Error.Sql { msg: "aggregate functions are not allowed in UPDATE" } }
+                si += 1
+            }
+            if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
+            validate_where_scalars(ups_scope, cond)?
+            let _ = resolve_where_cols_scope(ups_scope, cond)?
+        },
+    }
+    let check_pk = target_any || target_pk
+    let next_auto = next_rowid(e, mut tx, catalog.tables[ti].root)?
+    if table_autoinc && prev_seq < std.i64.MAX.to_u64() {
+        let seq_next = (prev_seq + 1).to_i64()
+        if seq_next > next_auto { next_auto = seq_next }
+    }
+    let new_seq = prev_seq
+    let affected: u64 = 0
+    let changed = false
+    for raw_values in rows {
+        let row = build_upsert_row(cols, has_cols, pos_map, raw_values)?
+        if pk_col != NO_PK {
+            match row[pk_col].clone() {
+                .Null => {
+                    let n = next_auto
+                    if n == std.i64.MAX { fail Error.Sql { msg: "AUTOINCREMENT overflow" } }
+                    next_auto += 1
+                    row[pk_col] = Value.Int(n)
+                    if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
+                },
+                .Int(n) => {
+                    if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
+                },
+                .Text(_) | .Real(_) | .Blob(_) | .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
+            }
+        }
+        let conflict = find_conflict_upsert(e, mut tx, catalog, ti, target_any, check_pk, target_idx, row)?
+        match conflict {
+            .None => {
+                let key: u64 = 0
+                if pk_col != NO_PK {
+                    match row[pk_col].clone() {
+                        .Int(n) => { key = btree_key_of_rowid(n) },
+                        _ => fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" },
+                    }
+                } else {
+                    let n = next_auto
+                    if n == std.i64.MAX { fail Error.Sql { msg: "rowid overflow" } }
+                    next_auto += 1
+                    key = btree_key_of_rowid(n)
+                }
+                let _ = insert_upsert_row(e, mut tx, mut catalog, ti, table_name, cols, key, row)?
+                affected += 1
+                changed = true
+            },
+            .Some(existing) => {
+                match oc.action {
+                    .Nothing => {},
+                    .Update { sets, cond } => {
+                        let combined: Vec<Value> = []
+                        let ci: u64 = 0
+                        while ci < cols.len() {
+                            combined.push(existing.row[ci].clone())
+                            ci += 1
+                        }
+                        let ci2: u64 = 0
+                        while ci2 < cols.len() {
+                            combined.push(row[ci2].clone())
+                            ci2 += 1
+                        }
+                        let apply = true
+                        match cond.root {
+                            .Some(_) => {
+                                let cmap = resolve_where_cols_scope(ups_scope, cond)?
+                                let subs = prepare_subs(e, mut tx, catalog, cond, ups_scope, combined)?
+                                apply = row_matches_where(ups_scope, combined, cond, cmap, subs)?
+                            },
+                            .None => {},
+                        }
+                        if apply {
+                            let nr = existing.row.clone()
+                            let si: u64 = 0
+                            while si < sets.len() {
+                                let a = sets[si]
+                                let ci = column_index(cols, a.col)?
+                                let ex_subs = prepare_scalar_subs(e, mut tx, catalog, a.expr, ups_scope, combined)?
+                                let raw_val = eval_scalar_plain(ups_scope, a.expr, combined, ex_subs)?
+                                nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].name.clone())?
+                                si += 1
+                            }
+                            let _ = apply_upsert_update_row(e, mut tx, mut catalog, ti, existing.key, existing.row, nr, cols, table_name)?
+                            affected += 1
+                            changed = true
+                        }
+                    },
+                }
+            },
+        }
+    }
+    let auto_changed = false
+    if table_autoinc && new_seq != prev_seq {
+        catalog.tables[ti].autoinc_next = new_seq
+        auto_changed = true
+    }
+    if changed || auto_changed {
+        write_catalog_roots(e, mut tx, catalog)?
+    }
+    .Changed { affected }
+}
+
+priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
+    let table_autoinc = catalog.tables[ti].autoinc
+    let prev_seq = catalog.tables[ti].autoinc_next
     let pos_map: Vec<u64> = []
     let has_cols = false
     match colnames {
@@ -1742,6 +2527,11 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
         },
     }
     let next_auto = next_rowid(e, mut tx, root)?
+    if table_autoinc && prev_seq < std.i64.MAX.to_u64() {
+        let seq_next = (prev_seq + 1).to_i64()
+        if seq_next > next_auto { next_auto = seq_next }
+    }
+    let new_seq = prev_seq
     let prepared: Vec<PreparedInsert> = []
     let seen: Set<u64> = Set.new()
     for raw_values in rows {
@@ -1750,22 +2540,38 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
             if raw_values.len() != cols.len() { fail Error.Sql { msg: "column count mismatch" } }
             let k: u64 = 0
             while k < cols.len() {
-                let v = raw_values[k].clone()
-                row.push(coerce_value(v, cols[k].kind, cols[k].name)?)
+                let v: Value = match raw_values[k] {
+                    .Some(val) => coerce_value(val, cols[k].kind, cols[k].name.clone())?,
+                    .None => match cols[k].default_value {
+                        .Some(dv) => dv.clone(),
+                        .None => Value.Null,
+                    },
+                }
+                row.push(v)
                 k += 1
             }
         } else {
             if raw_values.len() != pos_map.len() { fail Error.Sql { msg: "column count mismatch" } }
             let k: u64 = 0
             while k < cols.len() {
-                row.push(Value.Null)
+                let dv: Value = match cols[k].default_value {
+                    .Some(v) => v.clone(),
+                    .None => Value.Null,
+                }
+                row.push(dv)
                 k += 1
             }
             let j: u64 = 0
             while j < raw_values.len() {
                 let pos = pos_map[j]
-                let v = raw_values[j].clone()
-                row[pos] = coerce_value(v, cols[pos].kind, cols[pos].name)?
+                let v: Value = match raw_values[j] {
+                    .Some(val) => coerce_value(val, cols[pos].kind, cols[pos].name.clone())?,
+                    .None => match cols[pos].default_value {
+                        .Some(dv) => dv.clone(),
+                        .None => Value.Null,
+                    },
+                }
+                row[pos] = v
                 j += 1
             }
         }
@@ -1775,15 +2581,18 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
             match pk_val {
                 .Int(n) => {
                     key = btree_key_of_rowid(n)
+                    if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
                     if n >= next_auto {
                         if n == std.i64.MAX { next_auto = n } else { next_auto = n + 1 }
                     }
                 },
                 .Null => {
                     let n = next_auto
+                    if n == std.i64.MAX { fail Error.Sql { msg: "AUTOINCREMENT overflow" } }
                     next_auto += 1
                     row[pk_col] = Value.Int(n)
                     key = btree_key_of_rowid(n)
+                    if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
                 },
                 .Text(_) | .Real(_) | .Blob(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
                 .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
@@ -1802,6 +2611,28 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
         prepared.push(PreparedInsert { key, row })
     }
     check_not_null_rows(table_name, cols, prepared)?
+    if catalog.tables[ti].checks.len() > 0 {
+        let check_scope = ColumnScope {
+            cols: cols.clone(),
+            joined: false,
+            sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
+            using_merges: [],
+            outer_cols_len: 0,
+            local_sources_n: 1,
+        }
+        let parsed_checks = parse_table_checks(check_scope, catalog.tables[ti].checks.clone())?
+        check_rows_checks(check_scope, parsed_checks, prepared)?
+    }
+    if catalog.tables[ti].fks.len() > 0 {
+        let fks_copy: Vec<ForeignKey> = []
+        let fki: u64 = 0
+        while fki < catalog.tables[ti].fks.len() {
+            let fk = catalog.tables[ti].fks[fki]
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fki += 1
+        }
+        check_child_fks(e, mut tx, catalog, fks_copy, cols, prepared)?
+    }
     let no_old: Set<u64> = Set.new()
     check_unique_rows(e, mut tx, catalog, root, table_name, cols, prepared, no_old)?
     let affected = prepared.len()
@@ -1819,7 +2650,12 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
             roots_changed = true
         }
     }
-    if roots_changed {
+    let auto_changed = false
+    if table_autoinc && new_seq != prev_seq {
+        catalog.tables[ti].autoinc_next = new_seq
+        auto_changed = true
+    }
+    if roots_changed || auto_changed {
         write_catalog_roots(e, mut tx, catalog)?
     }
     .Changed { affected }
@@ -2809,6 +3645,25 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
         new_rows.push(PreparedInsert { key: new_key, row: nr })
         i += 1
     }
+    if catalog.tables[ti].checks.len() > 0 {
+        let parsed_checks = parse_table_checks(scope, catalog.tables[ti].checks.clone())?
+        check_rows_checks(scope, parsed_checks, new_rows)?
+    }
+    if catalog.tables[ti].fks.len() > 0 {
+        let fks_copy: Vec<ForeignKey> = []
+        let fki: u64 = 0
+        while fki < catalog.tables[ti].fks.len() {
+            let fk = catalog.tables[ti].fks[fki]
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fki += 1
+        }
+        check_child_fks(e, mut tx, catalog, fks_copy, cols, new_rows)?
+    }
+    let pri: u64 = 0
+    while pri < old_rows.len() {
+        check_parent_refs(e, mut tx, catalog, table_name, old_rows[pri].row, new_rows[pri].row, true)?
+        pri += 1
+    }
     // Preflight primary-key collisions before any mutation.
     if pk_col != NO_PK {
         let old_keys: Set<u64> = Set.new()
@@ -3234,6 +4089,7 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
         if row.len() != cols.len() { fail Error.Corrupt }
         let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row)?
         if row_matches_where(scope, row, cond, col_map, row_subs)? {
+            check_parent_refs(e, mut tx, catalog, table_name, row, [], false)?
             if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, row)? {
                 roots_changed = true
             }
@@ -3356,6 +4212,7 @@ priv struct ColumnScope {
     using_merges: Vec<UsingMerge>
     outer_cols_len: u64
     local_sources_n: u64
+    excluded_start: u64 = 0
 }
 
 priv fn empty_scope() -> ColumnScope {
@@ -3488,16 +4345,48 @@ priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: Ta
             .Changed { .. } => fail Error.Sql { msg: "subquery in FROM must be SELECT" },
         }
     }
-    let ti = table_index(catalog.tables, tr.name)?
-    let tcols = catalog.tables[ti].cols
-    let cols: Vec<Column> = []
-    let ci: u64 = 0
-    while ci < tcols.len() {
-        cols.push(tcols[ci].clone())
-        ci += 1
+    let ti_opt = table_index_opt(catalog.tables, tr.name)
+    match ti_opt {
+        .Some(ti) => {
+            let tcols = catalog.tables[ti].cols
+            let cols: Vec<Column> = []
+            let ci: u64 = 0
+            while ci < tcols.len() {
+                cols.push(tcols[ci].clone())
+                ci += 1
+            }
+            let qual: str = if tr.alias.len() > 0 { tr.alias.clone() } else { catalog.tables[ti].name.clone() }
+            LoadedRef { qualifier: qual, cols, data: SourceData.Table { ti } }
+        },
+        .None => {
+            match view_sql_for(catalog, tr.name) {
+                .Some(vsql) => {
+                    let vstmt = parse_sql(vsql)?
+                    let res = run_subquery(e, mut tx, catalog, move vstmt)?
+                    match res {
+                        .Rows { columns, rows } => {
+                            let cols: Vec<Column> = []
+                            let j: u64 = 0
+                            while j < columns.len() {
+                                let kind = infer_col_kind(rows, j)
+                                cols.push(Column {
+                                    name: columns[j].clone(),
+                                    kind,
+                                    not_null: false,
+                                    unique: false,
+                                })
+                                j += 1
+                            }
+                            let qual: str = if tr.alias.len() > 0 { tr.alias.clone() } else { tr.name.clone() }
+                            LoadedRef { qualifier: qual, cols, data: SourceData.Derived { rows } }
+                        },
+                        .Changed { .. } => fail Error.Sql { msg: "view must be SELECT" },
+                    }
+                },
+                .None => fail Error.Sql { msg: "no such table: ${tr.name}" },
+            }
+        },
     }
-    let qual: str = if tr.alias.len() > 0 { tr.alias.clone() } else { catalog.tables[ti].name.clone() }
-    LoadedRef { qualifier: qual, cols, data: SourceData.Table { ti } }
 }
 
 priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>) -> ScopeBuild needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -3621,6 +4510,14 @@ priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
     if parts.len() == 2 {
         let qual = parts[0]
         let cname = parts[1]
+        if qual == "excluded" && scope.excluded_start > 0 {
+            let ei = scope.excluded_start
+            while ei < scope.cols.len() {
+                if scope.cols[ei].name == cname { return ei }
+                ei += 1
+            }
+            fail Error.Sql { msg: "no such column: $name" }
+        }
         let si: u64 = 0
         while si < scope.local_sources_n {
             if scope.sources[si].qualifier == qual {
@@ -3696,6 +4593,14 @@ priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
     if parts.len() == 2 {
         let qual = parts[0]
         let cname = parts[1]
+        if qual == "excluded" && scope.excluded_start > 0 {
+            let ei = scope.excluded_start
+            while ei < scope.cols.len() {
+                if scope.cols[ei].name == cname { return .Some(ei) }
+                ei += 1
+            }
+            return .None
+        }
         let si: u64 = 0
         while si < scope.local_sources_n {
             if scope.sources[si].qualifier == qual {

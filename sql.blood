@@ -20,6 +20,11 @@ pub struct ColSpec {
     pub primary: bool
     pub not_null: bool
     pub unique: bool
+    pub default_value: Option<Value> = .None
+    pub autoinc: bool = false
+    pub checks: Vec<str> = []
+    pub ref_table: str = ""
+    pub ref_col: str = ""
 }
 
 pub struct Pred {
@@ -112,6 +117,16 @@ pub struct Assignment {
     pub expr: ScalarExpr
 }
 
+pub enum ConflictAction {
+    Nothing
+    Update { sets: Vec<Assignment>, cond: Where }
+}
+
+pub struct OnConflict {
+    pub target: Vec<str>
+    pub action: ConflictAction
+}
+
 pub struct OrderTerm {
     pub key: OrderKey
     pub desc: bool
@@ -171,14 +186,16 @@ pub struct JoinClause {
 }
 
 pub enum Stmt {
-    Create { table: str, cols: Vec<ColSpec>, if_not_exists: bool }
+    Create { table: str, cols: Vec<ColSpec>, if_not_exists: bool, checks: Vec<str>, fks: Vec<ForeignKey> }
     CreateIndex { name: str, table: str, cols: Vec<str>, unique: bool, if_not_exists: bool }
+    CreateView { name: str, if_not_exists: bool, sql: str, query: Vec<Stmt> }
     DropTable { table: str, if_exists: bool }
     DropIndex { name: str, if_exists: bool }
+    DropView { name: str, if_exists: bool }
     AlterRename { table: str, new_name: str }
     AlterRenameColumn { table: str, old_name: str, new_name: str }
     AlterAddColumn { table: str, col: str, kind: ColKind }
-    Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Value>> }
+    Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, on_conflict: Option<OnConflict> }
     Update { table: str, sets: Vec<Assignment>, cond: Where }
     Delete { table: str, cond: Where }
     Select { table: TableRef, joins: Vec<JoinClause>, cols: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value> }
@@ -203,12 +220,15 @@ priv struct Token {
     text: str
     num: i64
     is_real: bool
+    start: u64
+    end: u64
 }
 
 struct Parser {
     toks: Vec<Token>
     pos: u64
     params: u64
+    sql: str
 }
 
 priv fn is_word_start(c: u8) -> bool {
@@ -247,8 +267,9 @@ priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
             let start = i
             i += 1
             while i < n && is_word_char(sql.byte(i)) { i += 1 }
+            let end = i
             let text: str = sql[start..i].clone()
-            toks.push(Token { kind: .Word, text, num: 0, is_real: false })
+            toks.push(Token { kind: .Word, text, num: 0, is_real: false, start, end })
             continue
         }
         if is_digit(c) || (c == '.' && i + 1 < n && is_digit(sql.byte(i + 1))) {
@@ -273,11 +294,13 @@ priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
                     while i < n && is_digit(sql.byte(i)) { i += 1 }
                 }
             }
+            let end = i
             let text: str = sql[start..i].clone()
-            toks.push(Token { kind: .Number, text, num: if is_real { 0 } else { v }, is_real })
+            toks.push(Token { kind: .Number, text, num: if is_real { 0 } else { v }, is_real, start, end })
             continue
         }
         if c == '\'' {
+            let ts = i
             i += 1
             let buf = std.bytes.Bytes.new()
             let closed = false
@@ -300,38 +323,38 @@ priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
             let text: str = try {
                 buf.to_str()?
             } catch { std.Malformed { .. } => fail Error.Sql { msg: "invalid UTF-8 in string" } }
-            toks.push(Token { kind: .Str, text, num: 0, is_real: false })
+            toks.push(Token { kind: .Str, text, num: 0, is_real: false, start: ts, end: i })
             continue
         }
         if (c == '!' && i + 1 < n && sql.byte(i + 1) == '=') || (c == '<' && i + 1 < n && sql.byte(i + 1) == '>') {
-            toks.push(Token { kind: .Sym, text: "!=", num: 0, is_real: false })
+            toks.push(Token { kind: .Sym, text: "!=", num: 0, is_real: false, start: i, end: i + 2 })
             i += 2
             continue
         }
         if c == '<' && i + 1 < n && sql.byte(i + 1) == '=' {
-            toks.push(Token { kind: .Sym, text: "<=", num: 0, is_real: false })
+            toks.push(Token { kind: .Sym, text: "<=", num: 0, is_real: false, start: i, end: i + 2 })
             i += 2
             continue
         }
         if c == '>' && i + 1 < n && sql.byte(i + 1) == '=' {
-            toks.push(Token { kind: .Sym, text: ">=", num: 0, is_real: false })
+            toks.push(Token { kind: .Sym, text: ">=", num: 0, is_real: false, start: i, end: i + 2 })
             i += 2
             continue
         }
         if c == '|' && i + 1 < n && sql.byte(i + 1) == '|' {
-            toks.push(Token { kind: .Sym, text: "||", num: 0, is_real: false })
+            toks.push(Token { kind: .Sym, text: "||", num: 0, is_real: false, start: i, end: i + 2 })
             i += 2
             continue
         }
         if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' || c == '<' || c == '>' || c == '-' || c == '.' || c == '?' || c == '+' || c == '/' || c == '%' {
             let text: str = sql[i..i + 1].clone()
-            toks.push(Token { kind: .Sym, text, num: 0, is_real: false })
+            toks.push(Token { kind: .Sym, text, num: 0, is_real: false, start: i, end: i + 1 })
             i += 1
             continue
         }
         fail Error.Sql { msg: "unexpected character in SQL" }
     }
-    toks.push(Token { kind: .Eof, text: "", num: 0, is_real: false })
+    toks.push(Token { kind: .Eof, text: "", num: 0, is_real: false, start: n, end: n })
     toks
 }
 
@@ -365,6 +388,16 @@ priv fn expect_sym(mut p: Parser, sym: str) fails { Error } {
     } else {
         fail Error.Sql { msg: "expected $sym" }
     }
+}
+
+priv fn source_slice(p: Parser, start_tok: u64, end_tok: u64) -> str fails { Error } {
+    if start_tok >= p.toks.len() || end_tok > p.toks.len() || end_tok <= start_tok {
+        fail Error.Sql { msg: "invalid SQL slice" }
+    }
+    let a = p.toks[start_tok].start
+    let b = p.toks[end_tok - 1].end
+    if b <= a || b > p.sql.len() { fail Error.Sql { msg: "invalid SQL slice" } }
+    p.sql[a..b].clone()
 }
 
 priv fn take_name(mut p: Parser) -> str fails { Error } {
@@ -825,11 +858,20 @@ priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
 
 pub fn parse_sql(sql: str) -> Stmt fails { Error } {
     let toks = lex_sql(sql)?
-    let p = Parser { toks, pos: 0, params: 0 }
+    let p = Parser { toks, pos: 0, params: 0, sql: sql.clone() }
     let stmt = parse_stmt(mut p)?
     if !at_end(p) { fail Error.Sql { msg: "unexpected trailing tokens" } }
     if p.params > 0 { fail Error.Sql { msg: "parameters require a prepared statement" } }
     stmt
+}
+
+pub fn parse_expr_sql(sql: str) -> ScalarExpr fails { Error } {
+    let toks = lex_sql(sql)?
+    let p = Parser { toks, pos: 0, params: 0, sql: sql.clone() }
+    let expr = parse_scalar_expr(mut p)?
+    if !at_end(p) { fail Error.Sql { msg: "unexpected trailing tokens" } }
+    if p.params > 0 { fail Error.Sql { msg: "parameters require a prepared statement" } }
+    expr
 }
 
 /// A parsed SQL statement that may contain `?` bind placeholders. Parsing
@@ -847,7 +889,7 @@ pub fn Prepared.param_count(p: Prepared) -> u64 {
 /// Parses `sql` once, allowing `?` placeholders in literal positions.
 pub fn prepare_sql(sql: str) -> Prepared fails { Error } {
     let toks = lex_sql(sql)?
-    let p = Parser { toks, pos: 0, params: 0 }
+    let p = Parser { toks, pos: 0, params: 0, sql: sql.clone() }
     let stmt = parse_stmt(mut p)?
     if !at_end(p) { fail Error.Sql { msg: "unexpected trailing tokens" } }
     Prepared { stmt, param_count: p.params }
@@ -942,17 +984,50 @@ priv fn bind_table_ref(move table: TableRef, params: Vec<Value>) -> TableRef fai
 
 priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
     match stmt {
-        .Create { table, cols, if_not_exists } => Stmt.Create { table, cols, if_not_exists },
+        .Create { table, cols, if_not_exists, checks, fks } => Stmt.Create { table, cols, if_not_exists, checks, fks },
         .CreateIndex { name, table, cols, unique, if_not_exists } => Stmt.CreateIndex { name, table, cols, unique, if_not_exists },
+        .CreateView { name, if_not_exists, sql, query } => Stmt.CreateView { name, if_not_exists, sql, query },
         .DropTable { table, if_exists } => Stmt.DropTable { table, if_exists },
         .DropIndex { name, if_exists } => Stmt.DropIndex { name, if_exists },
+        .DropView { name, if_exists } => Stmt.DropView { name, if_exists },
         .AlterRename { table, new_name } => Stmt.AlterRename { table, new_name },
         .AlterRenameColumn { table, old_name, new_name } => Stmt.AlterRenameColumn { table, old_name, new_name },
         .AlterAddColumn { table, col, kind } => Stmt.AlterAddColumn { table, col, kind },
-        .Insert { table, cols, rows } => {
-            let new_rows: Vec<Vec<Value>> = []
-            for row in rows { new_rows.push(bind_values(row.clone(), params)) }
-            Stmt.Insert { table, cols, rows: new_rows }
+        .Insert { table, cols, rows, on_conflict } => {
+            let new_rows: Vec<Vec<Option<Value>>> = []
+            for row in rows {
+                let nr: Vec<Option<Value>> = []
+                for ov in row {
+                    match ov {
+                        .Some(v) => nr.push(.Some(bind_value(v.clone(), params))),
+                        .None => nr.push(.None),
+                    }
+                }
+                new_rows.push(nr)
+            }
+            let new_oc: Option<OnConflict> = match on_conflict {
+                .Some(oc) => {
+                    let target: Vec<str> = []
+                    let ti: u64 = 0
+                    while ti < oc.target.len() {
+                        target.push(oc.target[ti].clone())
+                        ti += 1
+                    }
+                    let action: ConflictAction = match oc.action.clone() {
+                        .Nothing => ConflictAction.Nothing,
+                        .Update { sets: old_sets, cond: old_cond } => {
+                            let new_sets: Vec<Assignment> = []
+                            for a in old_sets {
+                                new_sets.push(Assignment { col: a.col.clone(), expr: bind_scalar(a.expr, params)? })
+                            }
+                            ConflictAction.Update { sets: new_sets, cond: bind_where(old_cond.clone(), params)? }
+                        },
+                    }
+                    .Some(OnConflict { target, action })
+                },
+                .None => .None,
+            }
+            Stmt.Insert { table, cols, rows: new_rows, on_conflict: new_oc }
         },
         .Update { table, sets, cond } => {
             let new_sets: Vec<Assignment> = []
@@ -1298,12 +1373,81 @@ priv fn parse_if_exists(mut p: Parser) -> bool fails { Error } {
     false
 }
 
+priv fn parse_check_sql(mut p: Parser) -> str fails { Error } {
+    expect_word(mut p, "CHECK")?
+    expect_sym(mut p, "(")?
+    let start_tok = p.pos
+    let _expr = parse_scalar_expr(mut p)?
+    let end_tok = p.pos
+    expect_sym(mut p, ")")?
+    source_slice(p, start_tok, end_tok)?
+}
+
+priv fn parse_ref_clause(mut p: Parser) -> (str, str) fails { Error } {
+    expect_word(mut p, "REFERENCES")?
+    let rtable = take_name(mut p)?
+    let rcol: str = ""
+    if tok_is_sym(p, "(") {
+        p.pos += 1
+        rcol = take_name(mut p)?
+        expect_sym(mut p, ")")?
+    }
+    (rtable, rcol)
+}
+
+priv fn parse_table_fk(mut p: Parser) -> ForeignKey fails { Error } {
+    expect_word(mut p, "FOREIGN")?
+    expect_word(mut p, "KEY")?
+    expect_sym(mut p, "(")?
+    let cols: Vec<str> = []
+    let more = true
+    while more {
+        cols.push(take_name(mut p)?)
+        if tok_is_sym(p, ",") {
+            p.pos += 1
+        } else {
+            more = false
+        }
+    }
+    expect_sym(mut p, ")")?
+    expect_word(mut p, "REFERENCES")?
+    let rtable = take_name(mut p)?
+    let rcols: Vec<str> = []
+    if tok_is_sym(p, "(") {
+        p.pos += 1
+        let rmore = true
+        while rmore {
+            rcols.push(take_name(mut p)?)
+            if tok_is_sym(p, ",") {
+                p.pos += 1
+            } else {
+                rmore = false
+            }
+        }
+        expect_sym(mut p, ")")?
+    }
+    ForeignKey { cols, ref_table: rtable, ref_cols: rcols }
+}
+
 priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "CREATE")?
     let unique_idx = false
     if tok_is_word(p, "UNIQUE") {
         p.pos += 1
         unique_idx = true
+    }
+    if tok_is_word(p, "VIEW") {
+        if unique_idx { fail Error.Sql { msg: "expected INDEX after UNIQUE" } }
+        p.pos += 1
+        let ine = parse_if_not_exists(mut p)?
+        let name = take_name(mut p)?
+        expect_word(mut p, "AS")?
+        let view_start = p.pos
+        let query = parse_select(mut p)?
+        let view_end = p.pos
+        let sql_text = source_slice(p, view_start, view_end)?
+        let subq: Vec<Stmt> = [query]
+        return Stmt.CreateView { name, if_not_exists: ine, sql: sql_text, query: subq }
     }
     if tok_is_word(p, "INDEX") {
         p.pos += 1
@@ -1331,31 +1475,71 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
     let table = take_name(mut p)?
     expect_sym(mut p, "(")?
     let cols: Vec<ColSpec> = []
+    let table_checks: Vec<str> = []
+    let table_fks: Vec<ForeignKey> = []
     let more = true
     while more {
-        let cname = take_name(mut p)?
-        let kind = parse_col_kind(mut p)?
-        let primary = false
-        let not_null = false
-        let unique = false
-        let more_constraints = true
-        while more_constraints {
-            if tok_is_word(p, "PRIMARY") {
-                p.pos += 1
-                expect_word(mut p, "KEY")?
-                primary = true
-            } else if tok_is_word(p, "NOT") {
-                p.pos += 1
-                expect_word(mut p, "NULL")?
-                not_null = true
-            } else if tok_is_word(p, "UNIQUE") {
-                p.pos += 1
-                unique = true
-            } else {
-                more_constraints = false
-            }
+        if tok_is_word(p, "CONSTRAINT") {
+            p.pos += 1
+            let _cname = take_name(mut p)?
         }
-        cols.push(ColSpec { name: cname, kind, primary, not_null, unique })
+        if tok_is_word(p, "CHECK") {
+            table_checks.push(parse_check_sql(mut p)?)
+        } else if tok_is_word(p, "FOREIGN") {
+            table_fks.push(parse_table_fk(mut p)?)
+        } else {
+            let cname = take_name(mut p)?
+            let kind = parse_col_kind(mut p)?
+            let primary = false
+            let not_null = false
+            let unique = false
+            let autoinc = false
+            let default_value: Option<Value> = .None
+            let checks: Vec<str> = []
+            let ref_table: str = ""
+            let ref_col: str = ""
+            let more_constraints = true
+            while more_constraints {
+                if tok_is_word(p, "CONSTRAINT") {
+                    p.pos += 1
+                    let _cname = take_name(mut p)?
+                } else if tok_is_word(p, "PRIMARY") {
+                    p.pos += 1
+                    expect_word(mut p, "KEY")?
+                    primary = true
+                } else if tok_is_word(p, "NOT") {
+                    p.pos += 1
+                    expect_word(mut p, "NULL")?
+                    not_null = true
+                } else if tok_is_word(p, "UNIQUE") {
+                    p.pos += 1
+                    unique = true
+                } else if tok_is_word(p, "AUTOINCREMENT") {
+                    p.pos += 1
+                    autoinc = true
+                } else if tok_is_word(p, "DEFAULT") {
+                    p.pos += 1
+                    let dv = parse_literal(mut p)?
+                    match dv {
+                        .Param(_) => fail Error.Sql { msg: "DEFAULT requires a literal value" },
+                        _ => {},
+                    }
+                    default_value = .Some(dv)
+                } else if tok_is_word(p, "CHECK") {
+                    checks.push(parse_check_sql(mut p)?)
+                } else if tok_is_word(p, "REFERENCES") {
+                    let rr = parse_ref_clause(mut p)?
+                    ref_table = rr.0
+                    ref_col = rr.1
+                } else {
+                    more_constraints = false
+                }
+            }
+            cols.push(ColSpec {
+                name: cname, kind, primary, not_null, unique,
+                default_value, autoinc, checks, ref_table, ref_col,
+            })
+        }
         if tok_is_sym(p, ",") {
             p.pos += 1
         } else {
@@ -1363,7 +1547,7 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
         }
     }
     expect_sym(mut p, ")")?
-    Stmt.Create { table, cols, if_not_exists: tine }
+    Stmt.Create { table, cols, if_not_exists: tine, checks: table_checks, fks: table_fks }
 }
 
 priv fn parse_drop(mut p: Parser) -> Stmt fails { Error } {
@@ -1380,7 +1564,13 @@ priv fn parse_drop(mut p: Parser) -> Stmt fails { Error } {
         let name = take_name(mut p)?
         return Stmt.DropIndex { name, if_exists: ie }
     }
-    fail Error.Sql { msg: "expected TABLE or INDEX after DROP" }
+    if tok_is_word(p, "VIEW") {
+        p.pos += 1
+        let ie = parse_if_exists(mut p)?
+        let name = take_name(mut p)?
+        return Stmt.DropView { name, if_exists: ie }
+    }
+    fail Error.Sql { msg: "expected TABLE, INDEX or VIEW after DROP" }
 }
 
 priv fn parse_alter(mut p: Parser) -> Stmt fails { Error } {
@@ -1431,14 +1621,19 @@ priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {
         cols = .Some(names)
     }
     expect_word(mut p, "VALUES")?
-    let rows: Vec<Vec<Value>> = []
+    let rows: Vec<Vec<Option<Value>>> = []
     let more_rows = true
     while more_rows {
         expect_sym(mut p, "(")?
-        let values: Vec<Value> = []
+        let values: Vec<Option<Value>> = []
         let more = true
         while more {
-            values.push(parse_literal(mut p)?)
+            if tok_is_word(p, "DEFAULT") {
+                p.pos += 1
+                values.push(.None)
+            } else {
+                values.push(.Some(parse_literal(mut p)?))
+            }
             if tok_is_sym(p, ",") {
                 p.pos += 1
             } else {
@@ -1453,7 +1648,52 @@ priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {
             more_rows = false
         }
     }
-    Stmt.Insert { table, cols, rows }
+    let on_conflict: Option<OnConflict> = .None
+    if tok_is_word(p, "ON") {
+        p.pos += 1
+        expect_word(mut p, "CONFLICT")?
+        let target: Vec<str> = []
+        if tok_is_sym(p, "(") {
+            p.pos += 1
+            let tmore = true
+            while tmore {
+                target.push(take_name(mut p)?)
+                if tok_is_sym(p, ",") {
+                    p.pos += 1
+                } else {
+                    tmore = false
+                }
+            }
+            expect_sym(mut p, ")")?
+        }
+        expect_word(mut p, "DO")?
+        let action: ConflictAction = if tok_is_word(p, "NOTHING") {
+            p.pos += 1
+            ConflictAction.Nothing
+        } else if tok_is_word(p, "UPDATE") {
+            p.pos += 1
+            expect_word(mut p, "SET")?
+            let sets: Vec<Assignment> = []
+            let smore = true
+            while smore {
+                let col = take_name(mut p)?
+                expect_sym(mut p, "=")?
+                let expr = parse_scalar_expr(mut p)?
+                sets.push(Assignment { col, expr })
+                if tok_is_sym(p, ",") {
+                    p.pos += 1
+                } else {
+                    smore = false
+                }
+            }
+            let cond = parse_where(mut p)?
+            ConflictAction.Update { sets, cond }
+        } else {
+            fail Error.Sql { msg: "expected NOTHING or UPDATE after ON CONFLICT DO" }
+        }
+        on_conflict = .Some(OnConflict { target, action })
+    }
+    Stmt.Insert { table, cols, rows, on_conflict }
 }
 
 priv fn is_agg_start(p: Parser) -> bool {

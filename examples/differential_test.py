@@ -111,6 +111,9 @@ def main():
             ins = f"INSERT INTO t VALUES ({r[0]}, {r[1]}, '{r[2]}', {n})"
             inserts.append(ins)
         setup += ";\n".join(inserts) + ";\n"
+        setup += "CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT UNIQUE, n INTEGER DEFAULT 5);\n"
+        setup += "INSERT INTO u (id, v) VALUES (1, 'a'), (2, 'b');\n"
+        setup += "CREATE VIEW tv AS SELECT id, val FROM t WHERE val IS NOT NULL;\n"
 
         p = subprocess.run([args.sqlpp, sp_db, setup], text=True, capture_output=True)
         if p.returncode != 0:
@@ -134,6 +137,16 @@ def main():
             "SELECT lower(name) AS lname, COUNT(*) AS n FROM t GROUP BY lower(name) ORDER BY lname LIMIT 10",
             "SELECT id FROM t ORDER BY CASE WHEN val IS NULL THEN -1 ELSE val * -1 END DESC, id LIMIT 15",
             "SELECT id FROM t WHERE CASE grp WHEN 0 THEN 1 WHEN 2 THEN 1 ELSE 0 END = 1 AND id <= 20 ORDER BY id",
+            "WITH c AS (SELECT grp, COUNT(*) AS n FROM t GROUP BY grp) SELECT grp, n FROM c WHERE n >= 5 ORDER BY grp",
+            "SELECT id FROM t WHERE id <= 10 UNION SELECT id FROM t WHERE val >= 90 ORDER BY id",
+            "SELECT id FROM t WHERE id <= 15 EXCEPT SELECT id FROM t WHERE grp = 0 ORDER BY id",
+            "SELECT id FROM t WHERE grp = 1 INTERSECT SELECT id FROM t WHERE val > 50 ORDER BY id",
+            "SELECT id FROM tv WHERE id <= 5 ORDER BY id",
+            "SELECT a.id, (SELECT COUNT(*) FROM t b WHERE b.grp = a.grp AND b.id <= a.id) AS cnt FROM t a WHERE a.id <= 8 ORDER BY a.id",
+            "INSERT INTO u (id, v) VALUES (3, 'c') ON CONFLICT(v) DO UPDATE SET n = excluded.n + 10",
+            "INSERT INTO u (id, v, n) VALUES (4, 'c', 20) ON CONFLICT(v) DO UPDATE SET n = excluded.n",
+            "INSERT INTO u (id, v, n) VALUES (2, 'b', 99) ON CONFLICT DO NOTHING",
+            "SELECT id, v, n FROM u ORDER BY id",
         ]
         for _ in range(30):
             queries.append(f"SELECT id, grp, name, val FROM t WHERE {build_expr(rng, 2)} ORDER BY id")

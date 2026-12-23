@@ -12,8 +12,8 @@ pub const NO_PK: u64 = 0xffff_ffff_ffff_ffff
 
 const PAGE_HEADER: u64 = 16
 const SLOT_SIZE: u64 = 4
-/// Little-endian u32 for the ASCII bytes `CAT6`.
-priv const CATALOG_MAGIC: u32 = 0x3654_4143
+/// Little-endian u32 for the ASCII bytes `CAT7`.
+priv const CATALOG_MAGIC: u32 = 0x3754_4143
 /// Little-endian u32 for the ASCII bytes `FREE` that starts a free page.
 priv const FREE_MAGIC: u32 = 0x4545_5246
 /// Free-page header: u32 magic, u32 reserved, u64 next free page id.
@@ -117,6 +117,18 @@ pub struct Column {
     pub kind: ColKind
     pub not_null: bool
     pub unique: bool
+    pub default_value: Option<Value> = .None
+}
+
+pub struct ForeignKey {
+    pub cols: Vec<str>
+    pub ref_table: str
+    pub ref_cols: Vec<str>
+}
+
+pub struct ViewInfo {
+    pub name: str
+    pub sql: str
 }
 
 pub struct TableInfo {
@@ -129,6 +141,10 @@ pub struct TableInfo {
     /// `NO_PK` when the table has only the hidden rowid.
     pub pk_col: u64
     pub cols: Vec<Column>
+    pub checks: Vec<str> = []
+    pub fks: Vec<ForeignKey> = []
+    pub autoinc: bool = false
+    pub autoinc_next: u64 = 0
 }
 
 /// Secondary index metadata: name, owning table name, column ordinal, and
@@ -153,6 +169,7 @@ pub struct Catalog {
     pub tables: Vec<TableInfo>
     pub indexes: Vec<IndexInfo>
     pub free_head: u64
+    pub views: Vec<ViewInfo> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -359,7 +376,7 @@ priv fn kind_byte(kind: ColKind) -> u8 {
     }
 }
 
-/// Serializes the catalog (CAT6: magic, table count, freelist head, tables with
+/// Serializes the catalog (CAT7: magic, table count, freelist head, tables with defaults/checks/FKs, views and
 /// column constraint flags, index count, indexes with column tuples and
 /// unique/auto flags); fails `Error.Sql` when it cannot fit page 0.
 pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
@@ -379,7 +396,54 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
             out.push_byte(kind_byte(c.kind))
             let flags: u8 = (if c.not_null { 1 } else { 0 }) | (if c.unique { 2 } else { 0 })
             out.push_byte(flags)
+            match c.default_value {
+                .None => out.push_byte(0),
+                .Some(v) => match v {
+                    .Null => out.push_byte(1),
+                    .Int(n) => {
+                        out.push_byte(2)
+                        out.push_u64_le(n.to_u64())
+                    },
+                    .Text(txt) => {
+                        out.push_byte(3)
+                        out.push_u32_le(txt.len().to_u32())
+                        out.push_str(txt)
+                    },
+                    .Real(x) => {
+                        out.push_byte(4)
+                        out.push_u64_le(std.f64.to_bits(x))
+                    },
+                    .Blob(b) => {
+                        out.push_byte(5)
+                        out.push_u32_le(b.len().to_u32())
+                        out.push_bytes(b.view_of())
+                    },
+                    .Param(_) => out.push_byte(0),
+                },
+            }
         }
+        out.push_u16_le(t.checks.len().to_u16())
+        for chk in t.checks {
+            out.push_u16_le(chk.len().to_u16())
+            out.push_str(chk)
+        }
+        out.push_u16_le(t.fks.len().to_u16())
+        for fk in t.fks {
+            out.push_u16_le(fk.cols.len().to_u16())
+            for col in fk.cols {
+                out.push_u16_le(col.len().to_u16())
+                out.push_str(col)
+            }
+            out.push_u16_le(fk.ref_table.len().to_u16())
+            out.push_str(fk.ref_table)
+            out.push_u16_le(fk.ref_cols.len().to_u16())
+            for rc in fk.ref_cols {
+                out.push_u16_le(rc.len().to_u16())
+                out.push_str(rc)
+            }
+        }
+        out.push_u64_le(t.autoinc_next)
+        out.push_byte(if t.autoinc { 1 } else { 0 })
     }
     out.push_u32_le(catalog.indexes.len().to_u32())
     for idx in catalog.indexes {
@@ -394,6 +458,13 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
         out.push_u64_le(if idx.meta != 0 { idx.meta } else { idx.root })
         let flags: u8 = (if idx.unique { 1 } else { 0 }) | (if idx.auto { 2 } else { 0 })
         out.push_byte(flags)
+    }
+    out.push_u32_le(catalog.views.len().to_u32())
+    for v in catalog.views {
+        out.push_u16_le(v.name.len().to_u16())
+        out.push_str(v.name)
+        out.push_u32_le(v.sql.len().to_u32())
+        out.push_str(v.sql)
     }
     if out.len() > PAGE_SIZE { fail Error.Sql { msg: "catalog page is full" } }
     out.resize(PAGE_SIZE, 0)
@@ -418,6 +489,13 @@ priv fn take_u16(page: std.bytes.Bytes, mut pos: u64) -> u64 fails { Error } {
     if pos + 2 > page.len() { fail Error.Corrupt }
     let v = b_u16(page, pos).to_u64()
     pos += 2
+    v
+}
+
+priv fn take_u32(page: std.bytes.Bytes, mut pos: u64) -> u64 fails { Error } {
+    if pos + 4 > page.len() { fail Error.Corrupt }
+    let v = b_u32(page, pos).to_u64()
+    pos += 4
     v
 }
 
@@ -473,15 +551,84 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
             if pos >= page.len() { fail Error.Corrupt }
             let flags = page.byte(pos)
             pos += 1
+            let default_value: Option<Value> = .None
+            if pos >= page.len() { fail Error.Corrupt }
+            let dtag = page.byte(pos)
+            pos += 1
+            if dtag == 1 {
+                default_value = .Some(Value.Null)
+            } else if dtag == 2 {
+                let raw = take_u64(page, mut pos)?
+                default_value = .Some(Value.Int(raw.to_i64()))
+            } else if dtag == 3 {
+                let dl = take_u32(page, mut pos)?
+                let txt = take_str(page, mut pos, dl)?
+                default_value = .Some(Value.Text(txt))
+            } else if dtag == 4 {
+                let raw = take_u64(page, mut pos)?
+                default_value = .Some(Value.Real(std.f64.from_bits(raw)))
+            } else if dtag == 5 {
+                let dl = take_u32(page, mut pos)?
+                if pos + dl > page.len() { fail Error.Corrupt }
+                let bytes: Vec<u8> = []
+                let bj: u64 = 0
+                while bj < dl {
+                    bytes.push_byte(page.byte(pos + bj))
+                    bj += 1
+                }
+                pos += dl
+                default_value = .Some(Value.Blob(bytes))
+            }
             cols.push(Column {
                 name: cname,
                 kind,
                 not_null: (flags & 1) != 0,
                 unique: (flags & 2) != 0,
+                default_value,
             })
             ci += 1
         }
-        out.push(TableInfo { name: tname, root, meta: root, pk_col, cols })
+        let chk_count = take_u16(page, mut pos)?
+        let checks: Vec<str> = []
+        let chi: u64 = 0
+        while chi < chk_count {
+            let chl = take_u16(page, mut pos)?
+            checks.push(take_str(page, mut pos, chl)?)
+            chi += 1
+        }
+        let fk_count = take_u16(page, mut pos)?
+        let fks: Vec<ForeignKey> = []
+        let fki: u64 = 0
+        while fki < fk_count {
+            let fk_cols_n = take_u16(page, mut pos)?
+            let fk_cols: Vec<str> = []
+            let fci: u64 = 0
+            while fci < fk_cols_n {
+                let cl = take_u16(page, mut pos)?
+                fk_cols.push(take_str(page, mut pos, cl)?)
+                fci += 1
+            }
+            let rtlen = take_u16(page, mut pos)?
+            let ref_table = take_str(page, mut pos, rtlen)?
+            let rc_n = take_u16(page, mut pos)?
+            let ref_cols: Vec<str> = []
+            let rci: u64 = 0
+            while rci < rc_n {
+                let rl = take_u16(page, mut pos)?
+                ref_cols.push(take_str(page, mut pos, rl)?)
+                rci += 1
+            }
+            fks.push(ForeignKey { cols: fk_cols, ref_table, ref_cols })
+            fki += 1
+        }
+        let autoinc_next = take_u64(page, mut pos)?
+        if pos >= page.len() { fail Error.Corrupt }
+        let autoinc_flag = page.byte(pos)
+        pos += 1
+        out.push(TableInfo {
+            name: tname, root, meta: root, pk_col, cols,
+            checks, fks, autoinc: (autoinc_flag & 1) != 0, autoinc_next,
+        })
         ti += 1
     }
     if pos + 4 > page.len() { fail Error.Corrupt }
@@ -516,7 +663,18 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
         })
         ii += 1
     }
-    Catalog { tables: out, indexes, free_head }
+    let views: Vec<ViewInfo> = []
+    let view_count = take_u32(page, mut pos)?
+    let vi: u64 = 0
+    while vi < view_count {
+        let vnlen = take_u16(page, mut pos)?
+        let vname = take_str(page, mut pos, vnlen)?
+        let vslen = take_u32(page, mut pos)?
+        let vsql = take_str(page, mut pos, vslen)?
+        views.push(ViewInfo { name: vname, sql: vsql })
+        vi += 1
+    }
+    Catalog { tables: out, indexes, free_head, views }
 }
 
 /// Per-table metadata page: 4-byte magic `TMET`, reserved u32, root page id

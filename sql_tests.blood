@@ -3076,3 +3076,197 @@ test "SQL compound SELECT (UNION/INTERSECT/EXCEPT)" {
         assert t_sql_fails(mut db, "SELECT id FROM sa UNION SELECT * FROM missing")?
     }
 }
+
+test "SQL views, DEFAULT, AUTOINCREMENT, CHECK and FOREIGN KEY" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-schema")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+
+        // Views.
+        let db = Db.open(path)?
+        t_changed(db.exec("CREATE TABLE vt (id INTEGER PRIMARY KEY, grp TEXT, val INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO vt VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5), (4, 'b', NULL)")?)?
+        t_changed(db.exec("CREATE VIEW v_big AS SELECT id, val FROM vt WHERE val >= 10")?)?
+        let (_, rv) = t_rows(db.exec("SELECT id, val FROM v_big ORDER BY id")?)?
+        assert rv.len() == 2 && t_is_int(rv[0][0], 1) && t_is_int(rv[1][1], 20)
+        t_changed(db.exec("CREATE VIEW IF NOT EXISTS v_big AS SELECT id FROM vt")?)?
+        assert t_sql_fails(mut db, "CREATE VIEW v_big AS SELECT id FROM vt")?
+        t_changed(db.exec("CREATE VIEW v_agg AS SELECT grp, SUM(val) AS total FROM vt GROUP BY grp")?)?
+        let (_, rva) = t_rows(db.exec("SELECT grp, total FROM v_agg ORDER BY grp")?)?
+        assert rva.len() == 2 && t_is_text(rva[0][0], "a") && t_is_int(rva[0][1], 30) && t_is_int(rva[1][1], 5)
+        let (_, rvj) = t_rows(db.exec("SELECT vt.id, v_big.val FROM vt JOIN v_big ON vt.id = v_big.id ORDER BY vt.id")?)?
+        assert rvj.len() == 2 && t_is_int(rvj[1][0], 2)
+        let pv = prepare_sql("SELECT id FROM v_big WHERE val > ? ORDER BY id")?
+        let (_, rpv) = t_rows(db.exec_prepared(pv, [Value.Int(10)])?)?
+        assert rpv.len() == 1 && t_is_int(rpv[0][0], 2)
+        t_changed(db.exec("CREATE VIEW v_union AS SELECT id FROM vt WHERE id < 2 UNION SELECT id FROM vt WHERE id > 2")?)?
+        let (_, rvu) = t_rows(db.exec("SELECT id FROM v_union ORDER BY id")?)?
+        assert rvu.len() == 3 && t_is_int(rvu[0][0], 1) && t_is_int(rvu[2][0], 4)
+        t_changed(db.exec("DROP VIEW v_union")?)?
+        assert t_sql_fails(mut db, "SELECT id FROM v_union")?
+        t_changed(db.exec("DROP VIEW IF EXISTS v_union")?)?
+
+        // DEFAULT (omitted and explicit DEFAULT keyword).
+        t_changed(db.exec("CREATE TABLE defs (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 7, b TEXT DEFAULT 'hi', c REAL DEFAULT 1.5, d BLOB DEFAULT X'AB', e TEXT)")?)?
+        t_changed(db.exec("INSERT INTO defs (id) VALUES (1)")?)?
+        let (_, rd1) = t_rows(db.exec("SELECT a, b, c, d, e FROM defs WHERE id = 1")?)?
+        assert t_is_int(rd1[0][0], 7) && t_is_text(rd1[0][1], "hi")
+        match rd1[0][2].clone() { .Real(x) => assert x == 1.5, _ => assert false }
+        match rd1[0][3].clone() { .Blob(b) => assert b.len() == 1 && b[0] == 0xAB, _ => assert false }
+        assert t_is_null(rd1[0][4])
+        t_changed(db.exec("INSERT INTO defs VALUES (2, DEFAULT, 'z', DEFAULT, DEFAULT, 'e')")?)?
+        let (_, rd2) = t_rows(db.exec("SELECT a, b, c, e FROM defs WHERE id = 2")?)?
+        assert t_is_int(rd2[0][0], 7) && t_is_text(rd2[0][1], "z") && t_is_text(rd2[0][3], "e")
+        t_changed(db.exec("INSERT INTO defs (id, b, a) VALUES (3, DEFAULT, DEFAULT)")?)?
+        let (_, rd3) = t_rows(db.exec("SELECT a, b FROM defs WHERE id = 3")?)?
+        assert t_is_int(rd3[0][0], 7) && t_is_text(rd3[0][1], "hi")
+        assert t_sql_fails(mut db, "CREATE TABLE baddef (id INTEGER, x INTEGER DEFAULT 'oops')")?
+
+        // AUTOINCREMENT keeps the sequence monotonic across deletes/reopen.
+        t_changed(db.exec("CREATE TABLE ai (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO ai (v) VALUES ('a'), ('b')")?)?
+        t_changed(db.exec("DELETE FROM ai WHERE id = 2")?)?
+        t_changed(db.exec("INSERT INTO ai (v) VALUES ('c')")?)?
+        let (_, rai) = t_rows(db.exec("SELECT id, v FROM ai ORDER BY id")?)?
+        assert rai.len() == 2 && t_is_int(rai[0][0], 1) && t_is_int(rai[1][0], 3)
+        t_changed(db.exec("INSERT INTO ai (id, v) VALUES (10, 'x')")?)?
+        t_changed(db.exec("INSERT INTO ai (v) VALUES ('y')")?)?
+        let (_, rai2) = t_rows(db.exec("SELECT id FROM ai ORDER BY id")?)?
+        assert t_is_int(rai2[rai2.len() - 1][0], 11)
+        assert t_sql_fails(mut db, "CREATE TABLE badai (id INTEGER AUTOINCREMENT)")?
+
+        // CHECK constraints on INSERT and UPDATE.
+        t_changed(db.exec("CREATE TABLE chk (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty >= 0), price REAL, CONSTRAINT pos CHECK (price IS NULL OR price >= 0))")?)?
+        t_changed(db.exec("INSERT INTO chk VALUES (1, 5, 2.0), (2, NULL, NULL)")?)?
+        assert t_sql_fails(mut db, "INSERT INTO chk VALUES (3, -1, 1.0)")?
+        assert t_sql_fails(mut db, "INSERT INTO chk VALUES (3, 1, -2.0)")?
+        t_changed(db.exec("UPDATE chk SET qty = 6 WHERE id = 1")?)?
+        assert t_sql_fails(mut db, "UPDATE chk SET qty = -2 WHERE id = 1")?
+        assert t_sql_fails(mut db, "CREATE TABLE badchk (id INTEGER, CHECK (missing > 0))")?
+
+        // FOREIGN KEY child validation and parent restrict checks.
+        t_changed(db.exec("CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT)")?)?
+        t_changed(db.exec("INSERT INTO parent VALUES (1, 'p1'), (2, 'p2')")?)?
+        t_changed(db.exec("CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id), note TEXT)")?)?
+        t_changed(db.exec("INSERT INTO child VALUES (1, 1, 'ok')")?)?
+        let (_, rch) = t_rows(db.exec("SELECT c.id, p.name FROM child c JOIN parent p ON c.pid = p.id")?)?
+        assert rch.len() == 1 && t_is_text(rch[0][1], "p1")
+        assert t_sql_fails(mut db, "INSERT INTO child VALUES (2, 99, 'bad')")?
+        t_changed(db.exec("INSERT INTO child VALUES (2, NULL, 'nullok')")?)?
+        t_changed(db.exec("INSERT INTO child VALUES (3, 2, 'ok2')")?)?
+        assert t_sql_fails(mut db, "DELETE FROM parent WHERE id = 1")?
+        assert t_sql_fails(mut db, "UPDATE parent SET id = 5 WHERE id = 1")?
+        assert t_sql_fails(mut db, "UPDATE child SET pid = 99 WHERE id = 1")?
+        t_changed(db.exec("DELETE FROM child WHERE pid = 1")?)?
+        t_changed(db.exec("DELETE FROM parent WHERE id = 1")?)?
+        t_changed(db.exec("CREATE TABLE child2 (id INTEGER PRIMARY KEY, pid INTEGER, CONSTRAINT fk1 FOREIGN KEY (pid) REFERENCES parent)")?)?
+        t_changed(db.exec("INSERT INTO child2 VALUES (1, 2)")?)?
+        assert t_sql_fails(mut db, "INSERT INTO child2 VALUES (2, 1)")?
+        assert t_sql_fails(mut db, "DELETE FROM parent WHERE id = 2")?
+
+        // Dump/restore preserves defaults, checks, FKs, autoinc and views.
+        let dump = db.dump_sql()?
+        assert dump.contains("DEFAULT 7") && dump.contains("CHECK(") && dump.contains("FOREIGN KEY") && dump.contains("CREATE VIEW v_agg")
+        let path2 = std.r#test.TempDir.join(tmp, "restored.db")?
+        let db2 = Db.open(path2)?
+        let restored = db2.exec_script(dump)?
+        assert restored.len() > 0
+        let (_, rview) = t_rows(db2.exec("SELECT grp, total FROM v_agg ORDER BY grp")?)?
+        assert rview.len() == 2 && t_is_int(rview[0][1], 30)
+        t_changed(db2.exec("INSERT INTO defs (id) VALUES (9)")?)?
+        let (_, rd9) = t_rows(db2.exec("SELECT a, b FROM defs WHERE id = 9")?)?
+        assert t_is_int(rd9[0][0], 7) && t_is_text(rd9[0][1], "hi")
+        assert t_sql_fails(mut db2, "INSERT INTO chk VALUES (4, -1, 1.0)")?
+        assert t_sql_fails(mut db2, "INSERT INTO child2 VALUES (5, 99)")?
+        assert t_sql_fails(mut db2, "DELETE FROM parent WHERE id = 2")?
+        Db.close(move db2)
+        Db.close(move db)
+
+        // Auto-increment sequence survives reopen.
+        let db3 = Db.open(path)?
+        defer Db.close(move db3)
+        t_changed(db3.exec("INSERT INTO ai (v) VALUES ('z')")?)?
+        let (_, rai3) = t_rows(db3.exec("SELECT id FROM ai ORDER BY id")?)?
+        assert t_is_int(rai3[rai3.len() - 1][0], 12)
+    }
+}
+
+test "SQL UPSERT (ON CONFLICT DO NOTHING / DO UPDATE with excluded)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-upsert")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE up (id INTEGER PRIMARY KEY, name TEXT UNIQUE, val INTEGER, note TEXT)")?)?
+        t_changed(db.exec("INSERT INTO up VALUES (1, 'a', 10, 'n1'), (2, 'b', 20, 'n2')")?)?
+
+        // PK conflict updates the existing row using excluded values.
+        let r1 = db.exec("INSERT INTO up VALUES (1, 'a', 100, 'ignored') ON CONFLICT(id) DO UPDATE SET val = excluded.val")?
+        assert t_affected(r1)? == 1
+        let (_, q1) = t_rows(db.exec("SELECT id, name, val, note FROM up ORDER BY id")?)?
+        assert q1.len() == 2 && t_is_int(q1[0][2], 100) && t_is_text(q1[0][3], "n1")
+        // Unique-column conflict with conditional DO UPDATE and table-qualified refs.
+        let r2 = db.exec("INSERT INTO up VALUES (3, 'b', 500, 'more') ON CONFLICT(name) DO UPDATE SET val = excluded.val + 1, note = excluded.note WHERE excluded.val > val")?
+        assert t_affected(r2)? == 1
+        let (_, q2) = t_rows(db.exec("SELECT id, val, note FROM up WHERE name = 'b'")?)?
+        assert t_is_int(q2[0][0], 2) && t_is_int(q2[0][1], 501) && t_is_text(q2[0][2], "more")
+        // WHERE false skips the update.
+        let r3 = db.exec("INSERT INTO up VALUES (3, 'b', 50, 'less') ON CONFLICT(name) DO UPDATE SET val = excluded.val WHERE excluded.val > val")?
+        assert t_affected(r3)? == 0
+        let (_, q3) = t_rows(db.exec("SELECT val FROM up WHERE id = 2")?)?
+        assert t_is_int(q3[0][0], 501)
+
+        // DO NOTHING without target handles any unique/PK conflict; new rows insert.
+        let r4 = db.exec("INSERT INTO up VALUES (1, 'a', 999, 'x') ON CONFLICT DO NOTHING")?
+        assert t_affected(r4)? == 0
+        let r5 = db.exec("INSERT INTO up VALUES (1, 'z', 1, 'x'), (5, 'e', 50, 'n5') ON CONFLICT(id) DO NOTHING")?
+        assert t_affected(r5)? == 1
+        let (_, q4) = t_rows(db.exec("SELECT id, name, val FROM up ORDER BY id")?)?
+        assert q4.len() == 3 && t_is_text(q4[0][1], "a") && t_is_int(q4[0][2], 100)
+        assert t_is_int(q4[2][0], 5) && t_is_text(q4[2][1], "e")
+        let r6 = db.exec("INSERT INTO up VALUES (8, 'a', 1, 'x') ON CONFLICT(name) DO NOTHING")?
+        assert t_affected(r6)? == 0
+        let (_, q5) = t_rows(db.exec("SELECT id FROM up WHERE id = 8")?)?
+        assert q5.len() == 0
+
+        // Prepared upsert with placeholders in values and the UPDATE action.
+        let pu = prepare_sql("INSERT INTO up VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET val = excluded.val, note = ?")?
+        assert Prepared.param_count(pu) == 5
+        let pr1 = db.exec_prepared(pu, [Value.Int(7), Value.Text("g"), Value.Int(70), Value.Text("n7"), Value.Text("updated-note")])?
+        assert t_affected(pr1)? == 1
+        let pr2 = db.exec_prepared(pu, [Value.Int(7), Value.Text("g"), Value.Int(700), Value.Text("other"), Value.Text("new-note")])?
+        assert t_affected(pr2)? == 1
+        let (_, q6) = t_rows(db.exec("SELECT val, note FROM up WHERE id = 7")?)?
+        assert t_is_int(q6[0][0], 700) && t_is_text(q6[0][1], "new-note")
+
+        // Composite UNIQUE index target.
+        t_changed(db.exec("CREATE TABLE cu (a INTEGER, b INTEGER, v TEXT)")?)?
+        t_changed(db.exec("CREATE UNIQUE INDEX cu_ab ON cu (a, b)")?)?
+        t_changed(db.exec("INSERT INTO cu VALUES (1, 2, 'x')")?)?
+        let rcu = db.exec("INSERT INTO cu VALUES (1, 2, 'y') ON CONFLICT(a, b) DO UPDATE SET v = excluded.v")?
+        assert t_affected(rcu)? == 1
+        let (_, qcu) = t_rows(db.exec("SELECT a, b, v FROM cu")?)?
+        assert qcu.len() == 1 && t_is_text(qcu[0][2], "y")
+
+        // CHECK and FK constraints still apply to upsert updates.
+        t_changed(db.exec("CREATE TABLE upchk (id INTEGER PRIMARY KEY, v INTEGER CHECK (v >= 0))")?)?
+        t_changed(db.exec("INSERT INTO upchk VALUES (1, 5)")?)?
+        let upchk_bad = try {
+            let _ = db.exec("INSERT INTO upchk VALUES (1, -1) ON CONFLICT(id) DO UPDATE SET v = excluded.v")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert upchk_bad
+        t_changed(db.exec("CREATE TABLE pp (id INTEGER PRIMARY KEY)")?)?
+        t_changed(db.exec("INSERT INTO pp VALUES (1)")?)?
+        t_changed(db.exec("CREATE TABLE cc (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES pp(id), v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO cc VALUES (1, 1, 'ok')")?)?
+        let fk_bad = try {
+            let _ = db.exec("INSERT INTO cc VALUES (1, 99, 'bad') ON CONFLICT(id) DO UPDATE SET pid = excluded.pid")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert fk_bad
+        assert t_sql_fails(mut db, "INSERT INTO up VALUES (1, 'a', 1, 'x') ON CONFLICT(val) DO NOTHING")?
+    }
+}

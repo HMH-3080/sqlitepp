@@ -164,7 +164,7 @@ test "CLI backup and restore from SQL dump and binary backup" {
         assert bin_msg.contains("backup written:")
         let bin_bytes = std.sys.Fs.read(bin_path)?
         assert bin_bytes.len() >= 4
-        assert bin_bytes[0] == 0x43 && bin_bytes[1] == 0x41 && bin_bytes[2] == 0x54 && bin_bytes[3] == 0x36
+        assert bin_bytes[0] == 0x43 && bin_bytes[1] == 0x41 && bin_bytes[2] == 0x54 && bin_bytes[3] == 0x37
         Db.close(move db)
 
         // Restore SQL dump into a database that already has an old table.
