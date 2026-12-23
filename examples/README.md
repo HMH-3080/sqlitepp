@@ -164,11 +164,11 @@ python3 examples/web/loadtest.py --app express-sqlite --workers 16 --vus 3000 --
   --accounts 3000 --mix mixed --dir /path/on/NVMe
 ```
 
-Recorded NVMe run: Sqlite++ **13,199 requests / 2,028 req/s**, 0 failed checks,
-avg 1.15 s, p95 5.16 s, 2,637 orders, balance/checkpoint/backup PASS; SQLite3
-5,225 requests / 601 req/s, 12 failed checks (0.22%), avg 3.33 s, p95 5.97 s,
-1,042 orders, PASS. Both exceed k6's p95<1.5s threshold because 3,000 VUs
-saturate the 12-core host (stress/contention example, not latency SLO).
+Recorded NVMe runs:
+- Express: Sqlite++ **13,199 requests / 2,028 req/s**, 0 failed checks, avg 1.15 s, p95 5.16 s, 2,637 orders, PASS; SQLite3 5,225 requests / 601 req/s, 12 failed checks (0.22%), avg 3.33 s, p95 5.97 s, 1,042 orders, PASS.
+- FastAPI: Sqlite++ **13,092 requests / 1,742 req/s**, 0 failed, avg 1.24 s, p95 2.23 s, max 5.01 s, 3,000 orders, PASS; SQLite3 6,081 requests / 316 req/s, 0 failed, avg 6.03 s, p95 16.18 s, max 18.22 s, 2,400 orders, PASS.
+Both exceed k6's p95<1.5s threshold because 3,000 VUs saturate the 12-core host
+(stress/contention example, not latency SLO).
 
 ## 8) Differential SQL check
 

@@ -127,14 +127,17 @@ checkpoint during traffic, binary backup + restore.
 
 | stack (16 workers × 3,000 VUs × 5 s, mixed, NVMe) | Sqlite++ | SQLite3 | ratio |
 |---|---:|---:|---:|
-| k6 HTTP requests | **13,199** | 5,225 | **2.53×** |
-| request rate | **2,028 req/s** | 601 req/s | **3.38×** |
-| failed HTTP checks | **0** (0.00%) | 12 (0.22%) | — |
-| avg HTTP latency | **1.15 s** | 3.33 s | 2.90× lower |
-| p95 latency | 5.16 s | 5.97 s | 1.16× lower |
-| max latency | **6.13 s** | 8.34 s | — |
-| orders created | **2,637** | 1,042 | 2.53× |
-| consistency/checkpoint/backup | PASS | PASS | — |
+| Express requests | **13,199** | 5,225 | **2.53×** |
+| Express req/s | **2,028** | 601 | **3.38×** |
+| Express failed checks | **0** (0.00%) | 12 (0.22%) | — |
+| Express avg / p95 / max | **1.15 s / 5.16 s / 6.13 s** | 3.33 s / 5.97 s / 8.34 s | avg 2.90× lower |
+| Express orders created | **2,637** | 1,042 | 2.53× |
+| FastAPI requests | **13,092** | 6,081 | **2.15×** |
+| FastAPI req/s | **1,742** | 316 | **5.51×** |
+| FastAPI failed checks | **0** (0.00%) | 0 (0.00%) | — |
+| FastAPI avg / p95 / max | **1.24 s / 2.23 s / 5.01 s** | 6.03 s / 16.18 s / 18.22 s | avg 4.86× lower |
+| FastAPI orders created | **3,000** | 2,400 | 1.25× |
+| balance/checkpoint/backup | PASS | PASS | — |
 
 Both stacks crossed the k6 p95<1.5s threshold because 3,000 VUs saturate the
 local 12-core host and the single-host server becomes the bottleneck; this is a
@@ -147,6 +150,10 @@ python3 examples/web/loadtest.py --app express --workers 16 --vus 3000 --duratio
   --accounts 3000 --mix mixed --dir /path/on/SSD/sqlpp-web
 python3 examples/web/loadtest.py --app express-sqlite --workers 16 --vus 3000 --duration 5s \
   --accounts 3000 --mix mixed --dir /path/on/SSD/sqlpp-web
+python3 examples/web/loadtest.py --app fastapi --python /tmp/sqlpp-web-venv/bin/python \
+  --workers 16 --vus 3000 --duration 5s --accounts 3000 --mix mixed --dir /path/on/SSD/sqlpp-web
+python3 examples/web/loadtest.py --app fastapi-sqlite --python /tmp/sqlpp-web-venv/bin/python \
+  --workers 16 --vus 3000 --duration 5s --accounts 3000 --mix mixed --dir /path/on/SSD/sqlpp-web
 ```
 
 ### k6 scripts

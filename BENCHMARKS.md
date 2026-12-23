@@ -688,21 +688,26 @@ encrypted btrfs NVMe (`--dir`); SQLite3 uses WAL/FULL/busy_timeout=5000/
 BEGIN IMMEDIATE. Both conserve balance (3,000,000,000), checkpoint during load
 and pass binary backup/restore.
 
-| metric | Sqlite++ | SQLite3 | ratio |
-|---|---:|---:|---:|
-| HTTP requests | **13,199** | 5,225 | 2.53× |
-| req/s | **2,028** | 601 | **3.38×** |
-| failed HTTP checks | **0 (0%)** | 12 (0.22%) | — |
-| avg latency | **1.15 s** | 3.33 s | 2.90× lower |
-| p95 latency | 5.16 s | 5.97 s | 1.16× lower |
-| max latency | **6.13 s** | 8.34 s | — |
-| orders created | **2,637** | 1,042 | 2.53× |
+| stack | metric | Sqlite++ | SQLite3 | ratio |
+|---|---|---:|---:|---:|
+| Express | HTTP requests | **13,199** | 5,225 | 2.53× |
+| Express | req/s | **2,028** | 601 | **3.38×** |
+| Express | failed checks | **0 (0%)** | 12 (0.22%) | — |
+| Express | avg / p95 / max latency | **1.15 / 5.16 / 6.13 s** | 3.33 / 5.97 / 8.34 s | avg 2.90× lower |
+| Express | orders created | **2,637** | 1,042 | 2.53× |
+| FastAPI | HTTP requests | **13,092** | 6,081 | 2.15× |
+| FastAPI | req/s | **1,742** | 316 | **5.51×** |
+| FastAPI | failed checks | **0 (0%)** | 0 (0%) | — |
+| FastAPI | avg / p95 / max latency | **1.24 / 2.23 / 5.01 s** | 6.03 / 16.18 / 18.22 s | avg 4.86× lower |
+| FastAPI | orders created | **3,000** | 2,400 | 1.25× |
 
-Both stacks crossed k6's p95<1.5 s threshold due 3,000 VUs overwhelming the
-local 12-core host; this is a high-contention stress/soak example, not a
-latency-SLO result. `loadtest.py` now pre-seeds once before app workers start
-and sets `NODE_PATH` for `express_sqlite`; Express cluster worker cap raised to
-32 (16 workers run on 12 cores).
+All four runs conserved balance (`3,000,000,000`), checkpointed online and
+passed binary backup/restore verification. Both stacks crossed k6's p95<1.5 s
+threshold due 3,000 VUs overwhelming the local 12-core host; this is a
+high-contention stress/soak example, not a latency-SLO result. `loadtest.py`
+pre-seeds once before app workers start and sets `NODE_PATH` for
+`express_sqlite`; Express cluster worker cap raised to 32 (16 workers run on 12
+cores).
 
 ### Differential and portability checks
 

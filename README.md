@@ -67,20 +67,20 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 | `batch_shared` | **24,505 tx/s** (784,189 row-writes/s) | 20,309 tx/s | **1.21×** | 0 | 110,906 |
 | `batch_insert` | **7,510 tx/s** (240,323 row-writes/s) | 6,623 tx/s | **1.13×** | 0 | 404,473 |
 
-### Strong web stress — 16 Express writers × 3,000 virtual clients, local NVMe
+### Strong web stress — 16 writers × 3,000 virtual clients, local NVMe
 
-3,000 pre-seeded users/accounts, 16 cluster workers, k6 3,000 VUs × 5 s mixed read/order/transfer traffic:
+3,000 pre-seeded users/accounts, 16 cluster/uvicorn workers, k6 3,000 VUs × 5 s mixed read/order/transfer traffic; same schema/API for SQLite3 WAL:
 
-| metric | Sqlite++ | SQLite3 WAL | ratio |
-|---|---:|---:|---:|
-| HTTP requests | **13,199** | 5,225 | 2.53× |
-| req/s | **2,028** | 601 | **3.38×** |
-| failed checks | **0** | 12 (0.22%) | — |
-| avg latency | **1.15 s** | 3.33 s | 2.90× lower |
-| p95 latency | 5.16 s | 5.97 s | 1.16× lower |
-| orders created | **2,637** | 1,042 | 2.53× |
+| stack | metric | Sqlite++ | SQLite3 WAL | ratio |
+|---|---|---:|---:|---:|
+| Express | req/s | **2,028** | 601 | **3.38×** |
+| Express | failed checks | **0** | 12 (0.22%) | — |
+| Express | avg / p95 latency | **1.15 s / 5.16 s** | 3.33 s / 5.97 s | avg 2.90× lower |
+| FastAPI | req/s | **1,742** | 316 | **5.51×** |
+| FastAPI | failed checks | **0** | 0 | — |
+| FastAPI | avg / p95 latency | **1.24 s / 2.23 s** | 6.03 s / 16.18 s | avg 4.86× lower |
 
-Balance conserved, checkpoint during load and backup/restore PASS for both; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host. Details/caveats in [BENCHMARKS.md](BENCHMARKS.md).
+Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host. Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Realistic mixed OLTP + analytics workload — local NVMe
 
