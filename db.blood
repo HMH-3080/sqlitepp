@@ -24,6 +24,8 @@ pub struct Db {
 
 pub struct SqlTx {
     priv tx: WriteTx
+    /// Decoded catalog cached while page 0 stays clean in this transaction.
+    priv cat_cache: Option<Catalog>
 }
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
@@ -49,16 +51,16 @@ pub fn Db.close(move db: Db) needs { std.sys.Fs } {
 
 pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs } fails { Error } {
     let wt = Engine.begin_write(mut db.engine, mode)?
-    SqlTx { tx: wt }
+    SqlTx { tx: wt, cat_cache: .None }
 }
 
 pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
-    let wt = tx.tx
+    let SqlTx { tx: wt, cat_cache: _ } = tx
     Engine.commit(mut db.engine, move wt)?
 }
 
 pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs } {
-    let wt = tx.tx
+    let SqlTx { tx: wt, cat_cache: _ } = tx
     Engine.rollback(mut db.engine, move wt)
 }
 
@@ -443,7 +445,38 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult n
         .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
         .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
         .Rollback => fail Error.Sql { msg: "ROLLBACK is not allowed inside an explicit transaction handle" },
-        other => exec_stmt(db.engine, mut tx.tx, move other)?,
+        .Vacuum => {
+            tx.cat_cache = .None
+            exec_stmt(db.engine, mut tx.tx, Stmt.Vacuum)?
+        },
+        other => {
+            if tx.tx.has_dirty(0) {
+                tx.cat_cache = .None
+                exec_stmt(db.engine, mut tx.tx, move other)?
+            } else {
+                let catalog: Catalog = match tx.cat_cache {
+                    .Some(c) => c.clone(),
+                    .None => {
+                        let loaded = load_catalog(db.engine, mut tx.tx)?
+                        tx.cat_cache = .Some(loaded.clone())
+                        loaded
+                    },
+                }
+                let res: Result<ExecResult, Error> = try {
+                    .Ok(exec_stmt_with_catalog(db.engine, mut tx.tx, move other, mut catalog)?)
+                } catch { err => .Err(err) }
+                match res {
+                    .Ok(out) => {
+                        if tx.tx.has_dirty(0) { tx.cat_cache = .None }
+                        out
+                    },
+                    .Err(err) => {
+                        tx.cat_cache = .None
+                        fail err
+                    },
+                }
+            }
+        },
     }
 }
 
@@ -742,23 +775,27 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
         .Vacuum => exec_vacuum(e, mut tx)?,
         other => {
             let catalog = load_catalog(e, mut tx)?
-            match move other {
-                .Create { table, cols } => exec_create(e, mut tx, table, cols, catalog)?,
-                .CreateIndex { name, table, cols, unique } => exec_create_index(e, mut tx, name, table, cols, unique, catalog)?,
-                .DropTable { table } => exec_drop_table(e, mut tx, table, catalog)?,
-                .DropIndex { name } => exec_drop_index(e, mut tx, name, catalog)?,
-                .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
-                .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
-                .Insert { table, cols, rows } => exec_insert(e, mut tx, table, cols, rows, mut catalog)?,
-                .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog)?,
-                .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog)?,
-                .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
-                .Vacuum => exec_vacuum(e, mut tx)?,
-                .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
-                .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
-                .Rollback => fail Error.Sql { msg: "ROLLBACK cannot run inside a statement transaction" },
-            }
+            exec_stmt_with_catalog(e, mut tx, move other, mut catalog)?
         },
+    }
+}
+
+priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, move stmt: Stmt, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    match move stmt {
+        .Create { table, cols } => exec_create(e, mut tx, table, cols, catalog)?,
+        .CreateIndex { name, table, cols, unique } => exec_create_index(e, mut tx, name, table, cols, unique, catalog)?,
+        .DropTable { table } => exec_drop_table(e, mut tx, table, catalog)?,
+        .DropIndex { name } => exec_drop_index(e, mut tx, name, catalog)?,
+        .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
+        .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
+        .Insert { table, cols, rows } => exec_insert(e, mut tx, table, cols, rows, mut catalog)?,
+        .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog)?,
+        .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog)?,
+        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
+        .Vacuum => exec_vacuum(e, mut tx)?,
+        .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
+        .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
+        .Rollback => fail Error.Sql { msg: "ROLLBACK cannot run inside a statement transaction" },
     }
 }
 

@@ -1227,6 +1227,11 @@ pub fn WriteTx.extend_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs {
     if np == 0 { 1 } else { np }
 }
 
+/// Whether this transaction has buffered a dirty copy of `page`.
+pub fn WriteTx.has_dirty(tx: WriteTx, page: u64) -> bool {
+    tx.dirty.contains(page)
+}
+
 /// Buffers a full page write in the transaction (not visible to anyone until
 /// commit). The page may be beyond the current page count, which grows it.
 pub fn WriteTx.write(mut tx: WriteTx, page: u64, data: [u8]) fails { Error } {

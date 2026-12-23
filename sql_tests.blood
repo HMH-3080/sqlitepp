@@ -2339,3 +2339,38 @@ test "multi-row UPDATE batches leaf replacement and keeps secondary indexes in s
         assert ri_long.len() == 3
     }
 }
+
+test "explicit SqlTx catalog cache invalidates across splits and DDL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-sqltx-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE cache_t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")?)?
+        let tx = db.begin_tx(.Snapshot)?
+        let i: u64 = 1
+        while i <= 260 {
+            let sql: str = "INSERT INTO cache_t VALUES (${i}, 'row_${i}')"
+            t_changed(tx.exec(db, sql)?)?
+            i += 1
+        }
+        // DDL/DML inside the same explicit transaction after the cache is warm.
+        t_changed(tx.exec(db, "UPDATE cache_t SET v = 'changed' WHERE id >= 100 AND id <= 150")?)? 
+        // commit explicit tx
+        t_committed(db.commit_tx(move tx)?)?
+        let (_, rc) = t_rows(db.exec("SELECT COUNT(*) FROM cache_t")?)?
+        assert t_is_int(rc[0][0], 260)
+        let (_, rch) = t_rows(db.exec("SELECT COUNT(*) FROM cache_t WHERE v = 'changed'")?)?
+        assert t_is_int(rch[0][0], 51)
+
+        // DDL inside an explicit transaction invalidates cache and changes schema.
+        let tx2 = db.begin_tx(.Snapshot)?
+        t_changed(tx2.exec(db, "CREATE TABLE cache_extra (id INTEGER PRIMARY KEY, x TEXT)")?)? 
+        t_changed(tx2.exec(db, "INSERT INTO cache_extra VALUES (1, 'a')")?)? 
+        t_committed(db.commit_tx(move tx2)?)?
+        let (_, re) = t_rows(db.exec("SELECT x FROM cache_extra WHERE id = 1")?)?
+        assert re.len() == 1 && t_is_text(re[0][0], "a")
+    }
+}
