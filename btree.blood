@@ -386,10 +386,10 @@ priv fn child_for(node: InternalNode, key: u64) -> u64 {
 }
 
 /// Extends the file with the next page id, reserving page 1 first when the
-/// fresh database has only the catalog page 0 (or nothing yet).
-priv fn extend_btree_page(e: view Engine, tx: WriteTx) -> u64 {
-    let np = WriteTx.next_page(tx, e)
-    if np == 0 { 1 } else { np }
+/// fresh database has only the catalog page 0 (or nothing yet). Shared engines
+/// reserve a globally unique id from the `<path>-alloc` counter.
+priv fn extend_btree_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs } fails { Error } {
+    WriteTx.extend_alloc_page(e, mut tx)?
 }
 
 /// Allocates a page for a B+tree node: pops the catalog freelist head when
@@ -404,12 +404,12 @@ pub fn btree_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.
         _ => ?,
     }
     match cat_opt {
-        .None => return extend_btree_page(e, tx),
+        .None => return extend_btree_page(e, mut tx)?,
         .Some(v) => {
             let cat = std.bytes.Bytes.from_vec(move v)
             let head = catalog_free_head(cat)?
             if head == NONE_PAGE {
-                return extend_btree_page(e, tx)
+                return extend_btree_page(e, mut tx)?
             }
             if head == 0 { fail Error.Corrupt }
             let fv = tx.read(e, head)?
@@ -490,6 +490,71 @@ pub fn btree_insert(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value:
 /// root page id; fails `Error.Sql` when a value cannot fit a leaf.
 pub fn btree_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
     insert_or_put(e, mut tx, root, key, value, true)?
+}
+
+/// Replaces encoded values for an existing sorted key batch by walking the
+/// tree once and rewriting each touched leaf page once (no per-row leaf
+/// decode/encode loop). Only inline values are handled; returns false (with
+/// caller falling back to per-row `btree_put`) if a split/overflow is needed.
+pub fn btree_replace_batch_existing(e: view Engine, mut tx: WriteTx, root: u64, keys: Vec<u64>, values: Vec<Vec<u8>>) -> bool needs { std.sys.Fs } fails { Error } {
+    if keys.len() == 0 || keys.len() != values.len() { return false }
+    let i: u64 = 1
+    while i < keys.len() {
+        if keys[i] <= keys[i - 1] { return false }
+        i += 1
+    }
+    let pos: u64 = 0
+    let ok = replace_batch_rec(e, mut tx, root, keys, values, mut pos, false, 0)?
+    ok && pos == keys.len()
+}
+
+priv fn replace_batch_rec(e: view Engine, mut tx: WriteTx, page_id: u64, keys: Vec<u64>, values: Vec<Vec<u8>>, mut pos: u64, has_hi: bool, hi: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if pos >= keys.len() { return true }
+    if has_hi && keys[pos] >= hi { return true }
+    let pv = tx.read(e, page_id)?
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kind = btree_page_kind(page)
+    if kind == NODE_LEAF {
+        let entries = decode_leaf_stored(page)?
+        let out: Vec<StoredEntry> = []
+        let changed = false
+        let ei: u64 = 0
+        while ei < entries.len() {
+            let ent = entries[ei].clone()
+            if pos < keys.len() && (!has_hi || keys[pos] < hi) {
+                if ent.key == keys[pos] {
+                    if (ent.raw_len & OVERFLOW_BIT) != 0 { return false }
+                    let nv = values[pos].clone()
+                    if nv.len() > INLINE_MAX { return false }
+                    out.push(StoredEntry { key: ent.key, raw_len: nv.len().to_u32(), bytes: nv })
+                    changed = true
+                    pos += 1
+                    ei += 1
+                    continue
+                }
+                if keys[pos] < ent.key { return false }
+            }
+            out.push(ent)
+            ei += 1
+        }
+        if pos < keys.len() && (!has_hi || keys[pos] < hi) { return false }
+        if changed {
+            if stored_leaf_size(out) > PAGE_SIZE { return false }
+            let np = encode_leaf_stored(out)?
+            tx.write(page_id, np.view_of())?
+        }
+        return true
+    }
+    if kind != NODE_INTERNAL { fail Error.Corrupt }
+    let node = decode_internal(page)?
+    let idx: u64 = 0
+    while idx < node.entries.len() {
+        let sep = node.entries[idx].sep
+        let child = node.entries[idx].child
+        if !replace_batch_rec(e, mut tx, child, keys, values, mut pos, true, sep)? { return false }
+        idx += 1
+    }
+    replace_batch_rec(e, mut tx, node.rightmost, keys, values, mut pos, false, 0)?
 }
 
 priv fn insert_or_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8], allow_replace: bool) -> u64 needs { std.sys.Fs } fails { Error } {

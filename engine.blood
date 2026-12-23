@@ -97,6 +97,7 @@ pub struct Engine {
     priv sum_raw: i32
     priv idx_raw: i32
     priv idx_end: u64
+    priv alloc_raw: i32
     priv shared: bool
     priv salt: u64
     priv base_txid: u64
@@ -297,6 +298,7 @@ priv fn close_raw(move e: Engine) needs { std.sys.Fs } {
         std.sys.close_quiet(std.os.from_raw(e.lock_raw))
         std.sys.close_quiet(std.os.from_raw(e.snaps_raw))
         std.sys.close_quiet(std.os.from_raw(e.idx_raw))
+        std.sys.close_quiet(std.os.from_raw(e.alloc_raw))
     }
 }
 
@@ -895,6 +897,17 @@ priv fn init_shared(mut e: Engine) needs { std.sys.Fs } fails { Error } {
         truncate_raw(e.idx_raw, WAL_IDX_HEADER)?
         e.idx_end = WAL_IDX_HEADER
     }
+    let asz = file_size_raw(e.alloc_raw)?
+    let acur: u64 = if asz >= 8 {
+        let ab = std.bytes.Bytes.from_vec(read_exact_raw(e.alloc_raw, 0, 8)?)
+        get_u64_le(ab.view_of(), 0)
+    } else { 0u64 }
+    if asz < 8 || acur < e.page_count {
+        let aw = std.bytes.Bytes.zeroed(8)
+        aw.put_u64_le(0, e.page_count)
+        write_at_raw(e.alloc_raw, 0, aw.view_of())?
+        if asz < 8 { truncate_raw(e.alloc_raw, 8)? }
+    }
 }
 
 priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs } fails { Error } {
@@ -946,6 +959,13 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs } fail
             std.sys.close_quiet(std.os.from_raw(sum_raw)); fail err
         } }
     } else { -1 }
+    let alloc_raw: i32 = if shared {
+        try { open_file_raw("$path-alloc", .ReadWriteCreate)? } catch { err => {
+            std.sys.close_quiet(std.os.from_raw(db_raw)); std.sys.close_quiet(std.os.from_raw(wal_raw))
+            std.sys.close_quiet(std.os.from_raw(lock_raw)); std.sys.close_quiet(std.os.from_raw(snaps_raw))
+            std.sys.close_quiet(std.os.from_raw(sum_raw)); std.sys.close_quiet(std.os.from_raw(idx_raw)); fail err
+        } }
+    } else { -1 }
     let e = Engine {
         db_raw,
         wal_raw,
@@ -954,6 +974,7 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs } fail
         sum_raw,
         idx_raw,
         idx_end: WAL_IDX_HEADER,
+        alloc_raw,
         shared,
         salt: 1,
         base_txid: 0,
@@ -1173,6 +1194,37 @@ pub fn WriteTx.set_page_count(mut tx: WriteTx, pages: u64) fails { Error } {
 pub fn WriteTx.next_page(tx: WriteTx, e: view Engine) -> u64 {
     let base = pages_at(e, tx.snapshot)
     if tx.max_page > base { tx.max_page } else { base }
+}
+
+/// Extends a shared database with a globally unique page id from the
+/// `<path>-alloc` counter (short main-lock allocation; uncommitted reserved ids
+/// become sparse gaps rather than collisions). Non-shared engines keep using
+/// snapshot-relative `next_page`.
+pub fn WriteTx.extend_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs } fails { Error } {
+    if e.shared {
+        lock_raw(e.lock_raw, .Exclusive)?
+        let grab: Result<u64, Error> = try {
+            let rb = std.bytes.Bytes.from_vec(read_exact_raw(e.alloc_raw, 0, 8)?)
+            let cur = get_u64_le(rb.view_of(), 0)
+            let id: u64 = if cur == 0 { 1u64 } else { cur }
+            if !(e.alloc_raw == 0) {
+                let wb = std.bytes.Bytes.zeroed(8)
+                wb.put_u64_le(0, id + 1)
+                write_at_raw(e.alloc_raw, 0, wb.view_of())?
+            }
+            .Ok(id)
+        } catch { err => .Err(err) }
+        let _ = unlock_quiet_raw(e.lock_raw)
+        let id = match grab {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+        let end = id + 1
+        if end > tx.max_page { tx.max_page = end }
+        return id
+    }
+    let np = WriteTx.next_page(tx, e)
+    if np == 0 { 1 } else { np }
 }
 
 /// Buffers a full page write in the transaction (not visible to anyone until
@@ -1441,6 +1493,9 @@ priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs
         write_idx_header(e, new_salt, target, target_pages)?
         truncate_raw(e.idx_raw, WAL_IDX_HEADER)?
         e.idx_end = WAL_IDX_HEADER
+        let aw = std.bytes.Bytes.zeroed(8)
+        aw.put_u64_le(0, target_pages)
+        write_at_raw(e.alloc_raw, 0, aw.view_of())?
     }
     .Done { txid: target, pages: target_pages }
 }

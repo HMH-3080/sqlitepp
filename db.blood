@@ -2175,25 +2175,52 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     check_unique_rows(e, mut tx, catalog, catalog.tables[ti].root, table_name, cols, new_rows, old_ids)?
     let roots_changed = false
     if !keys_changed {
-        // Common case: no INTEGER PRIMARY KEY change. Replace each row's value
-        // in place through btree_put (no delete/merge/reinsert pass).
-        let ri: u64 = 0
-        while ri < old_rows.len() {
-            let key = old_rows[ri].key
-            if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, old_rows[ri].row)? {
-                roots_changed = true
+        // Common case: no INTEGER PRIMARY KEY change. Multi-row updates try a
+        // single tree walk that rewrites each touched leaf once; fallback to
+        // per-row btree_put when a split/overflow is required.
+        let used_batch = false
+        if old_rows.len() > 1 {
+            let keys: Vec<u64> = []
+            let vals: Vec<Vec<u8>> = []
+            let bi: u64 = 0
+            while bi < old_rows.len() {
+                keys.push(old_rows[bi].key)
+                vals.push(encode_row(new_rows[bi].row).into_vec())
+                bi += 1
             }
-            let cell = encode_row(new_rows[ri].row)
-            let old_root = catalog.tables[ti].root
-            let put_root = btree_put(e, mut tx, old_root, key, cell.view_of())?
-            if put_root != old_root {
-                catalog.tables[ti].root = put_root
-                roots_changed = true
+            used_batch = btree_replace_batch_existing(e, mut tx, catalog.tables[ti].root, keys, vals)?
+        }
+        if used_batch {
+            let ri: u64 = 0
+            while ri < old_rows.len() {
+                let key = old_rows[ri].key
+                if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, old_rows[ri].row)? {
+                    roots_changed = true
+                }
+                if add_row_indexes(e, mut tx, mut catalog, table_name, cols, key, new_rows[ri].row)? {
+                    roots_changed = true
+                }
+                ri += 1
             }
-            if add_row_indexes(e, mut tx, mut catalog, table_name, cols, key, new_rows[ri].row)? {
-                roots_changed = true
+        } else {
+            let ri: u64 = 0
+            while ri < old_rows.len() {
+                let key = old_rows[ri].key
+                if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, old_rows[ri].row)? {
+                    roots_changed = true
+                }
+                let cell = encode_row(new_rows[ri].row)
+                let old_root = catalog.tables[ti].root
+                let put_root = btree_put(e, mut tx, old_root, key, cell.view_of())?
+                if put_root != old_root {
+                    catalog.tables[ti].root = put_root
+                    roots_changed = true
+                }
+                if add_row_indexes(e, mut tx, mut catalog, table_name, cols, key, new_rows[ri].row)? {
+                    roots_changed = true
+                }
+                ri += 1
             }
-            ri += 1
         }
     } else {
         // Key-changing update (for example moving INTEGER PRIMARY KEY rows or

@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **81 tests passing**. All benchmark databases are temporary and
+findings**, **83 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -371,37 +371,42 @@ This second stress workload writes `B` rows per explicit transaction with
 `SQLITE_BUSY`, forked workers). `--bench-heavy` also runs the Sqlite++ side
 alone.
 
-### Observed `16 workers × 300 tx × 32 rows` (fresh run)
+### Observed `16 workers × 300 tx × 32 rows` (fresh run, M4zc)
 
 ```text
-heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 185873 us (25824 tx/s, 826369 row-writes/s)
-heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 359054 us (13368 tx/s, 427790 row-writes/s)
-heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=21812 attempts=26612 in 2896385 us (1657 tx/s, 53031 row-writes/s)
-sqlite3_heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=70170 attempts=74970 in 174985 us (27430 tx/s, 877789 row-writes/s)
-sqlite3_heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=97876 attempts=102676 in 205554 us (23351 tx/s, 747245 row-writes/s)
-sqlite3_heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=287329 attempts=292129 in 498180 us (9635 tx/s, 308321 row-writes/s)
+heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 170061 us (28225 tx/s, 903204 row-writes/s)
+heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=0 attempts=4800 in 248320 us (19329 tx/s, 618555 row-writes/s)
+heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=72 attempts=4872 in 591986 us (8108 tx/s, 259465 row-writes/s)
+sqlite3_heavy_batch_tables: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=77731 attempts=82531 in 184678 us (25991 tx/s, 831714 row-writes/s)
+sqlite3_heavy_batch_shared: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=81125 attempts=85925 in 184251 us (26051 tx/s, 833643 row-writes/s)
+sqlite3_heavy_batch_insert: 4800 tx committed by 16 workers (300 tx/worker x 32 rows), conflicts=314982 attempts=319782 in 496857 us (9660 tx/s, 309143 row-writes/s)
 ```
 
 | Phase | Sqlite++ tx/s | SQLite3 tx/s | Ratio | Sqlite++ row-writes/s | SQLite3 row-writes/s | Sqlite++ conflicts | SQLite3 busy |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| batch_tables | 25,824 | 27,430 | **0.94×** | 826,369 | 877,789 | 0 | 70,170 |
-| batch_shared | 13,368 | 23,351 | **0.57×** | 427,790 | 747,245 | 0 | 97,876 |
-| batch_insert | 1,657 | 9,635 | **0.17×** | 53,031 | 308,321 | 21,812 | 287,329 |
+| batch_tables | 28,225 | 25,991 | **1.09×** | 903,204 | 831,714 | 0 | 77,731 |
+| batch_shared | 19,329 | 26,051 | **0.74×** | 618,555 | 833,643 | 0 | 81,125 |
+| batch_insert | 8,108 | 9,660 | **0.84×** | 259,465 | 309,143 | 72 | 314,982 |
+
+M4zc improvements (M4zb → M4zc):
+- `batch_tables`: 25,824 → **28,225 tx/s** (+9%), now **1.09× ahead of SQLite3**
+  with 0 conflicts vs 77,731 SQLite busy retries.
+- `batch_shared`: 13,368 → **19,329 tx/s** (+45%), conflicts still 0; ratio
+  0.57× → **0.74×** thanks to single-tree-walk batch leaf replacement.
+- `batch_insert`: 1,657 → **8,108 tx/s** (+389%, ~4.9×), conflicts
+  21,812 → **72** thanks to globally unique page allocation from `<path>-alloc`;
+  ratio 0.17× → **0.84×**. Remaining gap is per-row INSERT statement execution
+  and catalog page-0 root updates on rare root splits.
 
 Reading:
-- Multi-page updates on disjoint tables are near parity (0.94×) with much
-  higher absolute row-write throughput (~0.8M row-writes/s on tmpfs).
-- Shared-table batch updates lose ~0.57×: every transaction touches multiple
-  leaves, and Sqlite++ SQL UPDATE executes per-row in-place puts + preflight/
-  leaf merge validation while SQLite3 updates the range in C under one writer
-  lock (with 98k busy retries).
-- Heavy inserts are the real weakness: `batch_insert` is ~0.17× SQLite3 with
-  21,812 Sqlite++ conflicts. B-tree splits/freelist/catalog root updates all
-  write catalog page 0, so workers serialize/conflict on page 0, and per-row
-  prepared INSERT/execution is much heavier than SQLite's batch/C execution.
-- Small `4×20×4` runs are much more favorable to Sqlite++ (batch_tables 4.23×,
-  batch_shared 2.27×, batch_insert 2.04×) because fewer workers avoid the
-  page-0/catalog and lock-queue bottlenecks; large runs expose them.
+- Multi-page disjoint batch updates now beat SQLite3 while keeping zero
+  conflicts/retries.
+- Shared-range updates are much closer but SQLite's C range update under one
+  writer lock is still ~35% faster.
+- Heavy inserts are no longer catastrophic (0.84× SQLite), showing that page-id
+  collision was the dominant conflict source; the next insert win would be a
+  multi-row INSERT statement fast path/batched B-tree build instead of B
+  separate SQL statements per transaction.
 
 ## 7. Shared commit-path profiling (`--bench-profile`)
 

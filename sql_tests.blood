@@ -2288,3 +2288,54 @@ test "Snapshot leaf merge commits disjoint row updates on one leaf and conflicts
         assert t_conflict(db1.commit_tx(move tx5)?)
     }
 }
+
+test "multi-row UPDATE batches leaf replacement and keeps secondary indexes in sync" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-batch-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE bt (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("CREATE INDEX idx_bt_v ON bt (v)")?)?
+        let tx = db.begin_tx(.Snapshot)?
+        let i: u64 = 1
+        while i <= 30 {
+            let sql: str = "INSERT INTO bt VALUES (${i}, 'v_${i}')"
+            t_changed(tx.exec(db, sql)?)?
+            i += 1
+        }
+        t_committed(db.commit_tx(move tx)?)?
+
+        let u = db.exec("UPDATE bt SET v = 'same' WHERE id >= 5 AND id <= 24")?
+        assert t_affected(u)? == 20
+        let (_, rs) = t_rows(db.exec("SELECT id FROM bt WHERE v = 'same' ORDER BY id")?)?
+        assert rs.len() == 20
+        let ri: u64 = 0
+        while ri < rs.len() {
+            assert t_is_int(rs[ri][0], (5 + ri).to_i64())
+            ri += 1
+        }
+        let (_, r3) = t_rows(db.exec("SELECT v FROM bt WHERE id = 3")?)?
+        assert t_is_text(r3[0][0], "v_3")
+
+        // Index maintenance for a second batched subset.
+        let u2 = db.exec("UPDATE bt SET v = 'moved' WHERE id >= 6 AND id <= 10")?
+        assert t_affected(u2)? == 5
+        let (_, rm) = t_rows(db.exec("SELECT id FROM bt WHERE v = 'moved' ORDER BY id")?)?
+        assert rm.len() == 5
+        let (_, rsame) = t_rows(db.exec("SELECT id FROM bt WHERE v = 'same' ORDER BY id")?)?
+        assert rsame.len() == 15
+
+        // New values larger than INLINE_MAX make batch replacement fall back
+        // to per-row btree_put/overflow handling.
+        let long = t_long_text(1300)
+        let u3 = db.exec("UPDATE bt SET v = '$long' WHERE id >= 1 AND id <= 3")?
+        assert t_affected(u3)? == 3
+        let (_, rl) = t_rows(db.exec("SELECT v FROM bt WHERE id = 2")?)?
+        assert rl.len() == 1 && t_is_text_len(rl[0][0], 1300)
+        let (_, ri_long) = t_rows(db.exec("SELECT id FROM bt WHERE v = '$long' ORDER BY id")?)?
+        assert ri_long.len() == 3
+    }
+}

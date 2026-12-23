@@ -98,8 +98,9 @@ python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tm
 ```
 
 Each transaction writes 32 rows in 3 phases (`batch_tables`: own table update; `batch_shared`: own range update in one shared table; `batch_insert`: 32 inserts into own table). Fresh `16×300×32` results:
-- `batch_tables`: Sqlite++ 25,824 tx/s (~826k row-writes/s, 0 conflicts) vs SQLite3 27,430 (877k row-writes/s, 70k busy) → 0.94×.
-- `batch_shared`: 13,368 tx/s (~428k rows/s, 0 conflicts) vs SQLite3 23,351 (~747k rows/s, 98k busy) → 0.57×.
-- `batch_insert`: 1,657 tx/s (~53k rows/s, 21,812 conflicts) vs SQLite3 9,635 (~308k rows/s) → 0.17×.
+M4zc fresh results (`16×300×32`):
+- `batch_tables`: Sqlite++ 28,225 tx/s (~903k row-writes/s, 0 conflicts) vs SQLite3 25,991 (832k row-writes/s, 78k busy) → **1.09× ahead**.
+- `batch_shared`: 19,329 tx/s (~619k rows/s, 0 conflicts) vs SQLite3 26,051 (~834k rows/s, 81k busy) → 0.74× (improved from 0.57× via batched leaf replacement).
+- `batch_insert`: 8,108 tx/s (~259k rows/s, 72 conflicts) vs SQLite3 9,660 (~309k row-writes/s) → 0.84× (improved from 0.17× / 21,812 conflicts via shared unique page allocator).
 
-Heavy inserts are currently the main weak spot (catalog page 0 splits/freelist conflicts + per-row insert execution); see `BENCHMARKS.md` for full analysis.
+Remaining gaps: per-row INSERT statement overhead/root-split catalog updates and shared-range update execution vs SQLite C; see `BENCHMARKS.md`.

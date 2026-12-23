@@ -323,3 +323,30 @@ test "shared engines: compact WAL index refreshes commits and tolerates reset si
         Engine.close(move e4)
     }
 }
+
+test "shared engines allocate unique page ids across processes without conflicts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-alloc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        let e2 = Engine.open_shared(path)?
+        let tx1 = e1.begin_write(.Snapshot)?
+        let tx2 = e2.begin_write(.Snapshot)?
+        let id1 = WriteTx.extend_alloc_page(e1, mut tx1)?
+        let id2 = WriteTx.extend_alloc_page(e2, mut tx2)?
+        assert id1 >= 1 && id2 >= 1 && id1 != id2
+        let p1 = t_page(91)
+        let p2 = t_page(92)
+        tx1.write(id1, p1.view_of())?
+        tx2.write(id2, p2.view_of())?
+        let c1 = e1.commit(move tx1)?
+        let c2 = e2.commit(move tx2)?
+        assert c1 is .Committed && c2 is .Committed
+        let r = e1.begin_read()?
+        assert r.read(e1, id1)? == p1 && r.read(e1, id2)? == p2
+        e1.end_read(move r)
+        Engine.close(move e1)
+        Engine.close(move e2)
+    }
+}
