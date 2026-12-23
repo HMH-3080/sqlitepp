@@ -1107,3 +1107,143 @@ test "SQL large secondary index rowid list overflows, shrinks and reuses pages" 
         assert rone.len() == 1 && t_is_int(rone[0][0], 1)
     }
 }
+
+test "SQL BEGIN COMMIT ROLLBACK session transactions and multi-row INSERT" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-sql-tx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE acct (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("CREATE INDEX idx_acct ON acct (v)")?)?
+        // Multi-row INSERT with full columns and with a named column list.
+        assert t_affected(db.exec("INSERT INTO acct VALUES (1, 'a'), (2, 'b'), (3, 'a')")?)? == 3
+        assert t_affected(db.exec("INSERT INTO acct (v, id) VALUES ('c', 10), ('a', 11)")?)? == 2
+        let (_, r_a0) = t_rows(db.exec("SELECT id FROM acct WHERE v = 'a'")?)?
+        assert r_a0.len() == 3
+        assert t_is_int(r_a0[0][0], 1) && t_is_int(r_a0[1][0], 3) && t_is_int(r_a0[2][0], 11)
+
+        // Multi-row auto rowids and explicit keys in the same statement.
+        t_changed(db.exec("CREATE TABLE auto (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        assert t_affected(db.exec("INSERT INTO auto VALUES (NULL, 'x'), (NULL, 'y'), (100, 'z'), (NULL, 'w')")?)? == 4
+        let (_, r_auto) = t_rows(db.exec("SELECT id, v FROM auto")?)?
+        assert r_auto.len() == 4
+        assert t_is_int(r_auto[0][0], 1) && t_is_text(r_auto[0][1], "x")
+        assert t_is_int(r_auto[1][0], 2) && t_is_text(r_auto[1][1], "y")
+        assert t_is_int(r_auto[2][0], 100) && t_is_text(r_auto[2][1], "z")
+        assert t_is_int(r_auto[3][0], 101) && t_is_text(r_auto[3][1], "w")
+
+        // Duplicate/type errors in a later row reject the whole statement before
+        // inserting earlier rows (auto-commit rollback/atomic preflight).
+        t_changed(db.exec("CREATE TABLE atomic (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        assert t_sql_fails(mut db, "INSERT INTO atomic VALUES (1, 'a'), (1, 'b')")?
+        assert t_sql_fails(mut db, "INSERT INTO atomic VALUES (1, 'a'), (2, 5)")?
+        let (_, r_atomic0) = t_rows(db.exec("SELECT id FROM atomic")?)?
+        assert r_atomic0.len() == 0
+        t_changed(db.exec("INSERT INTO atomic VALUES (1, 'one')")?)?
+        assert t_sql_fails(mut db, "INSERT INTO atomic VALUES (2, 'two'), (1, 'dup')")?
+        let (_, r_atomic1) = t_rows(db.exec("SELECT id FROM atomic")?)?
+        assert r_atomic1.len() == 1 && t_is_int(r_atomic1[0][0], 1)
+
+        // Transaction-control statements without an active transaction fail.
+        assert t_sql_fails(mut db, "COMMIT")?
+        assert t_sql_fails(mut db, "ROLLBACK")?
+
+        // BEGIN ... ROLLBACK (with own-write visibility and an error in between).
+        t_changed(db.exec("BEGIN")?)?
+        t_changed(db.exec("INSERT INTO acct VALUES (20, 'a')")?)?
+        let (_, r_inside) = t_rows(db.exec("SELECT id FROM acct WHERE v = 'a'")?)?
+        assert r_inside.len() == 4 && t_is_int(r_inside[3][0], 20)
+        assert t_sql_fails(mut db, "BEGIN")?
+        assert t_sql_fails(mut db, "INSERT INTO acct VALUES (1, 'dup')")?
+        t_changed(db.exec("INSERT INTO acct VALUES (21, 'b')")?)?
+        t_changed(db.exec("ROLLBACK")?)?
+        let (_, r_after_rb) = t_rows(db.exec("SELECT id FROM acct WHERE v = 'a'")?)?
+        assert r_after_rb.len() == 3
+        let (_, r_after_rb2) = t_rows(db.exec("SELECT id FROM acct WHERE v = 'b'")?)?
+        assert r_after_rb2.len() == 1 && t_is_int(r_after_rb2[0][0], 2)
+        assert t_sql_fails(mut db, "ROLLBACK")?
+
+        // BEGIN TRANSACTION ... COMMIT TRANSACTION persists changes and index updates.
+        t_changed(db.exec("BEGIN TRANSACTION")?)?
+        t_changed(db.exec("UPDATE acct SET v = 'z' WHERE id = 2")?)?
+        t_changed(db.exec("INSERT INTO acct VALUES (30, 'z')")?)?
+        let (_, rz_inside) = t_rows(db.exec("SELECT id FROM acct WHERE v = 'z'")?)?
+        assert rz_inside.len() == 2
+        assert t_is_int(rz_inside[0][0], 2) && t_is_int(rz_inside[1][0], 30)
+        t_changed(db.exec("COMMIT TRANSACTION")?)?
+        let (_, rz_after) = t_rows(db.exec("SELECT id FROM acct WHERE v = 'z'")?)?
+        assert rz_after.len() == 2
+        assert t_is_int(rz_after[0][0], 2) && t_is_int(rz_after[1][0], 30)
+        assert t_sql_fails(mut db, "COMMIT")?
+
+        // Script splitting works across BEGIN/ROLLBACK/COMMIT statements.
+        let _ = db.exec_script("BEGIN; INSERT INTO acct VALUES (40, 's'); ROLLBACK; BEGIN; INSERT INTO acct VALUES (41, 's'); COMMIT;")?
+        let (_, r_s) = t_rows(db.exec("SELECT id FROM acct WHERE v = 's'")?)?
+        assert r_s.len() == 1 && t_is_int(r_s[0][0], 41)
+
+        // Multi-row INSERT inside a session transaction rolls back cleanly.
+        t_changed(db.exec("BEGIN")?)?
+        t_changed(db.exec("INSERT INTO acct VALUES (50, 'm'), (51, 'm')")?)?
+        assert t_affected(db.exec("DELETE FROM acct WHERE v = 'm'")?)? == 2
+        t_changed(db.exec("INSERT INTO acct VALUES (52, 'm')")?)?
+        t_changed(db.exec("ROLLBACK")?)?
+        let (_, r_m) = t_rows(db.exec("SELECT id FROM acct WHERE v = 'm'")?)?
+        assert r_m.len() == 0
+    }
+}
+
+test "closing Db rolls back an active SQL transaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-sql-tx-close")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("BEGIN")?)?
+        t_changed(db.exec("INSERT INTO t VALUES (1, 'pending')")?)?
+        let (_, inside) = t_rows(db.exec("SELECT id FROM t")?)?
+        assert inside.len() == 1
+        Db.close(move db)
+
+        let db2 = Db.open(path)?
+        defer Db.close(move db2)
+        let (_, after) = t_rows(db2.exec("SELECT id FROM t")?)?
+        assert after.len() == 0
+        t_changed(db2.exec("INSERT INTO t VALUES (1, 'committed')")?)?
+        let (_, after2) = t_rows(db2.exec("SELECT v FROM t WHERE id = 1")?)?
+        assert after2.len() == 1 && t_is_text(after2[0][0], "committed")
+    }
+}
+
+test "SQL COMMIT conflict reports an error and clears the session" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-sql-tx-conflict")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db2)
+
+        t_changed(db1.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db1.exec("INSERT INTO t VALUES (1, 'zero')")?)?
+
+        t_changed(db1.exec("BEGIN")?)?
+        t_changed(db2.exec("BEGIN")?)?
+        assert t_affected(db1.exec("UPDATE t SET v = 'one' WHERE id = 1")?)? == 1
+        assert t_affected(db2.exec("UPDATE t SET v = 'two' WHERE id = 1")?)? == 1
+        t_changed(db1.exec("COMMIT")?)?
+        // db2's session commit sees the conflict, consumes the transaction and clears it.
+        assert t_sql_fails(mut db2, "COMMIT")?
+        assert t_sql_fails(mut db2, "ROLLBACK")?
+        let (_, r_after) = t_rows(db2.exec("SELECT v FROM t WHERE id = 1")?)?
+        assert r_after.len() == 1 && t_is_text(r_after[0][0], "one")
+        // New statements work again after the failed commit.
+        assert t_affected(db2.exec("UPDATE t SET v = 'three' WHERE id = 1")?)? == 1
+        let (_, r_after2) = t_rows(db2.exec("SELECT v FROM t WHERE id = 1")?)?
+        assert r_after2.len() == 1 && t_is_text(r_after2[0][0], "three")
+    }
+}

@@ -1,10 +1,11 @@
 /// SQL execution and the ergonomic `Db` wrapper over the Sqlite++ engine.
 ///
-/// `Db.exec(sql)` parses and runs one statement in an auto-commit transaction,
-/// retrying on optimistic write conflicts. Explicit transactions use
-/// `Db.begin_tx` + `SqlTx.exec` + `Db.commit_tx` / `Db.rollback_tx`, which lets
-/// several writers run concurrently; disjoint page sets commit independently and
-/// overlapping writes produce `.Conflict`.
+/// `Db.exec(sql)` parses and runs one statement. Outside a session transaction
+/// it auto-commits (retrying optimistic write conflicts); SQL `BEGIN`/`COMMIT`/
+/// `ROLLBACK` statements manage a session transaction stored on `Db`. Explicit
+/// transactions use `Db.begin_tx` + `SqlTx.exec` + `Db.commit_tx` /
+/// `Db.rollback_tx`, which lets several writers run concurrently; disjoint page
+/// sets commit independently and overlapping writes produce `.Conflict`.
 namespace sqlpp
 
 pub enum ExecResult {
@@ -14,6 +15,9 @@ pub enum ExecResult {
 
 pub struct Db {
     priv engine: Engine
+    /// Active SQL-session transaction started by `BEGIN` (separate from
+    /// explicit `SqlTx` handles returned by `Db.begin_tx`).
+    priv session: Option<WriteTx>
 }
 
 pub struct SqlTx {
@@ -22,17 +26,22 @@ pub struct SqlTx {
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let engine = Engine.open(path)?
-    Db { engine }
+    Db { engine, session: .None }
 }
 
 pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let engine = Engine.open_shared(path)?
-    Db { engine }
+    Db { engine, session: .None }
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs } {
-    let Db { engine } = db
-    Engine.close(move engine)
+    let Db { engine, session } = db
+    let e = engine
+    match session {
+        .Some(tx) => Engine.rollback(mut e, move tx),
+        .None => {},
+    }
+    Engine.close(move e)
 }
 
 pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs } fails { Error } {
@@ -62,17 +71,98 @@ pub fn Db.checkpoint(mut db: Db) -> CheckpointOutcome needs { std.sys.Fs } fails
     Engine.checkpoint(mut db.engine)?
 }
 
-/// Runs one statement inside the explicit transaction.
+/// Runs one statement inside the explicit transaction. SQL transaction-control
+/// statements are rejected here because the handle itself is the transaction.
 pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let stmt = parse_sql(sql)?
-    let out = exec_stmt(db.engine, mut tx.tx, move stmt)?
-    out
+    match stmt {
+        .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
+        .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
+        .Rollback => fail Error.Sql { msg: "ROLLBACK is not allowed inside an explicit transaction handle" },
+        other => exec_stmt(db.engine, mut tx.tx, move other)?,
+    }
+}
+
+/// Runs one SQL statement. Transaction-control statements (`BEGIN`, `COMMIT`,
+/// `ROLLBACK`) manage a session transaction stored on `Db`; other statements run
+/// inside that session transaction when active, else in auto-commit mode
+/// (writes retry up to 16 times on optimistic conflicts; SELECT uses a snapshot).
+pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let stmt = parse_sql(sql)?
+    match stmt {
+        .Begin => exec_session_begin(mut db)?,
+        .Commit => exec_session_commit(mut db)?,
+        .Rollback => exec_session_rollback(mut db)?,
+        other => {
+            let active = match db.session {
+                .Some(_) => true,
+                .None => false,
+            }
+            if active {
+                exec_session_stmt(mut db, move other)?
+            } else {
+                exec_auto_commit(mut db, move other)?
+            }
+        },
+    }
+}
+
+priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let active = match db.session {
+        .Some(_) => true,
+        .None => false,
+    }
+    if active { fail Error.Sql { msg: "cannot start a transaction within a transaction" } }
+    let wt = Engine.begin_write(mut db.engine, .Snapshot)?
+    db.session = .Some(wt)
+    .Changed { affected: 0 }
+}
+
+priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let session: Option<WriteTx> = move db.session
+    db.session = .None
+    match session {
+        .None => fail Error.Sql { msg: "no transaction is active" },
+        .Some(tx) => {
+            match Engine.commit(mut db.engine, move tx)? {
+                .Committed { .. } => .Changed { affected: 0 },
+                .Conflict => fail Error.Sql { msg: "transaction conflict at COMMIT; rollback and retry" },
+            }
+        },
+    }
+}
+
+priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let session: Option<WriteTx> = move db.session
+    db.session = .None
+    match session {
+        .None => fail Error.Sql { msg: "no transaction is active" },
+        .Some(tx) => {
+            Engine.rollback(mut db.engine, move tx)
+            .Changed { affected: 0 }
+        },
+    }
+}
+
+priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let session: Option<WriteTx> = move db.session
+    db.session = .None
+    match session {
+        .None => fail Error.Sql { msg: "no transaction is active" },
+        .Some(tx) => {
+            let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx, move stmt)
+            db.session = .Some(tx)
+            match res {
+                .Ok(out) => out,
+                .Err(err) => fail err,
+            }
+        },
+    }
 }
 
 /// Runs one statement in an auto-commit transaction. Writes retry up to 16
 /// times on optimistic conflicts; SELECT runs on a snapshot and leaves no trace.
-pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
-    let stmt = parse_sql(sql)?
+priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
     if stmt_is_read(stmt) {
         let tx = db.begin_tx(.Snapshot)?
         let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx.tx, stmt.clone())
@@ -279,11 +369,14 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
             match move other {
                 .Create { table, cols } => exec_create(e, mut tx, table, cols, catalog)?,
                 .CreateIndex { name, table, col } => exec_create_index(e, mut tx, name, table, col, catalog)?,
-                .Insert { table, cols, values } => exec_insert(e, mut tx, table, cols, values, mut catalog)?,
+                .Insert { table, cols, rows } => exec_insert(e, mut tx, table, cols, rows, mut catalog)?,
                 .Update { table, sets, preds } => exec_update(e, mut tx, table, sets, preds, mut catalog)?,
                 .Delete { table, preds } => exec_delete(e, mut tx, table, preds, mut catalog)?,
                 .Select { table, cols, preds } => exec_select(e, mut tx, table, cols, preds, catalog)?,
                 .Vacuum => exec_vacuum(e, mut tx)?,
+                .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
+                .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
+                .Rollback => fail Error.Sql { msg: "ROLLBACK cannot run inside a statement transaction" },
             }
         },
     }
@@ -477,76 +570,118 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
 
 priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { std.sys.Fs } fails { Error } {
     match btree_max_key(e, mut tx, root)? {
-        .Some(k) => btree_rowid_of_key(k) + 1,
+        .Some(k) => {
+            let n = btree_rowid_of_key(k)
+            if n == std.i64.MAX { n } else { n + 1 }
+        },
         .None => 1,
     }
 }
 
-priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, values: Vec<Value>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+struct PreparedInsert {
+    key: u64
+    row: Vec<Value>
+}
+
+priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Value>>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
-    let row: Vec<Value> = []
+    let pos_map: Vec<u64> = []
+    let has_cols = false
     match colnames {
-        .None => {
-            if values.len() != cols.len() { fail Error.Sql { msg: "column count mismatch" } }
+        .None => {},
+        .Some(names) => {
+            has_cols = true
+            let j: u64 = 0
+            while j < names.len() {
+                pos_map.push(column_index(cols, names[j])?)
+                j += 1
+            }
+        },
+    }
+    let next_auto = next_rowid(e, mut tx, root)?
+    let prepared: Vec<PreparedInsert> = []
+    let seen: Set<u64> = Set.new()
+    for raw_values in rows {
+        let row: Vec<Value> = []
+        if !has_cols {
+            if raw_values.len() != cols.len() { fail Error.Sql { msg: "column count mismatch" } }
             let k: u64 = 0
             while k < cols.len() {
-                let v = values[k].clone()
+                let v = raw_values[k].clone()
                 if !check_value(v, cols[k].kind) { fail Error.Sql { msg: "type mismatch for column ${cols[k].name}" } }
                 row.push(v)
                 k += 1
             }
-        },
-        .Some(names) => {
-            if names.len() != values.len() { fail Error.Sql { msg: "column count mismatch" } }
+        } else {
+            if raw_values.len() != pos_map.len() { fail Error.Sql { msg: "column count mismatch" } }
             let k: u64 = 0
             while k < cols.len() {
                 row.push(Value.Null)
                 k += 1
             }
             let j: u64 = 0
-            while j < values.len() {
-                let pos = column_index(cols, names[j])?
-                let v = values[j].clone()
+            while j < raw_values.len() {
+                let pos = pos_map[j]
+                let v = raw_values[j].clone()
                 if !check_value(v, cols[pos].kind) { fail Error.Sql { msg: "type mismatch for column ${cols[pos].name}" } }
                 row[pos] = v
                 j += 1
             }
-        },
-    }
-    let key: u64 = 0
-    if pk_col != NO_PK {
-        let pk_val = row[pk_col].clone()
-        match pk_val {
-            .Int(n) => { key = btree_key_of_rowid(n) },
-            .Null => {
-                let n = next_rowid(e, mut tx, root)?
-                row[pk_col] = Value.Int(n)
-                key = btree_key_of_rowid(n)
-            },
-            .Text(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
         }
-    } else {
-        let n = next_rowid(e, mut tx, root)?
-        key = btree_key_of_rowid(n)
+        let key: u64 = 0
+        if pk_col != NO_PK {
+            let pk_val = row[pk_col].clone()
+            match pk_val {
+                .Int(n) => {
+                    key = btree_key_of_rowid(n)
+                    if n >= next_auto {
+                        if n == std.i64.MAX { next_auto = n } else { next_auto = n + 1 }
+                    }
+                },
+                .Null => {
+                    let n = next_auto
+                    next_auto += 1
+                    row[pk_col] = Value.Int(n)
+                    key = btree_key_of_rowid(n)
+                },
+                .Text(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
+            }
+        } else {
+            let n = next_auto
+            next_auto += 1
+            key = btree_key_of_rowid(n)
+        }
+        if seen.contains(key) { fail Error.Sql { msg: "duplicate INTEGER PRIMARY KEY or rowid" } }
+        seen.insert(key)
+        match btree_get(e, mut tx, root, key)? {
+            .Some(_) => fail Error.Sql { msg: "duplicate INTEGER PRIMARY KEY or rowid" },
+            .None => {},
+        }
+        prepared.push(PreparedInsert { key, row })
     }
-    let cell = encode_row(row)
-    let new_root = btree_insert(e, mut tx, root, key, cell.view_of())?
+    let affected = prepared.len()
     let roots_changed = false
-    if new_root != root {
-        catalog.tables[ti].root = new_root
-        roots_changed = true
-    }
-    if add_row_indexes(e, mut tx, mut catalog, table_name, cols, key, row)? {
-        roots_changed = true
+    let cur_root = root
+    for p in move prepared {
+        let cell = encode_row(p.row)
+        let nr = btree_insert(e, mut tx, cur_root, p.key, cell.view_of())?
+        if nr != cur_root {
+            cur_root = nr
+            catalog.tables[ti].root = nr
+            roots_changed = true
+        }
+        if add_row_indexes(e, mut tx, mut catalog, table_name, cols, p.key, p.row)? {
+            roots_changed = true
+        }
     }
     if roots_changed {
         write_catalog_roots(e, mut tx, catalog)?
     }
-    .Changed { affected: 1 }
+    .Changed { affected }
 }
 
 priv fn cmp_int(a: i64, op: CmpOp, b: i64) -> bool {

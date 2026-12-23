@@ -37,11 +37,14 @@ pub struct Assignment {
 pub enum Stmt {
     Create { table: str, cols: Vec<ColSpec> }
     CreateIndex { name: str, table: str, col: str }
-    Insert { table: str, cols: Option<Vec<str>>, values: Vec<Value> }
+    Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Value>> }
     Update { table: str, sets: Vec<Assignment>, preds: Vec<Pred> }
     Delete { table: str, preds: Vec<Pred> }
     Select { table: str, cols: SelectList, preds: Vec<Pred> }
     Vacuum
+    Begin
+    Commit
+    Rollback
 }
 
 @derive(Copy, Eq)
@@ -255,6 +258,21 @@ priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
         p.pos += 1
         return Stmt.Vacuum
     }
+    if tok_is_word(p, "BEGIN") {
+        p.pos += 1
+        if tok_is_word(p, "TRANSACTION") { p.pos += 1 }
+        return Stmt.Begin
+    }
+    if tok_is_word(p, "COMMIT") {
+        p.pos += 1
+        if tok_is_word(p, "TRANSACTION") { p.pos += 1 }
+        return Stmt.Commit
+    }
+    if tok_is_word(p, "ROLLBACK") {
+        p.pos += 1
+        if tok_is_word(p, "TRANSACTION") { p.pos += 1 }
+        return Stmt.Rollback
+    }
     fail Error.Sql { msg: "unsupported statement" }
 }
 
@@ -323,19 +341,29 @@ priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {
         cols = .Some(names)
     }
     expect_word(mut p, "VALUES")?
-    expect_sym(mut p, "(")?
-    let values: Vec<Value> = []
-    let more = true
-    while more {
-        values.push(parse_literal(mut p)?)
+    let rows: Vec<Vec<Value>> = []
+    let more_rows = true
+    while more_rows {
+        expect_sym(mut p, "(")?
+        let values: Vec<Value> = []
+        let more = true
+        while more {
+            values.push(parse_literal(mut p)?)
+            if tok_is_sym(p, ",") {
+                p.pos += 1
+            } else {
+                more = false
+            }
+        }
+        expect_sym(mut p, ")")?
+        rows.push(values)
         if tok_is_sym(p, ",") {
             p.pos += 1
         } else {
-            more = false
+            more_rows = false
         }
     }
-    expect_sym(mut p, ")")?
-    Stmt.Insert { table, cols, values }
+    Stmt.Insert { table, cols, rows }
 }
 
 priv fn parse_pred(mut p: Parser) -> Pred fails { Error } {

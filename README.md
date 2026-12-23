@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, non-unique secondary indexes (`CREATE INDEX`), `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE INDEX`, `INSERT`, `UPDATE`, `DELETE`, `SELECT ... WHERE` and `VACUUM`, and flock/snapshot-registry coordination so multiple processes can write concurrently. No joins, aggregates, ORDER BY or pagination yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
+**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, non-unique secondary indexes (`CREATE INDEX`), `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE INDEX`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... WHERE`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, and flock/snapshot-registry coordination so multiple processes can write concurrently. No joins, aggregates, ORDER BY or pagination yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
 
 ## What works today
 
@@ -24,9 +24,11 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 
 ### SQL layer
 
-- `Db.open(path)` wraps the engine. `Db.exec(sql)` parses and runs one statement in an auto-commit transaction, retrying optimistic conflicts up to 16 times.
-- Explicit transactions: `Db.begin_tx(mode)` → `SqlTx.exec(db, sql)` → `Db.commit_tx` (`.Committed`/`.Conflict`) or `Db.rollback_tx`.
-- Supported SQL: `CREATE TABLE name (col INTEGER|TEXT, ...)`, `CREATE INDEX name ON table (col)`, `INSERT INTO name [(cols)] VALUES (literals)`, `UPDATE name SET col = literal, ... [WHERE ...]`, `DELETE FROM name [WHERE ...]`, `SELECT * | col, ... FROM name [WHERE col <op> literal [AND ...]]`, `VACUUM`. Keywords are case-insensitive; strings use `''` escaping.
+- `Db.open(path)` wraps the engine. `Db.exec(sql)` parses and runs one statement; outside a session transaction it auto-commits (writes retry optimistic conflicts up to 16 times; SELECT uses a snapshot).
+- SQL session transactions: `BEGIN` / `BEGIN TRANSACTION` starts a transaction stored on `Db`; subsequent `Db.exec`/`exec_script`/CLI statements run inside it (own writes visible to their SELECTs), `COMMIT` publishes it and `ROLLBACK` discards it. Nested `BEGIN` and `COMMIT`/`ROLLBACK` with no active transaction fail with `Error.Sql`; a conflict at `COMMIT` returns `Error.Sql` and clears the session; `Db.close` rolls back any active session transaction.
+- Explicit API transactions remain separate: `Db.begin_tx(mode)` → `SqlTx.exec(db, sql)` → `Db.commit_tx` (`.Committed`/`.Conflict`) or `Db.rollback_tx`; transaction-control keywords are rejected inside `SqlTx.exec`.
+- Supported SQL: `CREATE TABLE name (col INTEGER|TEXT, ...)`, `CREATE INDEX name ON table (col)`, `INSERT INTO name [(cols)] VALUES (row), ...` (multi-row), `UPDATE name SET col = literal, ... [WHERE ...]`, `DELETE FROM name [WHERE ...]`, `SELECT * | col, ... FROM name [WHERE col <op> literal [AND ...]]`, `VACUUM`, `BEGIN`/`COMMIT`/`ROLLBACK` (optional `TRANSACTION`). Keywords are case-insensitive; strings use `''` escaping.
+- Multi-row `INSERT` validates column counts, value types and duplicate keys (among statement rows and against existing rows) for every row before inserting anything; auto rowids continue after the current max and advance past explicit keys in the same statement. `ExecResult.Changed { affected }` reports the number of rows inserted.
 - UPDATE finds matching rows (using the same IPK/index fast paths as SELECT), builds assigned rows, preflights `INTEGER PRIMARY KEY` collisions (duplicate or NULL targets fail with `Error.Sql`), removes old rows/entries and inserts new rows/entries, so changing an `INTEGER PRIMARY KEY` moves the row and secondary indexes follow the new rowid. Rows and index lists of any practical size are stored via overflow chains (values up to `i32::MAX` bytes).
 - Secondary indexes (`CREATE INDEX`): non-unique B+trees stored in catalog `CAT4`. Entries map an indexed column value to a sorted list of table rowid keys:
   - `INTEGER` columns use the same sign-bit order-preserving key as rowids, so `=`, `<`, `<=`, `>`, `>=` predicates use index point/range scans (signed order, duplicate values share one key with a rowid list).
@@ -53,7 +55,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery, explicit page-count shrink |
 | `storage_tests.blood` | Row/page/catalog/free-page codecs |
 | `btree_tests.blood` | B+tree ordering, lookups, duplicates, splits, overflow chains, delete/merge, freelist reuse, bulk build, persistence |
-| `sql_tests.blood` | SQL end-to-end, explicit transactions, conflicts, rollback, B-tree tables, secondary indexes, UPDATE of IPK, large rows/index lists, freelist reuse, `VACUUM` |
+| `sql_tests.blood` | SQL end-to-end, explicit/SQL session transactions, multi-row INSERT, conflicts, rollback, B-tree tables, secondary indexes, UPDATE of IPK, large rows/index lists, freelist reuse, `VACUUM` |
 | `shared_tests.blood` | Cross-engine shared mode: disjoint commits, conflicts, snapshots, checkpoint, SQL |
 
 ## CLI
