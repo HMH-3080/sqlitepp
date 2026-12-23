@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **117 tests passing**. All benchmark databases are temporary and
+findings**, **118 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -802,6 +802,52 @@ tuning, quota/checkpoint behavior) and retry fairness/backoff; CPU next targets
 are persistent shared page cache across auto-commit snapshots, ordered composite
 index prefixes (`(account_id, id)` WHERE account_id), parsed CHECK caching, and
 `EXPLAIN QUERY PLAN`. Full plan tracked in local `ROADMAP.md`.
+
+### Performance pass 2: snapshot hints, linear leaf merge, driver caches, FastAPI pool
+
+Additional fixes after pass 1:
+
+- **Snapshot-slot hint:** `Engine.snap_hint` reuses the engine's previous
+  snapshot slot after a 24-byte free check instead of scanning the 6 KiB
+  registry every transaction.
+- **Linear leaf merge + cached baseline:** three-way merge is now an O(n)
+  sorted walk; `resolve_conflicts` reuses the transaction's cached baseline leaf
+  page instead of re-reading it from WAL. This cut merge CPU/lock hold under
+  concurrent writers. New engine stats `merged_commits=` / `conflict_commits=`
+  are printed by `.stats`.
+- **Correctness bug caught by k6 and fixed:** the new linear merge initially
+  accepted two concurrent updates to the same key when both computed identical
+  new bytes; that lost one transfer debit and broke balance conservation
+  (`3,000,000,004`). Fixed to always conflict on same-key changes; regression
+  test added (`118` Blood tests total). All benchmarks below were rerun after the
+  fix.
+- **Python driver:** prepared-statement cache (64 handles/connection, reset on
+  release) + `WeakSet` cursor tracking (temporary cursors are released promptly
+  instead of retained in a strong list). Python real-workload 921 → **979 req/s**
+  (median of 3: 926/979/1058) vs SQLite3 WAL 441 req/s (2.22×); cross-engine
+  tables identical.
+- **Node driver:** prepared-statement cache (64 statements/db) in `run/query`.
+- **FastAPI sample:** removed the module-global `threading.RLock`; each uvicorn
+  worker now borrows from a bounded connection pool (`SQLPP_CONN_POOL`, default
+  2) with an explicit borrow/release. 16 workers × 3,000 k6 VUs × 5 s mixed NVMe:
+  Sqlite++ **15,744 requests / 2,447 req/s**, 0 failed checks, avg 0.965 s,
+  p95 **1.53 s**, max 5.83 s, 3,392 orders, PASS vs FastAPI SQLite 6,169 /
+  531 req/s, avg 3.65 s, p95 8.45 s, max 10.86 s, 0 failed, PASS (4.61× req/s).
+  Balance `3,000,000,000` conserved, checkpoint and backup/restore PASS.
+
+Go direct stress final NVMe median of 3 (16 writers × 3,000 clients, 2 s):
+Sqlite++ **2,195 req/s** (2,060/2,195/2,305), p95 **1.46 s**, max 3.46 s,
+retries 262, temp ~104 MiB vs SQLite3 Go 439 req/s, p95 8.14 s, max 8.95 s
+(5.00× / 5.59× lower p95); invariants OK, 0 leftovers. Pass 1 was 2,284 req/s
+(run-to-run spread ~±7% on this noisy host); 300-client control: 2,345 req/s,
+p95 146 ms, max 2.13 s (hot-key retry tail). tmpfs 4×20 median of 2: Sqlite++
+**6,739 req/s** (p50 2.74 ms, p95 5.66 ms, retries ~78) vs SQLite3 Go 13,925
+req/s (p50 0.33 ms, p95 3.29 ms) — gap ~2.1× vs ~12.6× before pass 1.
+
+Remaining known gaps: persistent/shared page cache across auto-commit snapshots,
+ordered composite index prefixes (current composite indexes hash full tuples),
+`EXPLAIN QUERY PLAN`, WAL write-amplification/checkpoint tuning and hot-key retry
+fairness (max tail), plus CI perf thresholds.
 
 ### Differential and portability checks
 

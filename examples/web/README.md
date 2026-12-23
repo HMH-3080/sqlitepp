@@ -132,15 +132,17 @@ checkpoint during traffic, binary backup + restore.
 | Express failed checks | **0** (0.00%) | 12 (0.22%) | — |
 | Express avg / p95 / max | **1.15 s / 5.16 s / 6.13 s** | 3.33 s / 5.97 s / 8.34 s | avg 2.90× lower |
 | Express orders created | **2,637** | 1,042 | 2.53× |
-| FastAPI requests | **13,092** | 6,081 | **2.15×** |
-| FastAPI req/s | **1,742** | 316 | **5.51×** |
+| FastAPI requests | **15,744** | 6,169 | **2.55×** |
+| FastAPI req/s | **2,447** | 531 | **4.61×** |
 | FastAPI failed checks | **0** (0.00%) | 0 (0.00%) | — |
-| FastAPI avg / p95 / max | **1.24 s / 2.23 s / 5.01 s** | 6.03 s / 16.18 s / 18.22 s | avg 4.86× lower |
-| FastAPI orders created | **3,000** | 2,400 | 1.25× |
+| FastAPI avg / p95 / max | **0.96 s / 1.53 s / 5.83 s** | 3.65 s / 8.45 s / 10.86 s | avg 3.78× lower |
+| FastAPI orders created | **3,392** | 2,129 | 1.59× |
 | balance/checkpoint/backup | PASS | PASS | — |
 
-Both stacks crossed the k6 p95<1.5s threshold because 3,000 VUs saturate the
-local 12-core host and the single-host server becomes the bottleneck; this is a
+FastAPI Sqlite++ result is after removing the global `threading.RLock` and using
+a per-worker connection pool (`SQLPP_CONN_POOL`, default 2; uvicorn 16 workers ×
+2 = 32 writers). Both stacks crossed the k6 p95<1.5s threshold (Sqlite++ FastAPI
+p95 1.53 s) because 3,000 VUs saturate the local 12-core host; this is a
 contention/soak stress example, not a latency SLO benchmark. Reproduce:
 
 ```sh

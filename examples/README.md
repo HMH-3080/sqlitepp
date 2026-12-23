@@ -186,16 +186,17 @@ CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
   --seed 42 --dir /path/on/NVMe
 ```
 
-Recorded NVMe median of 3 **after the performance pass**: Sqlite++ **2,284 req/s**,
-p50 1.17 s, p95 1.43 s, max 3.51 s, retries 274 vs SQLite3 Go 436 req/s,
-p50 4.08 s, p95 8.05 s, max 8.88 s (5.23× throughput / 5.63× lower p95); all
-invariants OK, 0 failures, temp files cleaned up. Before the pass the same
-harness gave 911 req/s / p95 4.86 s. With 300 clients post-pass median of 3:
-Sqlite++ **2,332 req/s**, p95 **146 ms**, max 2.13 s vs SQLite3 Go 326 req/s,
-p95 1.73 s, max 3.54 s (7.16× / 11.87× lower p95). On tmpfs small CRUD SQLite3
-Go still wins (14,019 vs 5,896 req/s at 4×20; gap narrowed from ~12.6× to ~2.4×)
-because fsync is free and SQLite's native C path is still cheaper per statement.
-Details/caveats: [go_stress_bench/README.md](go_stress_bench/README.md).
+Recorded NVMe median of 3 **after performance pass 2**: Sqlite++ **2,195 req/s**,
+p50 1.26 s, p95 1.46 s, max 3.46 s, retries 262 vs SQLite3 Go 439 req/s,
+p50 4.10 s, p95 8.14 s, max 8.95 s (5.00× throughput / 5.59× lower p95); all
+invariants OK, 0 failures, temp files cleaned up. Before pass 1 the same harness
+gave 911 req/s / p95 4.86 s; pass 1 median was 2,284 req/s. With 300 clients
+median of 3: Sqlite++ **2,345 req/s**, p95 **146 ms**, max 2.13 s (hot-key retry
+tail) vs SQLite3 Go 326–348 req/s, p95 ~1.8 s, max ~3.4 s. On tmpfs small CRUD
+SQLite3 Go still wins (13,925 vs 6,739 req/s at 4×20; gap narrowed from ~12.6×
+before the pass to ~2.1×) because fsync is free and SQLite's native C path is
+still cheaper per statement. Details/caveats:
+[go_stress_bench/README.md](go_stress_bench/README.md).
 
 ## 8) Differential SQL check
 

@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-117%20Blood%20%2B%2027%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-118%20Blood%20%2B%2027%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="Status" src="https://img.shields.io/badge/status-prototype%20%E2%86%92%20v1.0-orange">
 </p>
@@ -76,13 +76,13 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 | Express | req/s | **2,028** | 601 | **3.38×** |
 | Express | failed checks | **0** | 12 (0.22%) | — |
 | Express | avg / p95 latency | **1.15 s / 5.16 s** | 3.33 s / 5.97 s | avg 2.90× lower |
-| FastAPI | req/s | **1,742** | 316 | **5.51×** |
+| FastAPI | req/s | **2,447** | 531 | **4.61×** |
 | FastAPI | failed checks | **0** | 0 | — |
-| FastAPI | avg / p95 latency | **1.24 s / 2.23 s** | 6.03 s / 16.18 s | avg 4.86× lower |
+| FastAPI | avg / p95 latency | **0.96 s / 1.53 s** | 3.65 s / 8.45 s | avg 3.78× lower |
 
-Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host. Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
+Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host (FastAPI Sqlite++ p95 1.53 s after removing the global RLock via a per-worker pool). Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. **After the performance pass** (catalog/session caches, join predicate pushdown + PK lookup join, insertion leaf merge): Sqlite++ **2,284 req/s** (p95 1.43 s, max 3.51 s, 0 failures, invariants OK) vs SQLite3 Go 436 req/s (p95 8.05 s, max 8.88 s) = **5.23×** throughput / **5.63× lower p95**. Before the pass the same harness measured 911 req/s / p95 4.86 s (2.12× vs SQLite). With 300 clients Sqlite++ p95 is 146 ms (2332 req/s) vs SQLite3 1.73 s. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. **After performance pass 2** (catalog/session + Python/Node statement caches, join pushdown/PK lookup, snapshot-slot hint, linear leaf merge for disjoint updates/inserts): Sqlite++ **2,195 req/s** (p95 1.46 s, max 3.46 s, 0 failures, invariants OK) vs SQLite3 Go 439 req/s (p95 8.14 s, max 8.95 s) = **5.00×** throughput / **5.59× lower p95**. Before pass 1 the same harness measured 911 req/s / p95 4.86 s (2.12×); pass 1 median was 2,284 req/s. Run-to-run NVMe spread is ~±7% on this noisy encrypted 89%-full btrfs host. With 300 clients Sqlite++ p95 is 146 ms (2,345 req/s) vs SQLite3 1.84 s. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Realistic mixed OLTP + analytics workload — local NVMe
 
@@ -90,13 +90,13 @@ Balance conserved, checkpoint during load and backup/restore PASS for all four r
 
 | engine | req/s (median of 3) | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **921** (921/919/1003) | 659 | 541 | 14 | 1.72 ms | 10.93 ms | 632.23 ms | OK |
-| SQLite3 WAL | 408 (408/439/401) | 659 | 541 | 0 | 0.31 ms | 5.23 ms | 2,141.30 ms | OK |
-| ratio | **2.26×** | | | | | | | |
+| Sqlite++ | **979** (926/979/1058) | 659 | 541 | 12 | 2.18 ms | 11.81 ms | 348.75 ms | OK |
+| SQLite3 WAL | 441 (430/441/449) | 659 | 541 | 0 | 0.30 ms | 4.56 ms | 2,239.46 ms | OK |
+| ratio | **2.22×** | | | | | | | |
 
 Cross-engine final tables identical on every repeat.
 
-On tmpfs (`8 × 100`) SQLite3 wins tiny-query reads (5,852 vs 1,523 req/s). Full methodology/caveats in [BENCHMARKS.md](BENCHMARKS.md).
+On tmpfs, SQLite3 still wins tiny-query reads (before the passes: 5,852 vs 1,523 req/s at `8 × 100`); after pass 2 the Go `4 × 20` gap narrowed to ~2.1× (6,739 vs 13,925 req/s), since fsync is nearly free there. Full methodology/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Web app samples — FastAPI + Express under k6, 8 workers × 32 VUs × 5s
 
