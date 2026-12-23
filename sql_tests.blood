@@ -2408,3 +2408,85 @@ test "INTEGER fast range UPDATE patches all-int rows and falls back on NULL cell
         assert t_is_int(r3[0][0], 2)
     }
 }
+
+test "SQL IF EXISTS/IF NOT EXISTS DDL and ALTER TABLE RENAME COLUMN" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-ddl-if")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE IF NOT EXISTS ddl (id INTEGER PRIMARY KEY, name TEXT)")?)?
+        t_changed(db.exec("CREATE TABLE IF NOT EXISTS ddl (id INTEGER PRIMARY KEY, name TEXT)")?)?
+        t_changed(db.exec("INSERT INTO ddl VALUES (1, 'Alice'), (2, 'Bob')")?)?
+        t_changed(db.exec("CREATE INDEX IF NOT EXISTS idx_name ON ddl (name)")?)?
+        t_changed(db.exec("CREATE INDEX IF NOT EXISTS idx_name ON ddl (name)")?)?
+        t_changed(db.exec("ALTER TABLE ddl RENAME COLUMN name TO full_name")?)?
+        let (_, by_name) = t_rows(db.exec("SELECT id FROM ddl WHERE full_name = 'Alice'")?)?
+        assert by_name.len() == 1 && t_is_int(by_name[0][0], 1)
+        let bad_old: bool = try {
+            let _ = db.exec("SELECT id FROM ddl WHERE name = 'Alice'")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad_old
+        let bad_dup: bool = try {
+            let _ = db.exec("ALTER TABLE ddl RENAME COLUMN full_name TO id")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad_dup
+
+        t_changed(db.exec("DROP INDEX IF EXISTS missing_idx")?)?
+        t_changed(db.exec("DROP TABLE IF EXISTS missing_table")?)?
+        t_changed(db.exec("DROP INDEX IF EXISTS idx_name")?)?
+        t_changed(db.exec("DROP TABLE IF EXISTS ddl")?)?
+        t_changed(db.exec("DROP TABLE IF EXISTS ddl")?)?
+    }
+}
+
+test "prepared placeholders in LIKE, LIMIT and OFFSET" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-bind-like-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")?)?
+        t_changed(db.exec("INSERT INTO items VALUES (1, 'Alpha'), (2, 'beta'), (3, 'ALPS'), (4, 'gamma'), (5, 'delta')")?)?
+
+        let p = prepare_sql("SELECT id FROM items WHERE name LIKE ? ORDER BY id LIMIT ? OFFSET ?")?
+        assert Prepared.param_count(p) == 3
+        let (_, rows) = t_rows(db.exec_prepared(p, [Value.Text("al%"), Value.Int(1), Value.Int(1)])?)?
+        assert rows.len() == 1 && t_is_int(rows[0][0], 3)
+        let (_, rows2) = t_rows(db.exec_prepared(p, [Value.Text("a%"), Value.Int(10), Value.Int(0)])?)?
+        assert rows2.len() == 2 && t_is_int(rows2[0][0], 1) && t_is_int(rows2[1][0], 3)
+        let (_, none) = t_rows(db.exec_prepared(p, [Value.Text("z%"), Value.Int(5), Value.Int(0)])?)?
+        assert none.len() == 0
+
+        let bad_pat: bool = try {
+            let _ = db.exec_prepared(p, [Value.Int(1), Value.Int(1), Value.Int(0)])?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad_pat
+        let bad_lim: bool = try {
+            let _ = db.exec_prepared(p, [Value.Text("a%"), Value.Text("1"), Value.Int(0)])?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad_lim
+        let neg_lim: bool = try {
+            let _ = db.exec_prepared(p, [Value.Text("a%"), Value.Int(-1), Value.Int(0)])?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert neg_lim
+
+        // Existing literal LIMIT/OFFSET behavior still works.
+        let (_, lit) = t_rows(db.exec("SELECT id FROM items ORDER BY id LIMIT 2 OFFSET 1")?)?
+        assert lit.len() == 2 && t_is_int(lit[0][0], 2) && t_is_int(lit[1][0], 3)
+        // Unbound placeholders in plain SQL are still rejected.
+        let unbound: bool = try {
+            let _ = db.exec("SELECT id FROM items LIMIT ?")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert unbound
+    }
+}

@@ -77,7 +77,7 @@ pub enum ExprNode {
     IsNull { col: str, not: bool }
     In { col: str, values: Vec<Value>, not: bool }
     Between { col: str, low: Value, high: Value, not: bool }
-    Like { col: str, pattern: str, not: bool }
+    Like { col: str, pattern: Value, not: bool }
     InSub { col: str, sub: Stmt, not: bool }
     Exists { sub: Stmt }
     And { left: u64, right: u64 }
@@ -112,16 +112,17 @@ pub struct JoinClause {
 }
 
 pub enum Stmt {
-    Create { table: str, cols: Vec<ColSpec> }
-    CreateIndex { name: str, table: str, cols: Vec<str>, unique: bool }
-    DropTable { table: str }
-    DropIndex { name: str }
+    Create { table: str, cols: Vec<ColSpec>, if_not_exists: bool }
+    CreateIndex { name: str, table: str, cols: Vec<str>, unique: bool, if_not_exists: bool }
+    DropTable { table: str, if_exists: bool }
+    DropIndex { name: str, if_exists: bool }
     AlterRename { table: str, new_name: str }
+    AlterRenameColumn { table: str, old_name: str, new_name: str }
     AlterAddColumn { table: str, col: str, kind: ColKind }
     Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Value>> }
     Update { table: str, sets: Vec<Assignment>, cond: Where }
     Delete { table: str, cond: Where }
-    Select { table: TableRef, joins: Vec<JoinClause>, cols: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64> }
+    Select { table: TableRef, joins: Vec<JoinClause>, cols: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value> }
     Vacuum
     Begin
     Commit
@@ -404,7 +405,16 @@ priv fn bind_expr(move node: ExprNode, params: Vec<Value>) -> ExprNode fails { E
         .IsNull { col, not } => ExprNode.IsNull { col, not },
         .In { col, values, not } => ExprNode.In { col, values: bind_values(values, params), not },
         .Between { col, low, high, not } => ExprNode.Between { col, low: bind_value(low, params), high: bind_value(high, params), not },
-        .Like { col, pattern, not } => ExprNode.Like { col, pattern, not },
+        .Like { col, pattern, not } => {
+            let pv = bind_value(pattern, params)
+            let ok = match pv {
+                .Text(_) => true,
+                .Null => true,
+                _ => false,
+            }
+            if !ok { fail Error.Sql { msg: "LIKE pattern must be text" } }
+            ExprNode.Like { col, pattern: pv, not }
+        },
         .InSub { col, sub, not } => ExprNode.InSub { col, sub: bind_stmt(sub, params)?, not },
         .Exists { sub } => ExprNode.Exists { sub: bind_stmt(sub, params)? },
         .And { left, right } => ExprNode.And { left, right },
@@ -422,11 +432,12 @@ priv fn bind_table_ref(move table: TableRef, params: Vec<Value>) -> TableRef fai
 
 priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
     match stmt {
-        .Create { table, cols } => Stmt.Create { table, cols },
-        .CreateIndex { name, table, cols, unique } => Stmt.CreateIndex { name, table, cols, unique },
-        .DropTable { table } => Stmt.DropTable { table },
-        .DropIndex { name } => Stmt.DropIndex { name },
+        .Create { table, cols, if_not_exists } => Stmt.Create { table, cols, if_not_exists },
+        .CreateIndex { name, table, cols, unique, if_not_exists } => Stmt.CreateIndex { name, table, cols, unique, if_not_exists },
+        .DropTable { table, if_exists } => Stmt.DropTable { table, if_exists },
+        .DropIndex { name, if_exists } => Stmt.DropIndex { name, if_exists },
         .AlterRename { table, new_name } => Stmt.AlterRename { table, new_name },
+        .AlterRenameColumn { table, old_name, new_name } => Stmt.AlterRenameColumn { table, old_name, new_name },
         .AlterAddColumn { table, col, kind } => Stmt.AlterAddColumn { table, col, kind },
         .Insert { table, cols, rows } => {
             let new_rows: Vec<Vec<Value>> = []
@@ -448,10 +459,12 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
                 let JoinClause { kind, table: jt, cond: jc } = j
                 new_joins.push(JoinClause { kind, table: bind_table_ref(jt.clone(), params)?, cond: bind_where(jc.clone(), params)? })
             }
+            let new_limit: Option<Value> = match limit { .Some(v) => .Some(bind_value(v, params)), .None => .None }
+            let new_offset: Option<Value> = match offset { .Some(v) => .Some(bind_value(v, params)), .None => .None }
             Stmt.Select {
                 table: new_table, joins: new_joins, cols, distinct,
                 cond: bind_where(cond, params)?, group_by, having: bind_where(having, params)?,
-                order_by, limit, offset,
+                order_by, limit: new_limit, offset: new_offset,
             }
         },
         .Vacuum => Stmt.Vacuum,
@@ -511,6 +524,25 @@ priv fn parse_col_kind(mut p: Parser) -> ColKind fails { Error } {
     }
 }
 
+priv fn parse_if_not_exists(mut p: Parser) -> bool fails { Error } {
+    if tok_is_word(p, "IF") {
+        p.pos += 1
+        expect_word(mut p, "NOT")?
+        expect_word(mut p, "EXISTS")?
+        return true
+    }
+    false
+}
+
+priv fn parse_if_exists(mut p: Parser) -> bool fails { Error } {
+    if tok_is_word(p, "IF") {
+        p.pos += 1
+        expect_word(mut p, "EXISTS")?
+        return true
+    }
+    false
+}
+
 priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "CREATE")?
     let unique_idx = false
@@ -520,6 +552,7 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
     }
     if tok_is_word(p, "INDEX") {
         p.pos += 1
+        let ine = parse_if_not_exists(mut p)?
         let name = take_name(mut p)?
         expect_word(mut p, "ON")?
         let table = take_name(mut p)?
@@ -535,10 +568,11 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
             }
         }
         expect_sym(mut p, ")")?
-        return Stmt.CreateIndex { name, table, cols, unique: unique_idx }
+        return Stmt.CreateIndex { name, table, cols, unique: unique_idx, if_not_exists: ine }
     }
     if unique_idx { fail Error.Sql { msg: "expected INDEX after UNIQUE" } }
     expect_word(mut p, "TABLE")?
+    let tine = parse_if_not_exists(mut p)?
     let table = take_name(mut p)?
     expect_sym(mut p, "(")?
     let cols: Vec<ColSpec> = []
@@ -574,20 +608,22 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
         }
     }
     expect_sym(mut p, ")")?
-    Stmt.Create { table, cols }
+    Stmt.Create { table, cols, if_not_exists: tine }
 }
 
 priv fn parse_drop(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "DROP")?
     if tok_is_word(p, "TABLE") {
         p.pos += 1
+        let ie = parse_if_exists(mut p)?
         let table = take_name(mut p)?
-        return Stmt.DropTable { table }
+        return Stmt.DropTable { table, if_exists: ie }
     }
     if tok_is_word(p, "INDEX") {
         p.pos += 1
+        let ie = parse_if_exists(mut p)?
         let name = take_name(mut p)?
-        return Stmt.DropIndex { name }
+        return Stmt.DropIndex { name, if_exists: ie }
     }
     fail Error.Sql { msg: "expected TABLE or INDEX after DROP" }
 }
@@ -598,9 +634,16 @@ priv fn parse_alter(mut p: Parser) -> Stmt fails { Error } {
     let table = take_name(mut p)?
     if tok_is_word(p, "RENAME") {
         p.pos += 1
+        if tok_is_word(p, "TO") {
+            p.pos += 1
+            let new_name = take_name(mut p)?
+            return Stmt.AlterRename { table, new_name }
+        }
+        if tok_is_word(p, "COLUMN") { p.pos += 1 }
+        let old_name = take_name(mut p)?
         expect_word(mut p, "TO")?
         let new_name = take_name(mut p)?
-        return Stmt.AlterRename { table, new_name }
+        return Stmt.AlterRenameColumn { table, old_name, new_name }
     }
     if tok_is_word(p, "ADD") {
         p.pos += 1
@@ -829,11 +872,13 @@ priv fn parse_primary_expr(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails
     if tok_is_word(p, "LIKE") {
         p.pos += 1
         let pat_val = parse_literal(mut p)?
-        let pattern: str = match pat_val {
-            .Text(t) => t,
-            _ => fail Error.Sql { msg: "LIKE pattern must be a text literal" },
+        let ok = match pat_val {
+            .Text(_) => true,
+            .Param(_) => true,
+            _ => false,
         }
-        return push_expr(mut nodes, ExprNode.Like { col, pattern, not: negated })
+        if !ok { fail Error.Sql { msg: "LIKE pattern must be a text literal or ?" } }
+        return push_expr(mut nodes, ExprNode.Like { col, pattern: pat_val, not: negated })
     }
     if negated { fail Error.Sql { msg: "expected IN, BETWEEN or LIKE after NOT" } }
     let op = parse_cmp_op(mut p)?
@@ -859,14 +904,20 @@ priv fn parse_where(mut p: Parser) -> Where fails { Error } {
     parse_clause_expr(mut p, "WHERE")?
 }
 
-priv fn parse_count(mut p: Parser) -> u64 fails { Error } {
+priv fn parse_limit_value(mut p: Parser) -> Value fails { Error } {
+    if tok_is_sym(p, "?") {
+        let idx = p.params
+        p.params += 1
+        p.pos += 1
+        return Value.Param(idx)
+    }
     if p.toks[p.pos].kind is .Number {
         let n = p.toks[p.pos].num
         if n < 0 { fail Error.Sql { msg: "LIMIT/OFFSET must be non-negative" } }
         p.pos += 1
-        return n.to_u64()
+        return Value.Int(n)
     }
-    fail Error.Sql { msg: "expected a non-negative integer" }
+    fail Error.Sql { msg: "expected a non-negative integer or parameter" }
 }
 
 priv fn parse_update(mut p: Parser) -> Stmt fails { Error } {
@@ -1042,14 +1093,14 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
             }
         }
     }
-    let limit: Option<u64> = .None
-    let offset: Option<u64> = .None
+    let limit: Option<Value> = .None
+    let offset: Option<Value> = .None
     if tok_is_word(p, "LIMIT") {
         p.pos += 1
-        limit = .Some(parse_count(mut p)?)
+        limit = .Some(parse_limit_value(mut p)?)
         if tok_is_word(p, "OFFSET") {
             p.pos += 1
-            offset = .Some(parse_count(mut p)?)
+            offset = .Some(parse_limit_value(mut p)?)
         }
     }
     Stmt.Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset }
