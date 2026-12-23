@@ -227,6 +227,22 @@ func sqliteRead(db *sql.DB, clientID int, rng *rand.Rand) error {
 	}
 }
 
+func retryDelay(clientID, attempt int) time.Duration {
+	// Deterministic exponential backoff + jitter (no RNG consumption, so both
+	// engines keep the same workload sequence). Breaks hot-key retry storms.
+	shift := attempt
+	if shift > 3 {
+		shift = 3
+	}
+	d := (500 * time.Microsecond) << shift
+	jitter := time.Duration((int64(clientID)*37+int64(attempt)*53)%500) * time.Microsecond
+	d += jitter
+	if d > 5*time.Millisecond {
+		d = 5 * time.Millisecond
+	}
+	return d
+}
+
 type runResult struct {
 	engine    string
 	requests  int64
@@ -408,7 +424,7 @@ func runSqlppEngine(cfg *config, dbPath string, seed seedData, endTime time.Time
 						}
 						if sqlpp.ErrorCode(err) == sqlpp.CodeConflict || sqlpp.ErrorCode(err) == sqlpp.CodeBusy || sqlpp.ErrorCode(err) == sqlpp.CodeStale {
 							cr.retries++
-							time.Sleep(500 * time.Microsecond)
+							time.Sleep(retryDelay(clientID, attempt))
 							continue
 						}
 						cr.failures++
@@ -606,7 +622,7 @@ func runSqliteEngine(cfg *config, dbPath string, seed seedData, _ time.Time) run
 						}
 						if sqliteIsBusy(err) {
 							cr.retries++
-							time.Sleep(500 * time.Microsecond)
+							time.Sleep(retryDelay(clientID, attempt))
 							continue
 						}
 						cr.failures++

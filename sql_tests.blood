@@ -3374,3 +3374,26 @@ test "Snapshot leaf merge combines disjoint inserts on one leaf and conflicts du
         assert rows3.len() == 2 && t_is_text(rows3[0][0], "updated") && t_is_text(rows3[1][0], "new")
     }
 }
+
+test "Snapshot leaf merge conflicts when both writers change the same key to the same value" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-leaf-same-value")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        defer Db.close(move db2)
+        t_changed(db1.exec("CREATE TABLE sv (id INTEGER PRIMARY KEY, bal INTEGER)")?)?
+        t_changed(db1.exec("INSERT INTO sv VALUES (1, 100), (2, 100)")?)?
+        match Db.checkpoint(mut db1)? { .Done { .. } => {}, .Busy => assert false }
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        t_changed(tx1.exec(db1, "UPDATE sv SET bal = 99 WHERE id = 1")?)?
+        t_changed(tx2.exec(db2, "UPDATE sv SET bal = 99 WHERE id = 1")?)?
+        let _ = t_committed(db1.commit_tx(move tx1)?)?
+        assert t_conflict(db2.commit_tx(move tx2)?)
+        let (_, rows) = t_rows(db1.exec("SELECT bal FROM sv WHERE id = 1")?)?
+        assert rows.len() == 1 && t_is_int(rows[0][0], 99)
+    }
+}

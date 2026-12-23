@@ -205,6 +205,10 @@ pub struct Engine {
     priv prof_wal_sync_ns: u64
     priv sync_mode: SyncMode
     priv wal_direct: bool
+    /// Cached snapshot-registry slot to try first (avoids scanning 6 KiB per tx).
+    priv snap_hint: u64
+    priv stat_merged_commits: u64
+    priv stat_conflict_commits: u64
 }
 
 // ---------------------------------------------------------------------------
@@ -727,33 +731,48 @@ priv fn pid_alive(pid: u32) -> bool needs { ShmLockSys } {
 priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     // Caller holds the shared main lock; all snap-registry mutations use that
     // same lock (removing a second flock acquisition from begin/commit).
-    let buf = std.bytes.Bytes.with_capacity(SNAP_FILE_SIZE)
-    let got = read_into_raw(e.snaps_raw, 0, SNAP_FILE_SIZE, mut buf)?
-    if got != SNAP_FILE_SIZE { fail Error.Corrupt }
     let pid = std.os.current_pid()
     let slot: u64 = 0
     let found = false
-    let i: u64 = 0
-    while i < SNAP_SLOTS {
-        let off = i * SNAP_SLOT_SIZE
-        if get_u32_le(buf.view_range(off, off + 4), 0) == 0 {
-            slot = i
+    // Fast path: reuse this engine's last slot if it is still free. This turns
+    // the common per-transaction scan of the 6 KiB registry into one 24-byte read.
+    let hint = e.snap_hint
+    if hint < SNAP_SLOTS {
+        let off = hint * SNAP_SLOT_SIZE
+        let one = std.bytes.Bytes.with_capacity(SNAP_SLOT_SIZE)
+        let got_one = read_into_raw(e.snaps_raw, off, SNAP_SLOT_SIZE, mut one)?
+        if got_one == SNAP_SLOT_SIZE && get_u32_le(one.view_range(0, 4), 0) == 0 {
+            slot = hint
             found = true
-            break
         }
-        let owner = get_u32_le(buf.view_range(off + 4, off + 8), 0)
-        if !pid_alive(owner) {
-            // Reclaim a slot left behind by a crashed process.
-            let zero = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
-            write_at_raw(e.snaps_raw, off, zero.view_of())?
-            shm_snap_epoch_clear_quiet(e, i)
-            slot = i
-            found = true
-            break
+    }
+    if !found {
+        let buf = std.bytes.Bytes.with_capacity(SNAP_FILE_SIZE)
+        let got = read_into_raw(e.snaps_raw, 0, SNAP_FILE_SIZE, mut buf)?
+        if got != SNAP_FILE_SIZE { fail Error.Corrupt }
+        let i: u64 = 0
+        while i < SNAP_SLOTS {
+            let off = i * SNAP_SLOT_SIZE
+            if get_u32_le(buf.view_range(off, off + 4), 0) == 0 {
+                slot = i
+                found = true
+                break
+            }
+            let owner = get_u32_le(buf.view_range(off + 4, off + 8), 0)
+            if !pid_alive(owner) {
+                // Reclaim a slot left behind by a crashed process.
+                let zero = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
+                write_at_raw(e.snaps_raw, off, zero.view_of())?
+                shm_snap_epoch_clear_quiet(e, i)
+                slot = i
+                found = true
+                break
+            }
+            i += 1
         }
-        i += 1
     }
     if !found { fail Error.Sql { msg: "too many active transactions across processes" } }
+    e.snap_hint = slot
     let token = e.next_handle
     e.next_handle += 1
     let slot_bytes = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
@@ -1572,6 +1591,9 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         prof_wal_sync_ns: 0,
         sync_mode: SyncMode.Full,
         wal_direct: shared,
+        snap_hint: SNAP_SLOTS,
+        stat_merged_commits: 0,
+        stat_conflict_commits: 0,
     }
     let setup: Result<(), Error> = try {
         if shared {
@@ -1761,6 +1783,8 @@ pub fn Engine.commit_profile(e: view Engine) -> CommitProfile {
 pub fn Engine.wal_bytes(e: view Engine) -> u64 { e.wal_end }
 pub fn Engine.epoch(e: view Engine) -> u64 { e.epoch }
 pub fn Engine.is_shared(e: view Engine) -> bool { e.shared }
+pub fn Engine.merged_commits(e: view Engine) -> u64 { e.stat_merged_commits }
+pub fn Engine.conflict_commits(e: view Engine) -> u64 { e.stat_conflict_commits }
 
 /// Whether an IO failure left this handle poisoned (reopen to recover).
 pub fn Engine.is_poisoned(e: view Engine) -> bool { e.poisoned }
@@ -2048,11 +2072,14 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
             // A commit that also rewrote catalog page 0 (VACUUM, splits/merges,
             // freelist or DDL changes) is structural: do not merge leaf values.
             if latest_tx(e, p) == latest_tx(e, 0) { return .Conflict }
-            let base_opt: Option<Vec<u8>> = try {
-                .Some(Engine.read_page(e, baseline, p)?)
-            } catch {
-                Error.NotFound => .None,
-                err => fail err,
+            let base_opt: Option<Vec<u8>> = match tx.cache.get_cloned(p) {
+                .Some(cached) => .Some(cached),
+                .None => try {
+                    .Some(Engine.read_page(e, baseline, p)?)
+                } catch {
+                    Error.NotFound => .None,
+                    err => fail err,
+                },
             }
             let bv = match base_opt {
                 .Some(v) => v,
@@ -2168,7 +2195,11 @@ priv fn flush_pending_wal_sync(mut e: Engine) needs { std.sys.Fs, ShmLockSys } f
 
 priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64, force_wal_pages: bool) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
-    if resolved is .Conflict { return .Conflict }
+    if resolved is .Conflict {
+        e.stat_conflict_commits += 1
+        return .Conflict
+    }
+    if resolved is .Merged { e.stat_merged_commits += 1 }
     let final_crcs: Vec<u32> = []
     let use_wal_pages = force_wal_pages || (resolved is .Merged && dirty_pages.len() > 0)
     if use_wal_pages {
@@ -2252,7 +2283,11 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
 /// publishes the new versions. Caller holds the commit lock when shared.
 priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
-    if resolved is .Conflict { return .Conflict }
+    if resolved is .Conflict {
+        e.stat_conflict_commits += 1
+        return .Conflict
+    }
+    if resolved is .Merged { e.stat_merged_commits += 1 }
     let dirty_pages: Vec<u64> = tx.dirty.keys()
     let txid: u64 = e.last_txid + 1
     let new_pages: u64 = match tx.trim_pages {

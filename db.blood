@@ -151,6 +151,8 @@ pub fn Db.stats_text(db: Db) -> str {
     out.push("wal_direct=${Engine.wal_direct(db.engine)}\n")
     out.push("shared=${Engine.is_shared(db.engine)}\n")
     out.push("poisoned=${Engine.is_poisoned(db.engine)}\n")
+    out.push("merged_commits=${Engine.merged_commits(db.engine)}\n")
+    out.push("conflict_commits=${Engine.conflict_commits(db.engine)}\n")
     out
 }
 

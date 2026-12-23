@@ -197,6 +197,9 @@ class Database {
     this._api = loadAddon();
     this._closed = false;
     this._stmts = new Set();
+    this._stmtCache = new Map();
+    this._stmtCacheCount = 0;
+    this._stmtCacheMax = 64;
     const shared = options.shared !== false;
     const flags = shared ? OPEN_SHARED : OPEN_EXCLUSIVE;
     const [rc, handle] = this._api.open(filename, flags);
@@ -227,8 +230,37 @@ class Database {
     if (rc !== SQLPP_OK) this._throw(rc);
     return { changes: this._api.changes(this._handle) };
   }
+  _acquire(sql) {
+    const pool = this._stmtCache.get(sql);
+    if (pool && pool.length > 0) {
+      this._stmtCacheCount--;
+      return pool.pop();
+    }
+    return this.prepare(sql);
+  }
+  _release(st, ok) {
+    if (st._closed) return;
+    if (!ok || this._closed || this._stmtCacheCount >= this._stmtCacheMax) {
+      st.finalize();
+      return;
+    }
+    try {
+      st.reset();
+    } catch (_) {
+      st.finalize();
+      return;
+    }
+    let pool = this._stmtCache.get(st.sql);
+    if (!pool) {
+      pool = [];
+      this._stmtCache.set(st.sql, pool);
+    }
+    pool.push(st);
+    this._stmtCacheCount++;
+  }
   run(sql, params = []) {
-    const st = this.prepare(sql);
+    const st = this._acquire(sql);
+    let ok = false;
     try {
       st.bindAll(params);
       const rc = st.step();
@@ -236,13 +268,16 @@ class Database {
         // Drain rows if the statement returned rows; expose changes=0.
         while (st.step() === SQLPP_ROW) {}
       }
-      return { changes: this._api.changes(this._handle) };
+      const out = { changes: this._api.changes(this._handle) };
+      ok = true;
+      return out;
     } finally {
-      st.finalize();
+      this._release(st, ok);
     }
   }
   query(sql, params = []) {
-    const st = this.prepare(sql);
+    const st = this._acquire(sql);
+    let ok = false;
     try {
       st.bindAll(params);
       const columns = [];
@@ -264,9 +299,11 @@ class Database {
           rows.push(st.row());
         }
       }
-      return { columns, rows };
+      const out = { columns, rows };
+      ok = true;
+      return out;
     } finally {
-      st.finalize();
+      this._release(st, ok);
     }
   }
   all(sql, params = []) {
@@ -345,6 +382,8 @@ class Database {
       try { st.finalize(); } catch (_) {}
     }
     this._stmts.clear();
+    this._stmtCache.clear();
+    this._stmtCacheCount = 0;
     this._closed = true;
     this._api.close(this._handle);
   }

@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+import weakref
 from typing import Any, Iterable, Optional, Sequence
 
 apilevel = "2.0"
@@ -231,7 +232,11 @@ class Connection:
             raise _exception_for(rc, f"cannot open database {database!r}")
         self._conn = int(conn.value)
         self._closed = False
-        self._cursors: list[Cursor] = []
+        self._closing = False
+        self._cursors: weakref.WeakSet[Cursor] = weakref.WeakSet()
+        self._stmt_cache: dict[str, list[int]] = {}
+        self._stmt_cache_count = 0
+        self._stmt_cache_max = 64
         if lane_quota is not None:
             self.set_lane_quota(lane_quota)
 
@@ -256,11 +261,42 @@ class Connection:
         except Exception:
             return ""
 
+    def _acquire_stmt(self, sql: str) -> int:
+        """Return a prepared handle for sql, reusing a released cached handle."""
+        self._check_open()
+        pool = self._stmt_cache.get(sql)
+        if pool:
+            self._stmt_cache_count -= 1
+            return pool.pop()
+        sql_b = sql.encode("utf-8")
+        stmt = ctypes.c_uint64(0)
+        rc = self._lib.sqlpp_prepare(self._conn, sql_b, len(sql_b), ctypes.byref(stmt))
+        if rc != SQLPP_OK:
+            self._raise_conn(rc)
+        return int(stmt.value)
+
+    def _release_stmt(self, sql: str, stmt: int) -> None:
+        if stmt == 0:
+            return
+        if self._closing or self._stmt_cache_count >= self._stmt_cache_max:
+            rc = self._lib.sqlpp_stmt_close(stmt)
+            if rc not in (SQLPP_OK, SQLPP_MISUSE):
+                self._raise_conn(rc)
+            return
+        rc = self._lib.sqlpp_reset(stmt)
+        if rc != SQLPP_OK:
+            rc2 = self._lib.sqlpp_stmt_close(stmt)
+            if rc2 not in (SQLPP_OK, SQLPP_MISUSE):
+                self._raise_conn(rc2)
+            return
+        self._stmt_cache.setdefault(sql, []).append(stmt)
+        self._stmt_cache_count += 1
+
     def cursor(self) -> "Cursor":
         with self._lock:
             self._check_open()
             cur = Cursor(self)
-            self._cursors.append(cur)
+            self._cursors.add(cur)
             return cur
 
     def execute(self, sql: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
@@ -276,7 +312,7 @@ class Connection:
             self._check_open()
             cur = Cursor(self)
             cur._exec_script(sql_script)
-            self._cursors.append(cur)
+            self._cursors.add(cur)
             return cur
 
     @property
@@ -362,12 +398,21 @@ class Connection:
         with self._lock:
             if self._closed:
                 return
+            self._closing = True
             for cur in list(self._cursors):
                 try:
                     cur.close()
                 except Exception:
                     pass
             self._cursors.clear()
+            for pool in self._stmt_cache.values():
+                for stmt in pool:
+                    try:
+                        self._lib.sqlpp_stmt_close(stmt)
+                    except Exception:
+                        pass
+            self._stmt_cache.clear()
+            self._stmt_cache_count = 0
             rc = self._lib.sqlpp_close(self._conn)
             self._closed = True
             if rc != SQLPP_OK:
@@ -392,6 +437,7 @@ class Cursor:
         self.connection = connection
         self._lib = connection._lib
         self._stmt = 0
+        self._stmt_sql: Optional[str] = None
         self._closed = False
         self._description: Optional[tuple] = None
         self._rowcount = -1
@@ -420,10 +466,17 @@ class Cursor:
 
     def _close_stmt(self) -> None:
         if self._stmt:
-            rc = self._lib.sqlpp_stmt_close(self._stmt)
+            handle = self._stmt
+            sql = self._stmt_sql
             self._stmt = 0
-            if rc not in (SQLPP_OK, SQLPP_MISUSE):
-                self.connection._raise_conn(rc)
+            self._stmt_sql = None
+            if sql is not None:
+                with self.connection._lock:
+                    self.connection._release_stmt(sql, handle)
+            else:
+                rc = self._lib.sqlpp_stmt_close(handle)
+                if rc not in (SQLPP_OK, SQLPP_MISUSE):
+                    self.connection._raise_conn(rc)
 
     def _current_column_name(self, col: int) -> str:
         return _read_text(self._lib.sqlpp_column_name, self._stmt, col)
@@ -513,12 +566,8 @@ class Cursor:
             self._column_count = 0
             if not isinstance(sql, str):
                 raise ProgrammingError("SQL must be a string")
-            sql_b = sql.encode("utf-8")
-            stmt = ctypes.c_uint64(0)
-            rc = self._lib.sqlpp_prepare(self.connection._conn, sql_b, len(sql_b), ctypes.byref(stmt))
-            if rc != SQLPP_OK:
-                self.connection._raise_conn(rc)
-            self._stmt = int(stmt.value)
+            self._stmt = self.connection._acquire_stmt(sql)
+            self._stmt_sql = sql
             try:
                 self._bind_params(parameters or ())
                 self._status = self._lib.sqlpp_step(self._stmt)
@@ -542,12 +591,8 @@ class Cursor:
             self._rowcount = -1
             if not isinstance(sql, str):
                 raise ProgrammingError("SQL must be a string")
-            sql_b = sql.encode("utf-8")
-            stmt = ctypes.c_uint64(0)
-            rc = self._lib.sqlpp_prepare(self.connection._conn, sql_b, len(sql_b), ctypes.byref(stmt))
-            if rc != SQLPP_OK:
-                self.connection._raise_conn(rc)
-            self._stmt = int(stmt.value)
+            self._stmt = self.connection._acquire_stmt(sql)
+            self._stmt_sql = sql
             total = 0
             expected = int(self._lib.sqlpp_bind_count(self._stmt))
             try:
@@ -628,8 +673,8 @@ class Cursor:
             self._closed = True
             self._description = None
             try:
-                self.connection._cursors.remove(self)
-            except ValueError:
+                self.connection._cursors.discard(self)
+            except Exception:
                 pass
 
     def __del__(self) -> None:

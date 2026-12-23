@@ -446,36 +446,16 @@ pub fn btree_free_page(e: view Engine, mut tx: WriteTx, page_id: u64) needs { st
 /// inline-only leaves with identical keys in identical order and no changed key
 /// overlaps a key already changed in `latest` (row-level disjoint updates).
 /// Returns the merged page bytes, or `None` when a page-level conflict remains.
-priv fn leaf_find_entry(entries: Vec<StoredEntry>, key: u64) -> Option<StoredEntry> {
-    let i: u64 = 0
-    while i < entries.len() {
-        if entries[i].key == key { return .Some(entries[i].clone()) }
-        if entries[i].key > key { return .None }
-        i += 1
-    }
-    .None
-}
-
 priv fn stored_entry_same(a: StoredEntry, b: StoredEntry) -> bool {
     if a.raw_len != b.raw_len { return false }
     if a.bytes.len() != b.bytes.len() { return false }
     a.bytes == b.bytes
 }
 
-priv fn stored_has_key(entries: Vec<StoredEntry>, key: u64) -> bool {
-    let i: u64 = 0
-    while i < entries.len() {
-        if entries[i].key == key { return true }
-        if entries[i].key > key { return false }
-        i += 1
-    }
-    false
-}
-
 /// Three-way merges a B+tree leaf page: disjoint inline value updates and
 /// concurrent additions of new keys (e.g. appends to the rightmost leaf or new
 /// index buckets) are combined as long as neither writer deleted a base key or
-/// modified the same key differently.
+/// modified the same key differently. Linear three-way walk over sorted leaves.
 pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
     let bp = std.bytes.Bytes.from_vec(move base)
     let dp = std.bytes.Bytes.from_vec(move dirty)
@@ -502,58 +482,59 @@ pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move lat
         li += 1
     }
     let merged: Vec<StoredEntry> = []
-    // 1. Every base key must survive in both children; merge value changes.
-    let i: u64 = 0
-    while i < bentries.len() {
-        let be = bentries[i].clone()
-        let dopt = leaf_find_entry(dentries, be.key)
-        let lopt = leaf_find_entry(lentries, be.key)
-        let de = match dopt { .Some(e) => e, .None => return .None }
-        let le = match lopt { .Some(e) => e, .None => return .None }
-        let d_same = stored_entry_same(be, de)
-        let l_same = stored_entry_same(be, le)
-        if d_same && l_same {
-            merged.push(be)
-        } else if !d_same && l_same {
-            merged.push(de)
-        } else if d_same && !l_same {
-            merged.push(le)
-        } else if stored_entry_same(de, le) {
-            merged.push(de)
+    let ib: u64 = 0
+    let id: u64 = 0
+    let il: u64 = 0
+    while ib < bentries.len() || id < dentries.len() || il < lentries.len() {
+        let have_b = ib < bentries.len()
+        let have_d = id < dentries.len()
+        let have_l = il < lentries.len()
+        let kb: u64 = if have_b { bentries[ib].key } else { 0u64 }
+        let kd: u64 = if have_d { dentries[id].key } else { 0u64 }
+        let kl: u64 = if have_l { lentries[il].key } else { 0u64 }
+        let key: u64 = if have_b && (!have_d || kb <= kd) && (!have_l || kb <= kl) {
+            kb
+        } else if have_d && (!have_l || kd <= kl) {
+            kd
         } else {
-            return .None
+            kl
         }
-        i += 1
-    }
-    // 2. Add new dirty keys not present in base.
-    let dadd: u64 = 0
-    while dadd < dentries.len() {
-        let de = dentries[dadd].clone()
-        if !stored_has_key(bentries, de.key) {
-            let lopt = leaf_find_entry(lentries, de.key)
-            match lopt {
-                .Some(_) => return .None,
-                .None => merged.push(de),
+        let at_b = have_b && kb == key
+        let at_d = have_d && kd == key
+        let at_l = have_l && kl == key
+        if at_b {
+            if !at_d || !at_l { return .None }
+            let be = bentries[ib].clone()
+            let de = dentries[id].clone()
+            let le = lentries[il].clone()
+            let d_same = stored_entry_same(be, de)
+            let l_same = stored_entry_same(be, le)
+            if d_same && l_same {
+                merged.push(be)
+            } else if !d_same && l_same {
+                merged.push(de)
+            } else if d_same && !l_same {
+                merged.push(le)
+            } else {
+                // Both writers changed the same base key: always conflict, even
+                // if they happen to compute the same new bytes (e.g. two
+                // transfers reading the same balance). Accepting it would drop
+                // one update (lost update / duplicated credit).
+                return .None
             }
+            ib += 1
+            id += 1
+            il += 1
+        } else if at_d && at_l {
+            // Both sides added the same new key; keep the duplicate conflict.
+            return .None
+        } else if at_d {
+            merged.push(dentries[id].clone())
+            id += 1
+        } else {
+            merged.push(lentries[il].clone())
+            il += 1
         }
-        dadd += 1
-    }
-    // 3. Add new latest keys not present in base or dirty.
-    let ladd: u64 = 0
-    while ladd < lentries.len() {
-        let le = lentries[ladd].clone()
-        if !stored_has_key(bentries, le.key) && !stored_has_key(dentries, le.key) {
-            merged.push(le)
-        }
-        ladd += 1
-    }
-    merged.sort_by(|a: StoredEntry, b: StoredEntry| -> std.Ordering {
-        if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
-    })
-    let k: u64 = 1
-    while k < merged.len() {
-        if merged[k].key == merged[k - 1].key { return .None }
-        k += 1
     }
     if stored_leaf_size(merged) > PAGE_SIZE { return .None }
     let out = encode_leaf_stored(merged)?
