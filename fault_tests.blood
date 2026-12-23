@@ -1,0 +1,358 @@
+/// Fault-injection tests over std.sim.SimFs: EIO/ENOSPC/short-write faults during
+/// commit and checkpoint must poison the engine and recover atomically after a
+/// crash; directory fsync keeps fresh database files durable.
+namespace sqlpp
+
+priv fn ft_page(tag: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    b.set(0, tag)
+    b.set(PAGE_SIZE - 1, tag)
+    b.into_vec()
+}
+
+test "SimFs crash seeds: directory fsync keeps fresh DB files and committed WAL durable" {
+    let p1 = ft_page(61)
+    let seed: u64 = 0
+    while seed < 16 {
+        let ok = provide { std.sim.SimDisk } {
+            let wrote = provide { std.sys.SimFs } {
+                try {
+                    let e = Engine.open("/durable.db")?
+                    let tx = e.begin_write(.Snapshot)?
+                    tx.write(1, p1.view_of())?
+                    match e.commit(move tx)? {
+                        .Committed { .. } => {},
+                        .Conflict => fail Error.Sql { msg: "unexpected conflict" },
+                    }
+                    Engine.close(move e)
+                    true
+                } catch { err => fail err }
+            }
+            std.sim.Disk.crash(seed)
+            let recovered = provide { std.sys.SimFs } {
+                try {
+                    let e2 = Engine.open("/durable.db")?
+                    let r = e2.begin_read()?
+                    let got = r.read(e2, 1)?
+                    e2.end_read(move r)
+                    let good = got == p1
+                    Engine.close(move e2)
+                    good
+                } catch { err => fail err }
+            }
+            wrote && recovered
+        };
+        assert ok
+        seed += 1
+    }
+}
+
+test "SimFs EIO during commit: poisoned engine and atomic recovery across eio_at sweep" {
+    let p1a = ft_page(11)
+    let p2a = ft_page(12)
+    let p1b = ft_page(21)
+    let p2b = ft_page(22)
+    let failures: u64 = 0
+    let k: u64 = 1
+    while k <= 24 {
+        let hit = provide { std.sim.SimDisk } {
+            let faulted = provide { std.sys.SimFs } {
+                try {
+                    let e = Engine.open("/fault-commit.db")?
+                    let t1 = e.begin_write(.Snapshot)?
+                    t1.write(1, p1a.view_of())?
+                    t1.write(2, p2a.view_of())?
+                    match e.commit(move t1)? {
+                        .Committed { txid } => assert txid == 1,
+                        .Conflict => assert false,
+                    }
+                    let t2 = e.begin_write(.Snapshot)?
+                    t2.write(1, p1b.view_of())?
+                    t2.write(2, p2b.view_of())?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: k, space: 0, drop_dirty_on_sync_eio: true })
+                    let res: Result<CommitOutcome, Error> = try {
+                        .Ok(e.commit(move t2)?)
+                    } catch { err => .Err(err) }
+                    match res {
+                        .Ok(outcome) => {
+                            match outcome {
+                                .Committed { txid } => assert txid == 2,
+                                .Conflict => assert false,
+                            }
+                            let r = e.begin_read()?
+                            assert r.read(e, 1)? == p1b
+                            assert r.read(e, 2)? == p2b
+                            e.end_read(move r)
+                            assert !e.is_poisoned()
+                            Engine.close(move e)
+                            false
+                        },
+                        .Err(err) => {
+                            match err {
+                                Error.Io => {},
+                                _ => fail Error.Sql { msg: "expected Error.Io from commit fault" },
+                            }
+                            assert e.is_poisoned()
+                            let pr: bool = try {
+                                let _ = e.begin_read()?
+                                false
+                            } catch { Error.Io => true, err => fail err }
+                            assert pr
+                            let pw: bool = try {
+                                let _ = e.begin_write(.Snapshot)?
+                                false
+                            } catch { Error.Io => true, err => fail err }
+                            assert pw
+                            let pc: bool = try {
+                                let _ = e.checkpoint()?
+                                false
+                            } catch { Error.Io => true, err => fail err }
+                            assert pc
+                            Engine.close(move e)
+                            true
+                        },
+                    }
+                } catch { err => fail err }
+            };
+            if faulted {
+                std.sim.Disk.crash(k % 16)
+                let recovered = provide { std.sys.SimFs } {
+                    try {
+                        let e2 = Engine.open("/fault-commit.db")?
+                        let r = e2.begin_read()?
+                        let g1 = r.read(e2, 1)?
+                        let g2 = r.read(e2, 2)?
+                        e2.end_read(move r)
+                        let txid = e2.latest_txid()
+                        let good = (txid == 1 && g1 == p1a && g2 == p2a)
+                            || (txid == 2 && g1 == p1b && g2 == p2b)
+                        Engine.close(move e2)
+                        good
+                    } catch { err => fail err }
+                }
+                assert recovered
+            }
+            faulted
+        };
+        if hit { failures += 1 }
+        k += 1
+    }
+    assert failures >= 2
+}
+
+test "SimFs EIO during checkpoint: poisoned engine and recovery keeps committed state" {
+    let p1a = ft_page(31)
+    let p2a = ft_page(32)
+    let p1b = ft_page(41)
+    let p2b = ft_page(42)
+    let failures: u64 = 0
+    let k: u64 = 1
+    while k <= 24 {
+        let hit = provide { std.sim.SimDisk } {
+            let faulted = provide { std.sys.SimFs } {
+                try {
+                    let e = Engine.open("/fault-ckpt.db")?
+                    let t1 = e.begin_write(.Snapshot)?
+                    t1.write(1, p1a.view_of())?
+                    t1.write(2, p2a.view_of())?
+                    match e.commit(move t1)? {
+                        .Committed { txid } => assert txid == 1,
+                        .Conflict => assert false,
+                    }
+                    let t2 = e.begin_write(.Snapshot)?
+                    t2.write(1, p1b.view_of())?
+                    t2.write(2, p2b.view_of())?
+                    match e.commit(move t2)? {
+                        .Committed { txid } => assert txid == 2,
+                        .Conflict => assert false,
+                    }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: k, space: 0, drop_dirty_on_sync_eio: true })
+                    let res: Result<CheckpointOutcome, Error> = try {
+                        .Ok(e.checkpoint()?)
+                    } catch { err => .Err(err) }
+                    match res {
+                        .Ok(outcome) => {
+                            match outcome {
+                                .Done { pages, .. } => assert pages == 3,
+                                .Busy => assert false,
+                            }
+                            assert !e.is_poisoned()
+                            Engine.close(move e)
+                            false
+                        },
+                        .Err(err) => {
+                            match err {
+                                Error.Io => {},
+                                _ => fail Error.Sql { msg: "expected Error.Io from checkpoint fault" },
+                            }
+                            assert e.is_poisoned()
+                            let pr: bool = try {
+                                let _ = e.begin_read()?
+                                false
+                            } catch { Error.Io => true, err => fail err }
+                            assert pr
+                            let pc: bool = try {
+                                let _ = e.checkpoint()?
+                                false
+                            } catch { Error.Io => true, err => fail err }
+                            assert pc
+                            Engine.close(move e)
+                            true
+                        },
+                    }
+                } catch { err => fail err }
+            };
+            if faulted {
+                std.sim.Disk.crash(k % 16)
+                let recovered = provide { std.sys.SimFs } {
+                    try {
+                        let e2 = Engine.open("/fault-ckpt.db")?
+                        assert e2.latest_txid() == 2
+                        let r = e2.begin_read()?
+                        let g1 = r.read(e2, 1)?
+                        let g2 = r.read(e2, 2)?
+                        e2.end_read(move r)
+                        let good = g1 == p1b && g2 == p2b
+                        Engine.close(move e2)
+                        good
+                    } catch { err => fail err }
+                }
+                assert recovered
+            }
+            faulted
+        };
+        if hit { failures += 1 }
+        k += 1
+    }
+    assert failures >= 4
+}
+
+test "SimFs ENOSPC and short writes during commit poison the engine" {
+    // ENOSPC: cap the disk just above the baseline WAL so committing the next
+    // transaction's page frames cannot fit.
+    let p1a = ft_page(51)
+    let p2a = ft_page(52)
+    let p1b = ft_page(71)
+    let p2b = ft_page(72)
+    let space_hit = provide { std.sim.SimDisk } {
+        let faulted = provide { std.sys.SimFs } {
+            try {
+                let e = Engine.open("/fault-space.db")?
+                let t1 = e.begin_write(.Snapshot)?
+                t1.write(1, p1a.view_of())?
+                t1.write(2, p2a.view_of())?
+                match e.commit(move t1)? {
+                    .Committed { txid } => assert txid == 1,
+                    .Conflict => assert false,
+                }
+                let wal_len = std.sys.Fs.stat("/fault-space.db-wal")?.len
+                let t2 = e.begin_write(.Snapshot)?
+                t2.write(1, p1b.view_of())?
+                t2.write(2, p2b.view_of())?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: wal_len + 100 })
+                let res: Result<CommitOutcome, Error> = try {
+                    .Ok(e.commit(move t2)?)
+                } catch { err => .Err(err) }
+                match res {
+                    .Err(err) => {
+                        match err {
+                            Error.Io => {},
+                            _ => fail Error.Sql { msg: "expected Error.Io from ENOSPC" },
+                        }
+                        assert e.is_poisoned()
+                        Engine.close(move e)
+                        true
+                    },
+                    .Ok(_) => fail Error.Sql { msg: "ENOSPC commit unexpectedly succeeded" },
+                }
+            } catch { err => fail err }
+        };
+        if faulted {
+            std.sim.Disk.crash(3)
+            let recovered = provide { std.sys.SimFs } {
+                try {
+                    let e2 = Engine.open("/fault-space.db")?
+                    let r = e2.begin_read()?
+                    let g1 = r.read(e2, 1)?
+                    let g2 = r.read(e2, 2)?
+                    e2.end_read(move r)
+                    let good = e2.latest_txid() == 1 && g1 == p1a && g2 == p2a
+                    Engine.close(move e2)
+                    good
+                } catch { err => fail err }
+            }
+            assert recovered
+        }
+        faulted
+    };
+    assert space_hit
+
+    // Short write at a swept write index: the half-applied WAL append must fail
+    // Error.Io, poison the handle, and recover to a consistent baseline/new state.
+    let short_failures: u64 = 0
+    let k: u64 = 1
+    while k <= 12 {
+        let hit = provide { std.sim.SimDisk } {
+            let faulted = provide { std.sys.SimFs } {
+                try {
+                    let e = Engine.open("/fault-short.db")?
+                    let t1 = e.begin_write(.Snapshot)?
+                    t1.write(1, p1a.view_of())?
+                    t1.write(2, p2a.view_of())?
+                    match e.commit(move t1)? {
+                        .Committed { txid } => assert txid == 1,
+                        .Conflict => assert false,
+                    }
+                    let t2 = e.begin_write(.Snapshot)?
+                    t2.write(1, p1b.view_of())?
+                    t2.write(2, p2b.view_of())?
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: k })
+                    let res: Result<CommitOutcome, Error> = try {
+                        .Ok(e.commit(move t2)?)
+                    } catch { err => .Err(err) }
+                    match res {
+                        .Ok(outcome) => {
+                            match outcome {
+                                .Committed { txid } => assert txid == 2,
+                                .Conflict => assert false,
+                            }
+                            Engine.close(move e)
+                            false
+                        },
+                        .Err(err) => {
+                            match err {
+                                Error.Io => {},
+                                _ => fail Error.Sql { msg: "expected Error.Io from short write" },
+                            }
+                            assert e.is_poisoned()
+                            Engine.close(move e)
+                            true
+                        },
+                    }
+                } catch { err => fail err }
+            };
+            if faulted {
+                std.sim.Disk.crash(k)
+                let recovered = provide { std.sys.SimFs } {
+                    try {
+                        let e2 = Engine.open("/fault-short.db")?
+                        let r = e2.begin_read()?
+                        let g1 = r.read(e2, 1)?
+                        let g2 = r.read(e2, 2)?
+                        e2.end_read(move r)
+                        let txid = e2.latest_txid()
+                        let good = (txid == 1 && g1 == p1a && g2 == p2a)
+                            || (txid == 2 && g1 == p1b && g2 == p2b)
+                        Engine.close(move e2)
+                        good
+                    } catch { err => fail err }
+                }
+                assert recovered
+            }
+            faulted
+        };
+        if hit { short_failures += 1 }
+        k += 1
+    }
+    assert short_failures >= 1
+}

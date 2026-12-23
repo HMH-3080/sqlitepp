@@ -87,6 +87,9 @@ pub struct Engine {
     priv active: Map<u64, u64>
     priv next_handle: u64
     priv wal_end: u64
+    /// Set when an IO failure leaves on-disk vs in-memory state ambiguous;
+    /// all further state touches fail `Error.Io` until reopen.
+    priv poisoned: bool
 }
 
 // ---------------------------------------------------------------------------
@@ -122,9 +125,10 @@ priv fn read_exact_raw(raw: i32, at: u64, len: u64) -> Vec<u8> needs { std.sys.F
 priv fn write_at_raw(raw: i32, at: u64, data: [u8]) needs { std.sys.Fs } fails { Error } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
-    let _ = try {
+    let wrote: u64 = try {
         std.sys.Fs.write_at(fd, at, data)?
     } catch { std.sys.IoError { .. } => fail Error.Io }
+    if wrote != data.len() { fail Error.Io }
 }
 
 priv fn truncate_raw(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } {
@@ -137,6 +141,15 @@ priv fn sync_raw(raw: i32) needs { std.sys.Fs } fails { Error } {
     let fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move fd) }
     try { std.sys.Fs.sync(fd, .Stable)? } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+/// Makes newly created database/WAL/sidecar file names durable by syncing their
+/// parent directory (best-effort for non-Linux? uses the Fs directory sync op).
+priv fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    let dir: str = std.path.parent(path) ?? "."
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
 }
 
 /// Blocks until the whole-file advisory lock `how` is taken on `raw`.
@@ -563,6 +576,7 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs } fail
         active: Map.new(),
         next_handle: 1,
         wal_end: WAL_HEADER_SIZE,
+        poisoned: false,
     }
     let setup: Result<(), Error> = try {
         if shared {
@@ -573,7 +587,21 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs } fail
         .Ok(())
     } catch { err => .Err(err) }
     match setup {
-        .Ok(_) => e,
+        .Ok(_) => {
+            // Ensure the db/WAL/sidecar directory entries are durable before
+            // returning the handle.
+            let synced: Result<(), Error> = try {
+                sync_parent_dir(path)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            match synced {
+                .Ok(_) => e,
+                .Err(err) => {
+                    close_raw(move e)
+                    fail err
+                },
+            }
+        },
         .Err(err) => {
             close_raw(move e)
             fail err
@@ -615,16 +643,30 @@ pub fn Engine.base_txid(e: view Engine) -> u64 { e.base_txid }
 /// The latest committed page count.
 pub fn Engine.committed_pages(e: view Engine) -> u64 { e.page_count }
 
+/// Whether an IO failure left this handle poisoned (reopen to recover).
+pub fn Engine.is_poisoned(e: view Engine) -> bool { e.poisoned }
+
 /// The page count visible at `snapshot`.
 pub fn Engine.snapshot_pages(e: view Engine, snapshot: u64) -> u64 { pages_at(e, snapshot) }
 
 /// Pins a read snapshot. Release it with `Engine.end_read` so checkpoints can
 /// advance past it. Shared engines refresh the index from the WAL first.
 pub fn Engine.begin_read(mut e: Engine) -> ReadTx needs { std.sys.Fs } fails { Error } {
+    if e.poisoned { fail Error.Io }
     if e.shared {
         lock_raw(e.lock_raw, .Exclusive)?
         defer { let _ = unlock_quiet_raw(e.lock_raw) }
-        refresh_locked(mut e)?
+        let refresh_err: Option<Error> = try {
+            refresh_locked(mut e)?
+            .None
+        } catch { err => .Some(err) }
+        match refresh_err {
+            .Some(err) => {
+                e.poisoned = true
+                fail err
+            },
+            .None => {},
+        }
         let (slot, token) = snap_register(mut e, e.last_txid)?
         return ReadTx { snapshot: e.last_txid, handle: 0, snap_slot: slot, snap_token: token }
     }
@@ -645,6 +687,7 @@ pub fn Engine.end_read(mut e: Engine, move r: ReadTx) needs { std.sys.Fs } {
 
 /// Reads the full page visible to `snapshot`.
 pub fn Engine.read_page(e: view Engine, snapshot: u64, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if e.poisoned { fail Error.Io }
     if snapshot < e.base_txid { fail Error.StaleSnapshot }
     if page >= pages_at(e, snapshot) { fail Error.NotFound }
     if visible_version(e, snapshot, page) is .Some(v) {
@@ -663,10 +706,21 @@ pub fn ReadTx.read(r: ReadTx, e: view Engine, page: u64) -> Vec<u8> needs { std.
 
 /// Starts an optimistic write transaction at the current committed snapshot.
 pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std.sys.Fs } fails { Error } {
+    if e.poisoned { fail Error.Io }
     if e.shared {
         lock_raw(e.lock_raw, .Exclusive)?
         defer { let _ = unlock_quiet_raw(e.lock_raw) }
-        refresh_locked(mut e)?
+        let refresh_err: Option<Error> = try {
+            refresh_locked(mut e)?
+            .None
+        } catch { err => .Some(err) }
+        match refresh_err {
+            .Some(err) => {
+                e.poisoned = true
+                fail err
+            },
+            .None => {},
+        }
         let (slot, token) = snap_register(mut e, e.last_txid)?
         return WriteTx {
             snapshot: e.last_txid,
@@ -804,6 +858,7 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
     match publish {
         .Some(err) => {
             let _ = rollback_tail_raw(e.wal_raw, start)
+            e.poisoned = true
             fail err
         },
         .None => {},
@@ -826,12 +881,24 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
 /// Shared engines take `<path>-lock` and refresh the index from the WAL before
 /// validating, so commits from other processes are seen.
 pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
+    if e.poisoned { fail Error.Io }
     if e.shared {
         lock_raw(e.lock_raw, .Exclusive)?
         defer { let _ = unlock_quiet_raw(e.lock_raw) }
-        refresh_locked(mut e)?
         let slot = tx.snap_slot
         let token = tx.snap_token
+        let refresh_failed: Option<Error> = try {
+            refresh_locked(mut e)?
+            .None
+        } catch { err => .Some(err) }
+        match refresh_failed {
+            .Some(err) => {
+                e.poisoned = true
+                let _ = snap_release(e, slot, token)
+                fail err
+            },
+            .None => {},
+        }
         let outcome: CommitOutcome = try {
             publish_tx(mut e, move tx)?
         } catch { err => {
@@ -899,16 +966,39 @@ priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs
 /// latest commit. Shared engines (`open_shared`) return `.Busy` while any
 /// transaction in any process is active (conservative quiescent checkpoint).
 pub fn Engine.checkpoint(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs } fails { Error } {
+    if e.poisoned { fail Error.Io }
     if e.shared {
         lock_raw(e.lock_raw, .Exclusive)?
         defer { let _ = unlock_quiet_raw(e.lock_raw) }
-        refresh_locked(mut e)?
-        if snap_any_active(e)? { return .Busy }
-        return checkpoint_locked(mut e)?
+        let res: Result<CheckpointOutcome, Error> = try {
+            refresh_locked(mut e)?
+            if snap_any_active(e)? {
+                .Ok(.Busy)
+            } else {
+                .Ok(checkpoint_locked(mut e)?)
+            }
+        } catch { err => .Err(err) }
+        match res {
+            .Ok(outcome) => outcome,
+            .Err(err) => {
+                e.poisoned = true
+                fail err
+            },
+        }
+    } else {
+        let snaps: Vec<u64> = e.active.values()
+        for i in 0..snaps.len() {
+            if snaps[i] < e.last_txid { return .Busy }
+        }
+        let res: Result<CheckpointOutcome, Error> = try {
+            .Ok(checkpoint_locked(mut e)?)
+        } catch { err => .Err(err) }
+        match res {
+            .Ok(outcome) => outcome,
+            .Err(err) => {
+                e.poisoned = true
+                fail err
+            },
+        }
     }
-    let snaps: Vec<u64> = e.active.values()
-    for i in 0..snaps.len() {
-        if snaps[i] < e.last_txid { return .Busy }
-    }
-    checkpoint_locked(mut e)?
 }
