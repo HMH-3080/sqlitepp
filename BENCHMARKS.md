@@ -560,6 +560,17 @@ warmup/affinity/multiple repeats).
 | 8 writers × 300 tx (2,400 concurrent requests/phase) | disjoint | 460 | 227 | 2.03× | 0 / 8,240,999 |
 | 8 writers × 300 tx | ranges | 410 | 227 | 1.81× | 0 / 8,088,225 |
 | 8 writers × 300 tx | hot | 475 | 240 | 1.98× | 0 / 8,178,262 |
+| 16 writers × 2000 tx (32,000/phase, same workload as README tmpfs table) | disjoint | 788 | 158 | 4.99× | 0 / 158,899,371 |
+| 16 writers × 2000 tx | ranges | 668 | 159 | 4.20× | 0 / 159,304,671 |
+| 16 writers × 2000 tx | hot | 698 | 156 | 4.47× | 0 / 161,321,984 |
+
+The exact README workload (`16 workers × 2000 short explicit transactions`,
+32,000 tx/phase) was repeated on the local NVMe: Sqlite++ completed each phase
+in 40.6–47.8 s, SQLite3 in 200–205 s; phase peak temp footprint was 132 MiB,
+all temp files were cleaned (0 leftover), and `/home` free space stayed at
+29 GiB. Slow encrypted-btrfs fsync lowers absolute throughput versus the
+33–42k tx/s tmpfs headline, while SQLite3's single-writer spin/retry queue
+(158–161M busy retries across the 16 workers) widens the relative gap.
 
 Realistic RMW app (`8 writers × 100 tx`, 1,000 µs think held inside the
 transaction, 16 shared accounts): Sqlite++ **442 tx/s** vs SQLite3

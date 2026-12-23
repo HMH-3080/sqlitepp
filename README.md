@@ -46,6 +46,8 @@ Latest paired benchmarks on one Linux host (12 logical cores, 13 GiB RAM, temp f
 | ranges (disjoint rows in shared table) | **42,118 tx/s** | 24,738 tx/s | **1.70×** | 0 | 531,797 |
 | hot leaf (different rows, same page) | **33,043 tx/s** | 23,118 tx/s | **1.43×** | 0 | 641,965 |
 
+> **Real-disk check:** repeating this exact `16 × 2000` workload on the local NVMe (encrypted btrfs, full fsync) measured **788 / 668 / 698 tx/s** vs SQLite3 **158 / 159 / 156 tx/s** (**4.20–4.99×**), 0 conflicts; see [BENCHMARKS.md](BENCHMARKS.md) for environment and caveats.
+
 ### Realistic read-modify-write app — 8 workers × 50 tx, 2 ms work inside transaction
 
 | metric | Sqlite++ | SQLite3 WAL (`BEGIN IMMEDIATE`) | Ratio |
