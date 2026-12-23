@@ -132,7 +132,7 @@ For reference, the earlier **2 workers × 16 VUs × 5s** run on mixed traffic is
 python3 examples/differential_test.py --seed 42 --sqlpp /tmp/sqlpp
 ```
 
-Random deterministic rows/WHERE expressions compared against SQLite3 (seeds 1/42/7 matched 44 statements; intentional AVG integer-division difference documented).
+Random deterministic rows/WHERE expressions (including scalar arithmetic/function/CASE predicates and GROUP BY/HAVING/ORDER expressions) compared against SQLite3 (seeds 1/7/42/99 matched 51 statements; intentional AVG integer-division difference documented).
 
 ## 9) C API examples
 

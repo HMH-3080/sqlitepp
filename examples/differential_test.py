@@ -42,7 +42,7 @@ def sqlite_query(conn, query):
 
 def build_expr(rng, max_depth=2):
     if max_depth <= 0 or rng.random() < 0.25:
-        kind = rng.randrange(8)
+        kind = rng.randrange(11)
         if kind == 0:
             op = rng.choice(["=", "!=", "<", "<=", ">", ">="])
             return f"id {op} {rng.randint(1, 60)}"
@@ -63,7 +63,18 @@ def build_expr(rng, max_depth=2):
         if kind == 6:
             pat = rng.choice(["a%", "%b%", "_x%", "item_%", "%9"])
             return f"name {'NOT ' if rng.random() < 0.3 else ''}LIKE '{pat}'"
-        # column-column comparison not usually meaningful across text/int; compare id/val only
+        if kind == 7:
+            pat = rng.choice(["a%", "%b%", "%e%", "%t%"])
+            return f"lower(name) {'NOT ' if rng.random() < 0.3 else ''}LIKE '{pat}'"
+        if kind == 8:
+            op = rng.choice([">=", "<=", ">", "<"])
+            return f"(val * 2 + grp) {op} {rng.randint(0, 150)}"
+        if kind == 9:
+            return f"(id + grp * 3) % 7 = {rng.randint(0, 6)}"
+        if kind == 10:
+            op = rng.choice(["=", "!=", "<", "<=", ">", ">="])
+            return f"CASE grp WHEN 0 THEN val WHEN 1 THEN id ELSE 0 END {op} {rng.randint(0, 60)}"
+        # fallback column-column comparison
         op = rng.choice(["<", "<=", ">", ">=", "=", "!="])
         return f"grp {op} id"
     left = build_expr(rng, max_depth - 1)
@@ -116,6 +127,13 @@ def main():
             "SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE val >= 90) ORDER BY id",
             "SELECT a.id, b.id FROM t AS a LEFT JOIN t AS b ON a.val = b.val AND a.id < b.id WHERE a.id <= 8 ORDER BY a.id, b.id",
             "SELECT d.grp, d.n FROM (SELECT grp, COUNT(*) AS n FROM t GROUP BY grp) AS d WHERE d.n > 3 ORDER BY d.grp",
+            "SELECT id FROM t WHERE (val * 2 + 1) > 120 AND lower(name) LIKE 'a%' ORDER BY id",
+            "SELECT id, CASE grp WHEN 0 THEN 'zero' WHEN 1 THEN 'one' ELSE 'other' END AS label FROM t ORDER BY id LIMIT 12",
+            "SELECT id FROM t WHERE (val + 0) BETWEEN 20 AND 60 OR id * 2 = 10 ORDER BY id",
+            "SELECT grp, COUNT(*) + 1 AS n, SUM(val) + 10 AS s FROM t GROUP BY grp HAVING SUM(val) + 10 > 500 ORDER BY SUM(val) + 10 DESC, grp",
+            "SELECT lower(name) AS lname, COUNT(*) AS n FROM t GROUP BY lower(name) ORDER BY lname LIMIT 10",
+            "SELECT id FROM t ORDER BY CASE WHEN val IS NULL THEN -1 ELSE val * -1 END DESC, id LIMIT 15",
+            "SELECT id FROM t WHERE CASE grp WHEN 0 THEN 1 WHEN 2 THEN 1 ELSE 0 END = 1 AND id <= 20 ORDER BY id",
         ]
         for _ in range(30):
             queries.append(f"SELECT id, grp, name, val FROM t WHERE {build_expr(rng, 2)} ORDER BY id")

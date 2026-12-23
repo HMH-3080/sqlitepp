@@ -2647,3 +2647,193 @@ test "SQL scalar expressions, functions, CASE, CAST and UPDATE expressions" {
         assert bad_col
     }
 }
+
+test "SQL scalar expressions in WHERE, JOIN ON, simple CASE and ORDER BY" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-m7a4-where")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE exp (id INTEGER PRIMARY KEY, name TEXT, price REAL, qty INTEGER, note TEXT)")?)?
+        t_changed(db.exec("INSERT INTO exp VALUES (1, 'Alice', 10.5, 2, NULL), (2, 'BOB', 3.0, 5, 'hi'), (3, 'carol', NULL, 0, '')")?)?
+
+        // Arithmetic, functions, CASE, CAST and parentheses in WHERE.
+        let (_, r_arith) = t_rows(db.exec("SELECT id FROM exp WHERE price * qty > 15 ORDER BY id")?)?
+        assert r_arith.len() == 1 && t_is_int(r_arith[0][0], 1)
+        let (_, r_func) = t_rows(db.exec("SELECT id FROM exp WHERE lower(name) = 'bob'")?)?
+        assert r_func.len() == 1 && t_is_int(r_func[0][0], 2)
+        let (_, r_and) = t_rows(db.exec("SELECT id FROM exp WHERE qty + 1 >= 3 AND price * qty >= 15 ORDER BY id")?)?
+        assert r_and.len() == 2 && t_is_int(r_and[0][0], 1) && t_is_int(r_and[1][0], 2)
+        let (_, r_paren) = t_rows(db.exec("SELECT id FROM exp WHERE (price IS NULL) OR (CASE WHEN qty > 3 THEN 1 ELSE 0 END) = 1 ORDER BY id")?)?
+        assert r_paren.len() == 2 && t_is_int(r_paren[0][0], 2) && t_is_int(r_paren[1][0], 3)
+        let (_, r_cast) = t_rows(db.exec("SELECT id FROM exp WHERE CAST(qty AS TEXT) = '5'")?)?
+        assert r_cast.len() == 1 && t_is_int(r_cast[0][0], 2)
+        // Mixed legacy indexed predicates and scalar predicates stay correct.
+        let (_, r_mix) = t_rows(db.exec("SELECT id FROM exp WHERE id >= 1 AND id <= 2 AND qty + 1 > 1 ORDER BY id")?)?
+        assert r_mix.len() == 2 && t_is_int(r_mix[0][0], 1) && t_is_int(r_mix[1][0], 2)
+
+        // Scalar left operands with IN / BETWEEN / LIKE / NOT.
+        let (_, r_in) = t_rows(db.exec("SELECT id FROM exp WHERE lower(name) IN ('alice', 'carol') ORDER BY id")?)?
+        assert r_in.len() == 2 && t_is_int(r_in[0][0], 1) && t_is_int(r_in[1][0], 3)
+        let (_, r_like) = t_rows(db.exec("SELECT id FROM exp WHERE lower(name) LIKE 'b%'")?)?
+        assert r_like.len() == 1 && t_is_int(r_like[0][0], 2)
+        let (_, r_btw) = t_rows(db.exec("SELECT id FROM exp WHERE qty * 2 BETWEEN 1 AND 5 ORDER BY id")?)?
+        assert r_btw.len() == 1 && t_is_int(r_btw[0][0], 1)
+        let (_, r_nbtw) = t_rows(db.exec("SELECT id FROM exp WHERE qty + 1 NOT BETWEEN 1 AND 5 ORDER BY id")?)?
+        assert r_nbtw.len() == 1 && t_is_int(r_nbtw[0][0], 2)
+        let (_, r_nlike) = t_rows(db.exec("SELECT id FROM exp WHERE name NOT LIKE 'a%' ORDER BY id")?)?
+        assert r_nlike.len() == 2 && t_is_int(r_nlike[0][0], 2) && t_is_int(r_nlike[1][0], 3)
+
+        // Simple-form CASE (including a NULL operand) and CASE in SET/WHERE.
+        let (_, r_case) = t_rows(db.exec("SELECT id, CASE qty WHEN 2 THEN 'two' WHEN 5 THEN 'five' WHEN 0 THEN 'zero' ELSE 'other' END AS label FROM exp ORDER BY id")?)?
+        assert t_is_text(r_case[0][1], "two") && t_is_text(r_case[1][1], "five") && t_is_text(r_case[2][1], "zero")
+        let (_, r_case_expr) = t_rows(db.exec("SELECT id, CASE qty + 1 WHEN 3 THEN 'a' WHEN 6 THEN 'b' ELSE 'c' END AS v FROM exp ORDER BY id")?)?
+        assert t_is_text(r_case_expr[0][1], "a") && t_is_text(r_case_expr[1][1], "b") && t_is_text(r_case_expr[2][1], "c")
+        let (_, r_case_null) = t_rows(db.exec("SELECT CASE note WHEN 'none' THEN 1 ELSE 9 END, CASE note WHEN 'hi' THEN 1 END FROM exp WHERE id = 1")?)?
+        assert t_is_int(r_case_null[0][0], 9) && t_is_null(r_case_null[0][1])
+
+        // ORDER BY expressions, function expressions and projection aliases.
+        let (_, r_alias) = t_rows(db.exec("SELECT id, price * qty AS total FROM exp ORDER BY total ASC, id ASC")?)?
+        assert r_alias.len() == 3 && t_is_int(r_alias[0][0], 3) && t_is_int(r_alias[1][0], 2) && t_is_int(r_alias[2][0], 1)
+        let (_, r_ord) = t_rows(db.exec("SELECT id FROM exp ORDER BY qty + 1 DESC, id ASC")?)?
+        assert r_ord.len() == 3 && t_is_int(r_ord[0][0], 2) && t_is_int(r_ord[1][0], 1) && t_is_int(r_ord[2][0], 3)
+        let (_, r_case_ord) = t_rows(db.exec("SELECT id FROM exp ORDER BY CASE qty WHEN 2 THEN 2 WHEN 5 THEN 0 ELSE 1 END ASC, id ASC")?)?
+        assert t_is_int(r_case_ord[0][0], 2) && t_is_int(r_case_ord[1][0], 3) && t_is_int(r_case_ord[2][0], 1)
+        let (_, r_func_ord) = t_rows(db.exec("SELECT id FROM exp ORDER BY lower(name) DESC")?)?
+        assert t_is_int(r_func_ord[0][0], 3) && t_is_int(r_func_ord[1][0], 2) && t_is_int(r_func_ord[2][0], 1)
+
+        // JOIN ON scalar expressions (comparison, function, arithmetic, LEFT JOIN).
+        t_changed(db.exec("CREATE TABLE jb (id INTEGER PRIMARY KEY, code TEXT, m INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO jb VALUES (10, 'aB', 3), (20, 'cD', 5), (30, 'Xx', 1)")?)?
+        t_changed(db.exec("CREATE TABLE ja (id INTEGER PRIMARY KEY, code TEXT, n INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO ja VALUES (1, 'Ab', 2), (2, 'Cd', 4)")?)?
+        let (_, r_jon) = t_rows(db.exec("SELECT ja.id, jb.id FROM ja JOIN jb ON lower(ja.code) = lower(jb.code) ORDER BY ja.id")?)?
+        assert r_jon.len() == 2 && t_is_int(r_jon[0][1], 10) && t_is_int(r_jon[1][1], 20)
+        let (_, r_jon2) = t_rows(db.exec("SELECT ja.id, jb.id FROM ja JOIN jb ON ja.n * 2 = jb.m + 1 ORDER BY ja.id, jb.id")?)?
+        assert r_jon2.len() == 1 && t_is_int(r_jon2[0][0], 1) && t_is_int(r_jon2[0][1], 10)
+        let (_, r_jleft) = t_rows(db.exec("SELECT ja.id, jb.id FROM ja LEFT JOIN jb ON lower(ja.code) = lower(jb.code) AND jb.m > 3 ORDER BY ja.id")?)?
+        assert r_jleft.len() == 2 && t_is_int(r_jleft[0][0], 1) && t_is_null(r_jleft[0][1]) && t_is_int(r_jleft[1][1], 20)
+        let (_, r_jwhere) = t_rows(db.exec("SELECT ja.id FROM ja JOIN jb ON lower(ja.code) = lower(jb.code) WHERE ja.n * 3 > 10")?)?
+        assert r_jwhere.len() == 1 && t_is_int(r_jwhere[0][0], 2)
+
+        // Prepared placeholders inside scalar WHERE / ORDER BY and simple CASE.
+        let pwhere = prepare_sql("SELECT id FROM exp WHERE qty * ? >= ? AND lower(name) LIKE ? ORDER BY id")?
+        assert Prepared.param_count(pwhere) == 3
+        let (_, r_pw) = t_rows(db.exec_prepared(pwhere, [Value.Int(2), Value.Int(4), Value.Text("%")])?)?
+        assert r_pw.len() == 2 && t_is_int(r_pw[0][0], 1) && t_is_int(r_pw[1][0], 2)
+        let porder = prepare_sql("SELECT id FROM exp ORDER BY qty + ? DESC, id ASC")?
+        let (_, r_po) = t_rows(db.exec_prepared(porder, [Value.Int(0)])?)?
+        assert r_po.len() == 3 && t_is_int(r_po[0][0], 2) && t_is_int(r_po[1][0], 1) && t_is_int(r_po[2][0], 3)
+        let pcase = prepare_sql("SELECT id FROM exp WHERE CASE qty WHEN ? THEN 1 ELSE 0 END = 1")?
+        let (_, r_pc) = t_rows(db.exec_prepared(pcase, [Value.Int(5)])?)?
+        assert r_pc.len() == 1 && t_is_int(r_pc[0][0], 2)
+        let pin = prepare_sql("SELECT id FROM exp WHERE lower(name) IN (?, ?) ORDER BY id")?
+        let (_, r_pin) = t_rows(db.exec_prepared(pin, [Value.Text("alice"), Value.Text("carol")])?)?
+        assert r_pin.len() == 2 && t_is_int(r_pin[0][0], 1) && t_is_int(r_pin[1][0], 3)
+        let pbad = prepare_sql("SELECT id FROM exp WHERE lower(name) LIKE ?")?
+        let bad_like = try {
+            let _ = db.exec_prepared(pbad, [Value.Int(3)])?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad_like
+
+        // UPDATE / DELETE with scalar predicates and simple CASE in SET.
+        t_changed(db.exec("UPDATE exp SET qty = qty * 2 WHERE lower(name) = 'bob'")?)?
+        let (_, r_upd) = t_rows(db.exec("SELECT qty FROM exp WHERE id = 2")?)?
+        assert t_is_int(r_upd[0][0], 10)
+        t_changed(db.exec("UPDATE exp SET note = CASE qty WHEN 10 THEN 'ten' ELSE note END WHERE id = 2")?)?
+        let (_, r_upd2) = t_rows(db.exec("SELECT note FROM exp WHERE id = 2")?)?
+        assert t_is_text(r_upd2[0][0], "ten")
+        let del = db.exec("DELETE FROM exp WHERE lower(name) LIKE 'c%' AND qty * 1 = 0")?
+        assert t_affected(del)? == 1
+        let (_, r_left) = t_rows(db.exec("SELECT id FROM exp ORDER BY id")?)?
+        assert r_left.len() == 2
+
+        // Invalid scalar scopes / aggregates in WHERE / ON are rejected.
+        assert t_sql_fails(mut db, "SELECT id FROM exp WHERE missing + 1 > 0")?
+        assert t_sql_fails(mut db, "SELECT id FROM exp WHERE SUM(qty) > 0")?
+        assert t_sql_fails(mut db, "SELECT id FROM exp WHERE lower(name) LIKE 5")?
+        assert t_sql_fails(mut db, "SELECT ja.id FROM ja JOIN jb ON SUM(ja.n) > 0")?
+    }
+}
+
+test "SQL aggregate expressions, GROUP BY expressions and scalar HAVING" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-m7a4-agg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE grp (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER, tag TEXT)")?)?
+        t_changed(db.exec("INSERT INTO grp VALUES (1, 'east', 10, 'a'), (2, 'east', 20, 'b'), (3, 'west', 5, 'a'), (4, 'west', NULL, NULL), (5, 'east', 30, 'a'), (6, NULL, 15, 'c')")?)?
+
+        // GROUP BY scalar expression; matching projection expression is allowed.
+        let (cg, rg) = t_rows(db.exec("SELECT lower(region) AS bucket, COUNT(*) AS n, SUM(amount) + 1 AS total FROM grp GROUP BY lower(region) ORDER BY bucket ASC")?)?
+        assert cg.len() == 3 && cg[0] == "bucket" && cg[1] == "n" && cg[2] == "total"
+        assert rg.len() == 3
+        assert t_is_null(rg[0][0]) && t_is_int(rg[0][1], 1) && t_is_int(rg[0][2], 16)
+        assert t_is_text(rg[1][0], "east") && t_is_int(rg[1][1], 3) && t_is_int(rg[1][2], 61)
+        assert t_is_text(rg[2][0], "west") && t_is_int(rg[2][1], 2) && t_is_int(rg[2][2], 6)
+        let (_, r_alias_order) = t_rows(db.exec("SELECT lower(region) AS bucket, COUNT(*) AS n, SUM(amount) + 1 AS total FROM grp GROUP BY lower(region) ORDER BY total DESC")?)?
+        assert t_is_text(r_alias_order[0][0], "east") && t_is_null(r_alias_order[1][0]) && t_is_text(r_alias_order[2][0], "west")
+
+        // GROUP BY arithmetic expression and multiple expressions.
+        let (_, r_par) = t_rows(db.exec("SELECT amount % 2 AS parity, COUNT(*) AS n FROM grp GROUP BY amount % 2 ORDER BY parity ASC")?)?
+        assert r_par.len() == 3
+        assert t_is_null(r_par[0][0]) && t_is_int(r_par[0][1], 1)
+        assert t_is_int(r_par[1][0], 0) && t_is_int(r_par[1][1], 3)
+        assert t_is_int(r_par[2][0], 1) && t_is_int(r_par[2][1], 2)
+        let (_, r_multi) = t_rows(db.exec("SELECT lower(region) AS bucket, tag, COUNT(*) AS n FROM grp GROUP BY lower(region), tag ORDER BY bucket ASC, tag ASC")?)?
+        assert r_multi.len() == 5
+        assert t_is_null(r_multi[0][0]) && t_is_text(r_multi[1][0], "east") && t_is_text(r_multi[1][1], "a") && t_is_int(r_multi[1][2], 2)
+        assert t_is_text(r_multi[2][1], "b") && t_is_int(r_multi[2][2], 1)
+        assert t_is_text(r_multi[3][0], "west") && t_is_null(r_multi[3][1])
+        assert t_is_text(r_multi[4][0], "west") && t_is_text(r_multi[4][1], "a")
+        let (_, r_empty) = t_rows(db.exec("SELECT lower(region), COUNT(*) FROM grp WHERE id < 0 GROUP BY lower(region)")?)?
+        assert r_empty.len() == 0
+
+        // Scalar HAVING over aggregates / group expressions.
+        let (_, r_h1) = t_rows(db.exec("SELECT lower(region) AS bucket, SUM(amount) + 1 AS total FROM grp GROUP BY lower(region) HAVING SUM(amount) + 1 > 20 ORDER BY bucket")?)?
+        assert r_h1.len() == 1 && t_is_text(r_h1[0][0], "east") && t_is_int(r_h1[0][1], 61)
+        let (_, r_h2) = t_rows(db.exec("SELECT lower(region) AS bucket, COUNT(*) AS n FROM grp GROUP BY lower(region) HAVING lower(region) = 'east'")?)?
+        assert r_h2.len() == 1 && t_is_text(r_h2[0][0], "east") && t_is_int(r_h2[0][1], 3)
+        let (_, r_h3) = t_rows(db.exec("SELECT lower(region) AS bucket, SUM(amount) + 1 AS total FROM grp GROUP BY lower(region) HAVING COUNT(*) > 1 AND SUM(amount) + 1 > 10 ORDER BY bucket")?)?
+        assert r_h3.len() == 1 && t_is_text(r_h3[0][0], "east")
+        let (_, r_h4) = t_rows(db.exec("SELECT COUNT(*) + 1 AS n FROM grp HAVING SUM(amount) + 1 > 80")?)?
+        assert r_h4.len() == 1 && t_is_int(r_h4[0][0], 7)
+        // ORDER BY aggregate expression not present in the projection list.
+        let (_, r_ordagg) = t_rows(db.exec("SELECT lower(region) AS bucket FROM grp GROUP BY lower(region) ORDER BY SUM(amount) + 1 DESC, bucket ASC")?)?
+        assert r_ordagg.len() == 3 && t_is_text(r_ordagg[0][0], "east") && t_is_null(r_ordagg[1][0]) && t_is_text(r_ordagg[2][0], "west")
+
+        // Aggregate expressions in SELECT projections.
+        let (_, r_aggexpr) = t_rows(db.exec("SELECT SUM(amount) + 1, COUNT(*) * 2, AVG(amount) * 2, round(AVG(amount), 1), MAX(amount) - MIN(amount), CASE WHEN SUM(amount) > 50 THEN 'big' ELSE 'small' END, CASE SUM(amount) WHEN 80 THEN 'yes' ELSE 'no' END FROM grp")?)?
+        assert t_is_int(r_aggexpr[0][0], 81)
+        assert t_is_int(r_aggexpr[0][1], 12)
+        assert t_is_int(r_aggexpr[0][2], 32)
+        match r_aggexpr[0][3].clone() { .Real(x) => assert x == 16.0, _ => assert false }
+        assert t_is_int(r_aggexpr[0][4], 25)
+        assert t_is_text(r_aggexpr[0][5], "big")
+        assert t_is_text(r_aggexpr[0][6], "yes")
+        let (_, r_empty_agg) = t_rows(db.exec("SELECT COUNT(*) + 1, SUM(amount) + 1 FROM grp WHERE id < 0")?)?
+        assert r_empty_agg.len() == 1 && t_is_int(r_empty_agg[0][0], 1) && t_is_null(r_empty_agg[0][1])
+
+        // Prepared binding across WHERE, SELECT, HAVING and ORDER aggregate expressions.
+        let p = prepare_sql("SELECT lower(region) AS bucket, SUM(amount) + ? AS total FROM grp WHERE amount * ? >= ? GROUP BY lower(region) HAVING SUM(amount) + ? > ? ORDER BY SUM(amount) + ? DESC, bucket")?
+        assert Prepared.param_count(p) == 6
+        let (_, r_prep) = t_rows(db.exec_prepared(p, [Value.Int(1), Value.Int(1), Value.Int(5), Value.Int(1), Value.Int(20), Value.Int(0)])?)?
+        assert r_prep.len() == 1 && t_is_text(r_prep[0][0], "east") && t_is_int(r_prep[0][1], 61)
+
+        // Validation errors for grouped and aggregate expressions.
+        assert t_sql_fails(mut db, "SELECT region, COUNT(*) FROM grp GROUP BY lower(region)")?
+        assert t_sql_fails(mut db, "SELECT tag, COUNT(*) FROM grp GROUP BY region")?
+        assert t_sql_fails(mut db, "SELECT region, SUM(amount) + 1 FROM grp")?
+        assert t_sql_fails(mut db, "SELECT COUNT(*) FROM grp GROUP BY SUM(amount)")?
+        assert t_sql_fails(mut db, "SELECT COUNT(*) FROM grp WHERE SUM(amount) > 0")?
+        assert t_sql_fails(mut db, "SELECT COUNT(*) FROM grp HAVING lower(region) = 'east'")?
+        assert t_sql_fails(mut db, "SELECT SUM(region) + 1 FROM grp")?
+        assert t_sql_fails(mut db, "SELECT AVG(tag) FROM grp")?
+        assert t_sql_fails(mut db, "UPDATE grp SET amount = SUM(amount)")?
+        assert t_sql_fails(mut db, "SELECT COUNT(*) FROM grp ORDER BY missing + 1")?
+    }
+}
