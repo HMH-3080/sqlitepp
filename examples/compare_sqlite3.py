@@ -5,7 +5,8 @@ Usage:
     python3 examples/compare_sqlite3.py [--workers N] [--txns T] [--sqlpp PATH]
 
 For each phase (disjoint, ranges, hot) it runs the same schema, seed rows and
-explicit `UPDATE ... SET val = ... WHERE id = ...` transactions using:
+prepared/parameterized `UPDATE ... SET val = ? WHERE id = ?` explicit
+transactions (SQL text constant per worker; values bound as parameters) using:
   * `sqlpp --bench-writers N T` (cross-process optimistic writers), and
   * N forked Python processes using sqlite3 in WAL mode
     (`synchronous=FULL`, `wal_autocheckpoint=0`, `busy_timeout=0`, retry on
@@ -77,27 +78,33 @@ def sqlite_setup(path, mode, workers, txns):
 
 def sqlite_worker(path, mode, worker_id, txns, send_conn):
     try:
-        conn = sqlite3.connect(path, timeout=0.0, isolation_level=None)
-        conn.execute("PRAGMA busy_timeout=0")
+        conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("PRAGMA busy_timeout=0")
         t0 = time.perf_counter_ns()
         conflicts = 0
         attempts = 0
         done = 0
+        if mode == "disjoint":
+            sql = f"UPDATE bench_mw_w{worker_id + 1} SET val = ? WHERE id = 1"
+        elif mode == "ranges":
+            sql = "UPDATE bench_mw_shared SET val = ? WHERE id = ?"
+        else:
+            sql = "UPDATE bench_mw_hot SET val = ? WHERE id = ?"
         while done < txns:
             tx_index = done + 1
             if mode == "disjoint":
-                sql = f"UPDATE bench_mw_w{worker_id + 1} SET val = {tx_index} WHERE id = 1"
+                params = (tx_index,)
             elif mode == "ranges":
-                row_id = worker_id * txns + tx_index
-                sql = f"UPDATE bench_mw_shared SET val = {tx_index} WHERE id = {row_id}"
+                params = (tx_index, worker_id * txns + tx_index)
             else:
-                sql = f"UPDATE bench_mw_hot SET val = {tx_index} WHERE id = {worker_id + 1}"
+                params = (tx_index, worker_id + 1)
             attempts += 1
             try:
                 conn.execute("BEGIN")
-                cur = conn.execute(sql)
+                cur = conn.execute(sql, params)
                 if cur.rowcount != 1:
                     raise RuntimeError(f"worker update affected {cur.rowcount} rows")
                 conn.execute("COMMIT")

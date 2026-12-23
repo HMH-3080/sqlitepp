@@ -5,7 +5,7 @@ benchmark, and the SQLite3 comparison harness, with the exact commands, workload
 details, raw outputs observed on the development machine, and their limitations.
 
 Snapshot date: **2026-12-23**  
-Latest relevant commits: **`eb9d13f`** (`M4t: SQLite3 WAL multi-writer comparison harness`), **`83e2545`** (`M4s: cross-process multi-writer benchmark`), **`617a3c1`** (`M4q: page cache, benchmark, examples`).
+Latest relevant commits: **`eb9d13f`** (`M4t: SQLite3 WAL multi-writer comparison harness`), **`83e2545`** (`M4s: cross-process multi-writer benchmark`), **`617a3c1`** (`M4q: page cache, benchmark, examples`), followed by the prepared-statement + parameter-binding update (see `git log`).
 
 ## 1. Environment and build
 
@@ -140,14 +140,15 @@ locking/snapshot registry (`Db.open_shared`), not in-process fake concurrency.
 
 ### Phases and schemas
 
-All worker SQL statements are SQL strings built with literal values (no prepared
-statements/parameter binding); `tx_index` is 1-based inside each worker.
+Each worker prepares its `UPDATE` SQL **once** with `prepare_sql` (`?` placeholders)
+and binds values on every attempt with `Prepared.bind`; no SQL parsing happens
+per transaction. `tx_index` is 1-based inside each worker.
 
-| Phase | Setup (by parent) | Worker `w` (0-based) updates |
+| Phase | Setup (by parent) | Worker `w` (0-based) update (SQL template prepared once) |
 |---|---|---|
-| `disjoint` | One table per worker: `bench_mw_w1..bench_mw_wW (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)`, row `(1, 0)` in each | `UPDATE bench_mw_w{w+1} SET val = tx_index WHERE id = 1` — separate tables/B-tree pages |
-| `ranges` | One shared table `bench_mw_shared (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)` with rows `id = 1..W*T`, `val = 0` | For `tx_index = 1..T`: id `= w*T + tx_index`, updating each row once to `val = tx_index`; disjoint contiguous row ranges in one table |
-| `hot` | One table `bench_mw_hot (...)` with `W` rows `id = 1..W`, `val = 0` | For each `tx_index = 1..T`: `UPDATE bench_mw_hot SET val = tx_index WHERE id = w+1` — each worker repeatedly updates its own row, but all rows occupy the same leaf page |
+| `disjoint` | One table per worker: `bench_mw_w1..bench_mw_wW (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)`, row `(1, 0)` in each | `UPDATE bench_mw_w{w+1} SET val = ? WHERE id = 1` with `[tx_index]` — separate tables/B-tree pages |
+| `ranges` | One shared table `bench_mw_shared (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)` with rows `id = 1..W*T`, `val = 0` | `UPDATE bench_mw_shared SET val = ? WHERE id = ?` with `[tx_index, w*T + tx_index]`; each row updated once, disjoint contiguous ranges in one table |
+| `hot` | One table `bench_mw_hot (...)` with `W` rows `id = 1..W`, `val = 0` | `UPDATE bench_mw_hot SET val = ? WHERE id = ?` with `[tx_index, w+1]` — each worker repeatedly updates its own row, but all rows occupy the same leaf page |
 
 Key conflict semantics:
 - Conflict detection is **page-level first-committer-wins** (`Engine.commit`
@@ -169,38 +170,38 @@ temp database per phase. `Attempts / commit = attempts / committed`.
 
 | Workers × txns | Phase | Committed | Conflicts | Attempts | Attempts/commit | Time (µs) | Throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 4 × 50 | disjoint | 200 | 0 | 200 | 1.00× | 8,628 | 23,178 tx/s |
-| 4 × 50 | ranges | 200 | 231 | 431 | 2.16× | 11,615 | 17,218 tx/s |
-| 4 × 50 | hot | 200 | 243 | 443 | 2.22× | 10,591 | 18,883 tx/s |
-| 8 × 200 | disjoint | 1,600 | 0 | 1,600 | 1.00× | 90,855 | 17,610 tx/s |
-| 8 × 200 | ranges | 1,600 | 10 | 1,610 | 1.01× | 88,780 | 18,021 tx/s |
-| 8 × 200 | hot | 1,600 | 4,583 | 6,183 | 3.86× | 189,035 | 8,464 tx/s |
-| 8 × 1,000 | disjoint | 8,000 | 0 | 8,000 | 1.00× | 423,929 | 18,871 tx/s |
-| 8 × 1,000 | ranges | 8,000 | 17 | 8,017 | 1.00× | 449,500 | 17,797 tx/s |
-| 8 × 1,000 | hot | 8,000 | 23,323 | 31,323 | 3.92× | 920,203 | 8,693 tx/s |
-| 16 × 1,000 | disjoint | 16,000 | 0 | 16,000 | 1.00× | 1,460,138 | 10,957 tx/s |
-| 16 × 1,000 | ranges | 16,000 | 47 | 16,047 | 1.00× | 1,428,797 | 11,198 tx/s |
-| 16 × 1,000 | hot | 16,000 | 67,648 | 83,648 | 5.23× | 3,284,829 | 4,870 tx/s |
-| 16 × 2,000 | disjoint | 32,000 | 0 | 32,000 | 1.00× | 2,866,662 | 11,162 tx/s |
-| 16 × 2,000 | ranges | 32,000 | 67 | 32,067 | 1.00× | 3,025,419 | 10,577 tx/s |
-| 16 × 2,000 | hot | 32,000 | 132,166 | 164,166 | 5.13× | 6,745,291 | 4,744 tx/s |
+| 4 × 50 | disjoint | 200 | 0 | 200 | 1.00× | 8,524 | 23,462 tx/s |
+| 4 × 50 | ranges | 200 | 190 | 390 | 1.95× | 11,685 | 17,115 tx/s |
+| 4 × 50 | hot | 200 | 208 | 408 | 2.04× | 9,922 | 20,156 tx/s |
+| 8 × 200 | disjoint | 1,600 | 0 | 1,600 | 1.00× | 74,820 | 21,384 tx/s |
+| 8 × 200 | ranges | 1,600 | 4 | 1,604 | 1.00× | 71,582 | 22,351 tx/s |
+| 8 × 200 | hot | 1,600 | 4,332 | 5,932 | 3.71× | 136,365 | 11,733 tx/s |
+| 8 × 1,000 | disjoint | 8,000 | 0 | 8,000 | 1.00× | 333,945 | 23,956 tx/s |
+| 8 × 1,000 | ranges | 8,000 | 20 | 8,020 | 1.00× | 370,755 | 21,577 tx/s |
+| 8 × 1,000 | hot | 8,000 | 21,763 | 29,763 | 3.72× | 726,314 | 11,014 tx/s |
+| 16 × 1,000 | disjoint | 16,000 | 0 | 16,000 | 1.00× | 1,195,492 | 13,383 tx/s |
+| 16 × 1,000 | ranges | 16,000 | 59 | 16,059 | 1.00× | 1,263,079 | 12,667 tx/s |
+| 16 × 1,000 | hot | 16,000 | 65,567 | 81,567 | 5.10× | 2,808,801 | 5,696 tx/s |
+| 16 × 2,000 | disjoint | 32,000 | 0 | 32,000 | 1.00× | 2,322,911 | 13,775 tx/s |
+| 16 × 2,000 | ranges | 32,000 | 60 | 32,060 | 1.00× | 2,449,556 | 13,063 tx/s |
+| 16 × 2,000 | hot | 32,000 | 134,292 | 166,292 | 5.20× | 5,537,015 | 5,779 tx/s |
 
 Raw output for the largest standalone load (`16 × 2,000` = 96,000 committed
-transactions across the three phases; total wall including process spawning:
-~13.5 s):
+transactions across the three phases; prepared statements; total wall including
+process spawning ~12 s):
 
 ```text
-multiwriter_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 2866662 us (11162 tx/s)
-multiwriter_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=67 attempts=32067 in 3025419 us (10577 tx/s)
-multiwriter_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=132166 attempts=164166 in 6745291 us (4744 tx/s)
+multiwriter_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 2322911 us (13775 tx/s)
+multiwriter_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=60 attempts=32060 in 2449556 us (13063 tx/s)
+multiwriter_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=134292 attempts=166292 in 5537015 us (5779 tx/s)
 ```
 
-Raw output for the fresh `4 × 50` smoke run:
+Raw output for the `4 × 50` smoke run:
 
 ```text
-multiwriter_disjoint: 200 tx committed by 4 workers (50 tx/worker), conflicts=0 attempts=200 in 8628 us (23178 tx/s)
-multiwriter_ranges: 200 tx committed by 4 workers (50 tx/worker), conflicts=231 attempts=431 in 11615 us (17218 tx/s)
-multiwriter_hot: 200 tx committed by 4 workers (50 tx/worker), conflicts=243 attempts=443 in 10591 us (18883 tx/s)
+multiwriter_disjoint: 200 tx committed by 4 workers (50 tx/worker), conflicts=0 attempts=200 in 8524 us (23462 tx/s)
+multiwriter_ranges: 200 tx committed by 4 workers (50 tx/worker), conflicts=190 attempts=390 in 11685 us (17115 tx/s)
+multiwriter_hot: 200 tx committed by 4 workers (50 tx/worker), conflicts=208 attempts=408 in 9922 us (20156 tx/s)
 ```
 
 Observations:
@@ -212,9 +213,9 @@ Observations:
   contiguous ranges cover separate leaves; at 4×50 the 200-row table packs
   multiple workers' ranges into shared leaves and conflicts jump (scheduler-
   dependent).
-- `hot` shows the cost of page-level conflicts: 3.9–5.2 attempts per committed
-  transaction and roughly half the throughput of `disjoint` (~42–44% of disjoint
-  on the 16-worker runs).
+- `hot` shows the cost of page-level conflicts: 3.7 attempts per committed
+  transaction at 8 workers and 5.1–5.2 at 16 workers, with throughput roughly
+  half of `disjoint` (~42–46% of disjoint on the larger runs).
 - Scaling from 8 to 16 workers does not raise throughput: 16 workers exceed the
   12 logical cores, and the shared `<path>-lock` commit/refresh critical section
   and WAL tail rescan limit parallelism. Per-phase numbers also include more
@@ -227,9 +228,10 @@ Observations:
 
 - `WORKERS` is clamped to `1..16`; `TXNS` is at least `1`. Larger worker counts
   require changing the clamp in `multiwriter_report`.
-- Worker timing includes SQL parsing/execution for every transaction (no
-  prepared statements), SQL UPDATE delete+reinsert, shared-mode WAL refresh and
-  lock acquisition, and optimistic retry attempts.
+- Workers prepare their `UPDATE` once and bind parameters per attempt (no
+  per-transaction SQL parsing); worker timing still includes AST clone/binding,
+  SQL UPDATE delete+reinsert, shared-mode WAL refresh and lock acquisition, and
+  optimistic retry attempts.
 - `hot` busy-spins without backoff or jitter; at high worker counts CPU
   oversubscription and scheduler behavior affect results.
 - The parent reports aggregate stats only (no per-worker distribution, median,
@@ -245,9 +247,12 @@ Observations:
 
 Harness: `examples/compare_sqlite3.py`.
 
-It runs the exact same three phases, table names, seed rows, SQL `UPDATE` strings
-and transaction counts against SQLite 3.53.4 via Python's stdlib `sqlite3`, and
-prints a side-by-side table with `sqlpp --bench-writers` output.
+It runs the exact same three phases, table names, seed rows and transaction
+counts against SQLite 3.53.4 via Python's stdlib `sqlite3`; both sides use
+constant parameterized `UPDATE` SQL (`?` placeholders) with values bound as
+parameters (Sqlite++ prepares once per worker; Python `sqlite3` reuses its
+connection statement cache for the constant SQL text). It prints a side-by-side
+table with `sqlpp --bench-writers` output.
 
 ```sh
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
@@ -258,10 +263,13 @@ python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 - WAL journal mode (`PRAGMA journal_mode=WAL` set during setup).
 - `PRAGMA synchronous=FULL` on every connection.
 - `PRAGMA wal_autocheckpoint=0` (no implicit checkpoints during the measured run).
-- `PRAGMA busy_timeout=0`; workers call explicit `BEGIN`, `UPDATE ...`, `COMMIT`
-  with `rowcount == 1` checked; on `sqlite3.OperationalError` containing
-  `locked`/`busy`, the worker rolls back, counts a "conflict"/busy retry, and
-  retries immediately.
+- Startup PRAGMAs (`synchronous=FULL`, `wal_autocheckpoint=0`) run with a
+  temporary `busy_timeout=30000`, then the worker resets `PRAGMA busy_timeout=0`
+  before timing so concurrent forks cannot fail setup with `database is locked`.
+- Workers call explicit `BEGIN`, `UPDATE ... SET val = ? WHERE id = ?` with
+  bound params and `rowcount == 1` checked, `COMMIT`; on
+  `sqlite3.OperationalError` containing `locked`/`busy`, the worker rolls back,
+  counts a "conflict"/busy retry, and retries immediately.
 - Workers are forked with `multiprocessing` `fork` context (one OS process per
   worker), each opening its own `sqlite3` connection. Parent wall time covers
   fork/start through stats receive/join and includes process startup.
@@ -270,48 +278,61 @@ python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 
 ### Paired results (`16 workers × 2,000 tx`, 32,000 tx per phase)
 
-SQLite++ output from that paired run:
+SQLite++ output from that paired prepared-statement run:
 
 ```text
-multiwriter_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 2783884 us (11494 tx/s)
-multiwriter_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=72 attempts=32072 in 2986239 us (10715 tx/s)
-multiwriter_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=129287 attempts=161287 in 6690071 us (4783 tx/s)
+multiwriter_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=0 attempts=32000 in 2295783 us (13938 tx/s)
+multiwriter_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=63 attempts=32063 in 2447519 us (13074 tx/s)
+multiwriter_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=116911 attempts=148911 in 5604003 us (5710 tx/s)
 ```
 
-SQLite3 WAL output:
+SQLite3 WAL output (parameterized SQL / statement cache):
 
 ```text
-sqlite3_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=515263 attempts=547263 in 1224201 us (26139 tx/s)
-sqlite3_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=570255 attempts=602255 in 1337563 us (23924 tx/s)
-sqlite3_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=604084 attempts=636084 in 1343758 us (23813 tx/s)
+sqlite3_disjoint: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=451528 attempts=483528 in 1171199 us (27322 tx/s)
+sqlite3_ranges: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=541367 attempts=573367 in 1294013 us (24729 tx/s)
+sqlite3_hot: 32000 tx committed by 16 workers (2000 tx/worker), conflicts=534867 attempts=566867 in 1277605 us (25046 tx/s)
 ```
 
 | Phase | Sqlite++ tx/s | SQLite3 tx/s | Sqlite++ / SQLite3 | Sqlite++ conflicts | SQLite3 busy retries |
 |---|---:|---:|---:|---:|---:|
-| `disjoint` | 11,494 | 26,139 | 0.44× | 0 | 515,263 |
-| `ranges` | 10,715 | 23,924 | 0.45× | 72 | 570,255 |
-| `hot` | 4,783 | 23,813 | 0.20× | 129,287 | 604,084 |
+| `disjoint` | 13,938 | 27,322 | 0.51× | 0 | 451,528 |
+| `ranges` | 13,074 | 24,729 | 0.53× | 63 | 541,367 |
+| `hot` | 5,710 | 25,046 | 0.23× | 116,911 | 534,867 |
+
+### Effect of prepared statements (paired `16 × 2,000` before/after)
+
+| Phase | Before (Sqlite++ → after) | SQLite3 before → after | Ratio before → after |
+|---|---:|---:|---:|
+| `disjoint` | 11,494 → 13,938 tx/s (+21%) | 26,139 → 27,322 (+5%) | 0.44× → 0.51× |
+| `ranges` | 10,715 → 13,074 (+22%) | 23,924 → 24,729 (+3%) | 0.45× → 0.53× |
+| `hot` | 4,783 → 5,710 (+19%) | 23,813 → 25,046 (+5%) | 0.20× → 0.23× |
+
+Prepared statements removed per-transaction SQL lex/parse on both sides and
+raised Sqlite++ throughput by ~19–22%, narrowing the gap from ~2.3×/5× slower
+to ~1.9× (`disjoint`), ~1.9× (`ranges`) and ~4.4× (`hot`). The remaining gap is
+dominated by storage/locking/concurrency path costs rather than SQL parsing.
 
 ### Reading the comparison
 
-- SQLite3 currently delivers ~2.3× Sqlite++ throughput on `disjoint` and
-  `ranges`, and ~5× on `hot`.
+- SQLite3 currently delivers ~1.9× Sqlite++ throughput on `disjoint` and
+  `ranges`, and ~4.4× on `hot`.
 - SQLite3 has a **single writer at a time** in WAL mode: every phase shows
-  515k–604k SQLITE_BUSY retries (~16–20 retries per committed transaction) even
+  451k–541k SQLITE_BUSY retries (~14–17 retries per committed transaction) even
   in `disjoint`, because independent tables/processes still serialize on the
   database writer lock. Those busy retries are lock waits/retries, not
   stale-snapshot optimistic aborts like Sqlite++ `.Conflict`.
 - Despite all those busy retries, SQLite3 commits much faster per successful
-  transaction (compiled C engine, mature SQL/statement cache, optimized WAL
-  commit path). Sqlite++ executes a Blood SQL parse+plan per transaction,
-  acquires the whole-file `<path>-lock` around refresh/commit, scans newly
-  appended WAL records, and pays atomic transaction setup/teardown.
+  transaction (compiled C engine, mature SQL execution, optimized WAL commit
+  path). Sqlite++ now prepares SQL once per worker but still binds by cloning
+  the AST per execution, acquires the whole-file `<path>-lock` around
+  refresh/commit, scans newly appended WAL records, and pays transaction
+  setup/teardown.
 - Sqlite++ genuinely commits disjoint pages optimistically (0 conflicts in
-  `disjoint`), but the shared lock/WAL rescan and per-transaction SQL parsing
-  currently cost more than SQLite3's serialized single-writer commit path on
-  this workload.
+  `disjoint`), but the shared lock/WAL rescan currently costs more than
+  SQLite3's serialized single-writer commit path on this workload.
 - On `hot`, Sqlite++'s page-level conflicts cause 4–5 attempts per committed
-  transaction and cut throughput to ~20% of SQLite3; SQLite3's writer lock costs
+  transaction and cut throughput to ~23% of SQLite3; SQLite3's writer lock costs
   busy retries but its per-commit work remains much cheaper.
 
 ### Important fairness caveats for the comparison
@@ -320,16 +341,20 @@ This is a prototype baseline, not an apples-to-apples production comparison:
 
 - **Engine maturity**: SQLite3 is a decades-old C engine with heavily optimized
   B-tree, pager, WAL and SQL execution; Sqlite++ is a Blood prototype.
-- **SQL execution**: both build SQL strings per transaction, but SQLite3 uses its
-  own prepared-statement machinery/parser cache; Sqlite++ re-parses SQL in
-  Blood every time and lacks bind parameters.
+- **SQL execution**: both bind values into constant parameterized SQL now.
+  Sqlite++ calls `prepare_sql` once per worker and clones/binds the Blood AST on
+  every execution; Python `sqlite3` uses its internal prepared-statement cache
+  keyed by SQL text (an implementation-defined cache, not an explicit prepare
+  handle in the harness).
 - **Locking mechanism**: SQLite3 uses a single writer lock + WAL write lock and
   BUSY retries; Sqlite++ uses page-level optimistic validation + whole-file
   `flock` for refresh/commit and WAL replay. "Conflicts" in the table count
   different events.
 - **Concurrency setup**: 16 workers on 12 logical cores (oversubscription);
   Python forks workers after importing sqlite3, while Sqlite++ execs a fresh CLI
-  process per worker. Parent wall includes both startup/teardown costs.
+  process per worker. Parent wall includes both startup/teardown costs. SQLite3
+  connections use a temporary 30 s `busy_timeout` only for startup PRAGMAs, then
+  reset to 0 before timed transactions.
 - **Storage**: all files are on `/tmp` tmpfs, so fsync/durable-disk behavior and
   real disk latency are not represented; SQLite3 auto-checkpoint is disabled;
   Sqlite++ does no checkpoint during worker phases.
@@ -338,7 +363,8 @@ This is a prototype baseline, not an apples-to-apples production comparison:
   can vary noticeably across runs.
 - **Not measured**: memory usage/RSS, WAL/main-file size, disk I/O bytes,
   read queries under concurrency, SQL feature coverage, crash safety during
-  benchmark, and prepared-statement throughput.
+  benchmark, explicit Python `cursor` prepare reuse vs cache behavior, or
+  single-process prepared-statement throughput.
 
 ## 6. Reproducing and extending
 

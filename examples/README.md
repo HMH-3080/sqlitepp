@@ -54,12 +54,13 @@ python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```
 
 Both harnesses fork/spawn N worker processes, run explicit transactions with
-the same SQL strings, and report aggregated committed transactions, conflicts
-(SQLITE_BUSY retries for SQLite3), attempts, wall time and tx/s. Temp databases
-are deleted automatically. Wall time includes worker process startup/reap.
+constant parameterized SQL (`?` placeholders, values bound per transaction),
+and report aggregated committed transactions, conflicts (SQLITE_BUSY retries
+for SQLite3), attempts, wall time and tx/s. Temp databases are deleted
+automatically. Wall time includes worker process startup/reap.
 
-Observed on the 16×2000 run (tmpfs, 12 cores):
-- `disjoint`: SQLite++ 11,494 tx/s (0 conflicts) vs SQLite3 26,139 tx/s (515,263 busy retries — SQLite3 still has a single writer lock, so even different tables contend).
-- `ranges`: SQLite++ 10,715 tx/s (72 conflicts) vs SQLite3 23,924 tx/s.
-- `hot`: SQLite++ 4,783 tx/s (129,287 conflicts / 161,287 attempts) vs SQLite3 23,813 tx/s (604,084 busy retries).
-- SQLite3 is currently ~2.3× faster on disjoint/ranges and ~5× faster on hot; Sqlite++ pays for SQL parsing, shared flock + WAL rescan, and page-level conflict retries on every attempt.
+Observed on the 16×2000 prepared-statement run (tmpfs, 12 cores):
+- `disjoint`: SQLite++ 13,938 tx/s (0 conflicts) vs SQLite3 27,322 tx/s (451,528 busy retries — SQLite3 still has a single writer lock, so even different tables contend).
+- `ranges`: SQLite++ 13,074 tx/s (63 conflicts) vs SQLite3 24,729 tx/s.
+- `hot`: SQLite++ 5,710 tx/s (116,911 conflicts / 148,911 attempts) vs SQLite3 25,046 tx/s (534,867 busy retries).
+- SQLite3 is currently ~1.9× faster on disjoint/ranges and ~4.4× faster on hot; Sqlite++ still pays for AST clone/bind per execution, shared flock + WAL rescan, and page-level conflict retries on every attempt.

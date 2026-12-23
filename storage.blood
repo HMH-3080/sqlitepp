@@ -31,6 +31,10 @@ pub enum Value {
     Null
     Int(i64)
     Text(str)
+    /// Internal parser marker for a `?` bind placeholder. It never reaches
+    /// storage/execution: `Prepared.bind` replaces every marker with a bound
+    /// `Null`/`Int`/`Text` value before a statement runs.
+    Param(u64)
 }
 
 /// Text form used by the CLI: NULL, decimal integer, or the raw string.
@@ -43,6 +47,7 @@ pub fn Value.render(v: Value) -> str {
             s
         },
         .Text(t) => t.clone(),
+        .Param(_) => "?",
     }
 }
 
@@ -142,6 +147,7 @@ pub fn encode_row(values: Vec<Value>) -> std.bytes.Bytes {
                 out.push_u32_le(text.len().to_u32())
                 out.push_str(text)
             },
+            .Param(_) => out.push_byte(0),
         }
     }
     out

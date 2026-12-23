@@ -146,6 +146,7 @@ priv struct Token {
 struct Parser {
     toks: Vec<Token>
     pos: u64
+    params: u64
 }
 
 priv fn is_word_start(c: u8) -> bool {
@@ -240,7 +241,7 @@ priv fn lex_sql(sql: str) -> Vec<Token> fails { Error } {
             i += 2
             continue
         }
-        if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' || c == '<' || c == '>' || c == '-' || c == '.' {
+        if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' || c == '<' || c == '>' || c == '-' || c == '.' || c == '?' {
             let text: str = sql[i..i + 1].clone()
             toks.push(Token { kind: .Sym, text, num: 0 })
             i += 1
@@ -309,6 +310,12 @@ priv fn take_col_ref(mut p: Parser) -> str fails { Error } {
 }
 
 priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
+    if tok_is_sym(p, "?") {
+        let idx = p.params
+        p.params += 1
+        p.pos += 1
+        return Value.Param(idx)
+    }
     if p.toks[p.pos].kind is .Str {
         let s: str = p.toks[p.pos].text.clone()
         p.pos += 1
@@ -337,10 +344,130 @@ priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
 
 pub fn parse_sql(sql: str) -> Stmt fails { Error } {
     let toks = lex_sql(sql)?
-    let p = Parser { toks, pos: 0 }
+    let p = Parser { toks, pos: 0, params: 0 }
     let stmt = parse_stmt(mut p)?
     if !at_end(p) { fail Error.Sql { msg: "unexpected trailing tokens" } }
+    if p.params > 0 { fail Error.Sql { msg: "parameters require a prepared statement" } }
     stmt
+}
+
+/// A parsed SQL statement that may contain `?` bind placeholders. Parsing
+/// happens once; `bind` clones the AST and replaces placeholders with supplied
+/// values, so the statement can be reused across transactions/calls.
+pub struct Prepared {
+    priv stmt: Stmt
+    priv param_count: u64
+}
+
+pub fn Prepared.param_count(p: Prepared) -> u64 {
+    p.param_count
+}
+
+/// Parses `sql` once, allowing `?` placeholders in literal positions.
+pub fn prepare_sql(sql: str) -> Prepared fails { Error } {
+    let toks = lex_sql(sql)?
+    let p = Parser { toks, pos: 0, params: 0 }
+    let stmt = parse_stmt(mut p)?
+    if !at_end(p) { fail Error.Sql { msg: "unexpected trailing tokens" } }
+    Prepared { stmt, param_count: p.params }
+}
+
+priv fn bind_value(v: Value, params: Vec<Value>) -> Value {
+    match v {
+        .Param(i) => if i < params.len() { params[i].clone() } else { Value.Null },
+        .Null => Value.Null,
+        .Int(n) => Value.Int(n),
+        .Text(t) => Value.Text(t.clone()),
+    }
+}
+
+priv fn bind_values(move values: Vec<Value>, params: Vec<Value>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for v in values { out.push(bind_value(v, params)) }
+    out
+}
+
+priv fn bind_where(move cond: Where, params: Vec<Value>) -> Where fails { Error } {
+    let Where { nodes: old_nodes, root } = cond
+    let nodes: Vec<ExprNode> = []
+    for node in old_nodes {
+        nodes.push(bind_expr(node.clone(), params)?)
+    }
+    Where { nodes, root }
+}
+
+priv fn bind_expr(move node: ExprNode, params: Vec<Value>) -> ExprNode fails { Error } {
+    match node {
+        .Pred { col, op, value } => ExprNode.Pred { col, op, value: bind_value(value, params) },
+        .ColCmp { left, op, right } => ExprNode.ColCmp { left, op, right },
+        .AggCmp { call, op, value } => ExprNode.AggCmp { call, op, value: bind_value(value, params) },
+        .IsNull { col, not } => ExprNode.IsNull { col, not },
+        .In { col, values, not } => ExprNode.In { col, values: bind_values(values, params), not },
+        .Between { col, low, high, not } => ExprNode.Between { col, low: bind_value(low, params), high: bind_value(high, params), not },
+        .Like { col, pattern, not } => ExprNode.Like { col, pattern, not },
+        .InSub { col, sub, not } => ExprNode.InSub { col, sub: bind_stmt(sub, params)?, not },
+        .Exists { sub } => ExprNode.Exists { sub: bind_stmt(sub, params)? },
+        .And { left, right } => ExprNode.And { left, right },
+        .Or { left, right } => ExprNode.Or { left, right },
+        .Not { child } => ExprNode.Not { child },
+    }
+}
+
+priv fn bind_table_ref(move table: TableRef, params: Vec<Value>) -> TableRef fails { Error } {
+    let TableRef { name, alias, subs } = table
+    let new_subs: Vec<Stmt> = []
+    for s in subs { new_subs.push(bind_stmt(s.clone(), params)?) }
+    TableRef { name, alias, subs: new_subs }
+}
+
+priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
+    match stmt {
+        .Create { table, cols } => Stmt.Create { table, cols },
+        .CreateIndex { name, table, cols, unique } => Stmt.CreateIndex { name, table, cols, unique },
+        .DropTable { table } => Stmt.DropTable { table },
+        .DropIndex { name } => Stmt.DropIndex { name },
+        .AlterRename { table, new_name } => Stmt.AlterRename { table, new_name },
+        .AlterAddColumn { table, col, kind } => Stmt.AlterAddColumn { table, col, kind },
+        .Insert { table, cols, rows } => {
+            let new_rows: Vec<Vec<Value>> = []
+            for row in rows { new_rows.push(bind_values(row.clone(), params)) }
+            Stmt.Insert { table, cols, rows: new_rows }
+        },
+        .Update { table, sets, cond } => {
+            let new_sets: Vec<Assignment> = []
+            for a in sets {
+                new_sets.push(Assignment { col: a.col.clone(), value: bind_value(a.value, params) })
+            }
+            Stmt.Update { table, sets: new_sets, cond: bind_where(cond, params)? }
+        },
+        .Delete { table, cond } => Stmt.Delete { table, cond: bind_where(cond, params)? },
+        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => {
+            let new_table = bind_table_ref(table, params)?
+            let new_joins: Vec<JoinClause> = []
+            for j in joins {
+                let JoinClause { kind, table: jt, cond: jc } = j
+                new_joins.push(JoinClause { kind, table: bind_table_ref(jt.clone(), params)?, cond: bind_where(jc.clone(), params)? })
+            }
+            Stmt.Select {
+                table: new_table, joins: new_joins, cols, distinct,
+                cond: bind_where(cond, params)?, group_by, having: bind_where(having, params)?,
+                order_by, limit, offset,
+            }
+        },
+        .Vacuum => Stmt.Vacuum,
+        .Begin => Stmt.Begin,
+        .Commit => Stmt.Commit,
+        .Rollback => Stmt.Rollback,
+    }
+}
+
+/// Binds values to placeholders and returns a concrete statement ready for
+/// execution. Fails if the parameter count differs from the prepared count.
+pub fn Prepared.bind(p: Prepared, params: Vec<Value>) -> Stmt fails { Error } {
+    if params.len() != p.param_count {
+        fail Error.Sql { msg: "expected ${p.param_count} parameters, got ${params.len()}" }
+    }
+    bind_stmt(move p.stmt.clone(), params)?
 }
 
 priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {

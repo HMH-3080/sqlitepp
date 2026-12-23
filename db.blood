@@ -236,6 +236,7 @@ priv fn sql_literal(v: Value) -> str fails { Error } {
             s
         },
         .Text(t) => sql_quote(t)?,
+        .Param(_) => "?",
     }
 }
 
@@ -426,6 +427,18 @@ pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs } f
 /// statements are rejected here because the handle itself is the transaction.
 pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let stmt = parse_sql(sql)?
+    exec_sql_tx_stmt(mut tx, db, move stmt)?
+}
+
+/// Executes a prepared statement inside the explicit transaction, binding
+/// `params` to its `?` placeholders without re-parsing SQL. Transaction-control
+/// statements are rejected like `SqlTx.exec`.
+pub fn SqlTx.exec_prepared(mut tx: SqlTx, db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let stmt = p.bind(params)?
+    exec_sql_tx_stmt(mut tx, db, move stmt)?
+}
+
+priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
     match stmt {
         .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
         .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
@@ -440,6 +453,17 @@ pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys
 /// (writes retry up to 16 times on optimistic conflicts; SELECT uses a snapshot).
 pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let stmt = parse_sql(sql)?
+    exec_dispatch(mut db, move stmt)?
+}
+
+/// Executes a prepared statement with bound values (auto-commit/session
+/// semantics identical to `Db.exec`, without re-parsing SQL).
+pub fn Db.exec_prepared(mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let stmt = p.bind(params)?
+    exec_dispatch(mut db, move stmt)?
+}
+
+priv fn exec_dispatch(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
     match stmt {
         .Begin => exec_session_begin(mut db)?,
         .Commit => exec_session_commit(mut db)?,
@@ -709,6 +733,7 @@ priv fn check_value(v: Value, kind: ColKind) -> bool {
         .Null => true,
         .Int(_) => kind is .Int,
         .Text(_) => kind is .Text,
+        .Param(_) => false,
     }
 }
 
@@ -841,6 +866,7 @@ priv fn index_key_for(v: Value, kind: ColKind) -> Option<u64> {
         .Null => .None,
         .Int(n) => if kind is .Int { .Some(btree_key_of_rowid(n)) } else { .None },
         .Text(s) => if kind is .Text { .Some(text_prefix_key(s)) } else { .None },
+        .Param(_) => .None,
     }
 }
 
@@ -859,6 +885,7 @@ priv fn composite_key_values(vals: Vec<Value>) -> Option<u64> {
                 b.push_u32_le(s.len().to_u32())
                 b.push_str(s)
             },
+            .Param(_) => return .None,
         }
     }
     .Some(std.hash.xxh64(b.view_of(), 0x9e37_79b9_7f4a_7c15))
@@ -947,6 +974,7 @@ priv fn same_col_value(a: Value, b: Value) -> bool {
             _ => false,
         },
         .Null => false,
+        .Param(_) => false,
     }
 }
 
@@ -1407,6 +1435,7 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
                     key = btree_key_of_rowid(n)
                 },
                 .Text(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
+                .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
             }
         } else {
             let n = next_auto
@@ -1507,16 +1536,19 @@ priv fn tri_or(a: Tri, b: Tri) -> Tri {
 
 priv fn pred_tri(cell_val: Value, op: CmpOp, lit: Value) -> Tri {
     match cell_val {
+        .Param(_) => .U,
         .Null => .U,
         .Int(n) => match lit {
             .Int(m) => if cmp_int(n, op, m) { .T } else { .F },
             .Null => .U,
             .Text(_) => .F,
+            .Param(_) => .U,
         },
         .Text(s) => match lit {
             .Text(t) => if cmp_text(s, t, op) { .T } else { .F },
             .Null => .U,
             .Int(_) => .F,
+            .Param(_) => .U,
         },
     }
 }
@@ -1588,6 +1620,7 @@ priv fn eval_like(cell: Value, pattern: str, not: bool) -> Tri {
         .Null => .U,
         .Text(s) => if like_match_ci(s, pattern) { .T } else { .F },
         .Int(_) => .F,
+        .Param(_) => .U,
     }
     if not { tri_not(res) } else { res }
 }
@@ -1758,12 +1791,15 @@ priv fn cmp_value_sql(a: Value, b: Value) -> std.Ordering {
             .Null => .Greater,
             .Int(y) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
             .Text(_) => .Less,
+            .Param(_) => .Less,
         },
         .Text(x) => match b {
             .Null => .Greater,
             .Int(_) => .Greater,
             .Text(y) => std.text.cmp(x, y),
+            .Param(_) => .Greater,
         },
+        .Param(_) => .Equal,
     }
 }
 
@@ -1806,6 +1842,7 @@ priv fn values_equal(a: Value, b: Value) -> bool {
             .Text(y) => x == y,
             _ => false,
         },
+        .Param(_) => false,
     }
 }
 
@@ -2097,6 +2134,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
                 .Int(n) => { new_key = btree_key_of_rowid(n) },
                 .Null => { fail Error.Sql { msg: "INTEGER PRIMARY KEY cannot be NULL" } },
                 .Text(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
+                .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
             }
         }
         new_rows.push(PreparedInsert { key: new_key, row: nr })
@@ -2397,6 +2435,7 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
                                         found = true
                                     }
                                 },
+                                .Param(_) => return [],
                             }
                         }
                         pi += 1
@@ -2571,6 +2610,7 @@ priv fn infer_col_kind(rows: Vec<Vec<Value>>, j: u64) -> ColKind {
             .Text(_) => return .Text,
             .Int(_) => return .Int,
             .Null => {},
+            .Param(_) => {},
         }
         i += 1
     }

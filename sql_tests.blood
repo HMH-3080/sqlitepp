@@ -2136,3 +2136,106 @@ test "SQL composite indexes: creation, equality lookup, unique constraints and v
         assert t_sql_fails(mut db, "INSERT INTO items VALUES (12, 1, 'x', 1)")?
     }
 }
+
+test "prepared statements bind parameters across DML, WHERE, subqueries and reuse" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-prepared")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, val INTEGER)")?)?
+
+        let ins = prepare_sql("INSERT INTO items VALUES (?, ?, ?)")?
+        assert ins.param_count() == 3
+        t_changed(db.exec_prepared(ins, [Value.Int(1), Value.Text("aa"), Value.Int(10)])?)?
+        t_changed(db.exec_prepared(ins, [Value.Int(2), Value.Text("bb"), Value.Int(12)])?)?
+
+        let upd = prepare_sql("UPDATE items SET name = ?, val = ? WHERE id = ?")?
+        assert upd.param_count() == 3
+        let u1 = db.exec_prepared(upd, [Value.Text("aa"), Value.Int(11), Value.Int(1)])?
+        assert t_affected(u1)? == 1
+        // Reuse the same prepared statement with different values.
+        let u2 = db.exec_prepared(upd, [Value.Text("bb"), Value.Int(12), Value.Int(2)])?
+        assert t_affected(u2)? == 1
+
+        // WHERE comparison + IN + BETWEEN placeholders, reused over rename.
+        let sel = prepare_sql("SELECT id FROM items WHERE val >= ? AND name IN (?, ?) AND id BETWEEN ? AND ? ORDER BY id")?
+        assert sel.param_count() == 5
+        let (_, r1) = t_rows(db.exec_prepared(sel, [
+            Value.Int(10), Value.Text("aa"), Value.Text("bb"), Value.Int(1), Value.Int(2),
+        ])?)?
+        assert r1.len() == 2 && t_is_int(r1[0][0], 1) && t_is_int(r1[1][0], 2)
+        let (_, r2) = t_rows(db.exec_prepared(sel, [
+            Value.Int(100), Value.Text("aa"), Value.Text("bb"), Value.Int(1), Value.Int(2),
+        ])?)?
+        assert r2.len() == 0
+
+        // Subquery/derived parameters and aggregate parameter.
+        let sub = prepare_sql("SELECT d.id FROM (SELECT id, val FROM items WHERE val > ?) AS d WHERE d.id IN (SELECT id FROM items WHERE name = ?) ORDER BY d.id")?
+        assert sub.param_count() == 2
+        let (_, rs) = t_rows(db.exec_prepared(sub, [Value.Int(0), Value.Text("aa")])?)? 
+        assert rs.len() == 1 && t_is_int(rs[0][0], 1)
+        let agg = prepare_sql("SELECT COUNT(*) AS n, SUM(val) AS total FROM items WHERE val >= ?")?
+        let (_, ra) = t_rows(db.exec_prepared(agg, [Value.Int(10)])?)? 
+        assert t_is_int(ra[0][0], 2) && t_is_int(ra[0][1], 23)
+
+        // Reuse inside an explicit transaction and rollback.
+        let tx = db.begin_tx(.Snapshot)?
+        let tx_ins = tx.exec_prepared(db, ins, [Value.Int(3), Value.Text("cc"), Value.Null])?
+        t_changed(tx_ins)?
+        let tx_upd = tx.exec_prepared(db, upd, [Value.Text("rolled"), Value.Int(99), Value.Int(1)])?
+        assert t_affected(tx_upd)? == 1
+        t_committed(db.commit_tx(move tx)?)?
+        let tx2 = db.begin_tx(.Snapshot)?
+        let tx_upd2 = tx2.exec_prepared(db, upd, [Value.Text("gone"), Value.Int(98), Value.Int(1)])?
+        assert t_affected(tx_upd2)? == 1
+        db.rollback_tx(move tx2)
+
+        let (_, rf) = t_rows(db.exec("SELECT name, val FROM items WHERE id = 1")?)?
+        assert t_is_text(rf[0][0], "rolled") && t_is_int(rf[0][1], 99)
+        let (_, rn) = t_rows(db.exec("SELECT val FROM items WHERE id = 3")?)?
+        assert rn.len() == 1 && t_is_null(rn[0][0])
+
+        // NULL bind on a nullable column and multi-row insert placeholders.
+        let ins2 = prepare_sql("INSERT INTO items VALUES (?, ?, ?), (?, ?, ?)")?
+        assert ins2.param_count() == 6
+        t_changed(db.exec_prepared(ins2, [
+            Value.Int(4), Value.Text("dd"), Value.Null,
+            Value.Int(5), Value.Text("ee"), Value.Int(50),
+        ])?)?
+
+        // Wrong bind count, unbound placeholders outside prepared and type mismatch.
+        let bad_count: bool = try {
+            let _ = db.exec_prepared(ins, [Value.Int(1)])?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad_count
+        let unbound: bool = try {
+            let _ = db.exec("SELECT id FROM items WHERE id = ?")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert unbound
+        let parsed_unbound: bool = try {
+            let _ = parse_sql("SELECT id FROM items WHERE id = ?")?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert parsed_unbound
+        let bad_type: bool = try {
+            let _ = db.exec_prepared(ins, [Value.Int(9), Value.Int(1), Value.Int(1)])?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad_type
+
+        // Prepared transaction control is rejected inside an explicit handle.
+        let begin_prep = prepare_sql("BEGIN")?
+        let tx3 = db.begin_tx(.Snapshot)?
+        let rejected: bool = try {
+            let _ = tx3.exec_prepared(db, begin_prep, [])?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert rejected
+        db.rollback_tx(move tx3)
+    }
+}

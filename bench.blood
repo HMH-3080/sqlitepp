@@ -289,24 +289,33 @@ priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str n
     let conflicts: u64 = 0
     let attempts: u64 = 0
     let done: u64 = 0
+    // Parse once per worker; each attempt binds values into the prepared AST.
+    let update_sql: str = if mode == "disjoint" {
+        let wid: u64 = worker_id + 1
+        "UPDATE bench_mw_w${wid} SET val = ? WHERE id = 1"
+    } else if mode == "ranges" {
+        "UPDATE bench_mw_shared SET val = ? WHERE id = ?"
+    } else {
+        "UPDATE bench_mw_hot SET val = ? WHERE id = ?"
+    }
+    let prepared = prepare_sql(update_sql)?
     while done < txns {
         let tx_index: u64 = done + 1
-        let sql: str = if mode == "disjoint" {
-            let wid: u64 = worker_id + 1
-            "UPDATE bench_mw_w${wid} SET val = ${tx_index} WHERE id = 1"
-        } else if mode == "ranges" {
-            let id: u64 = worker_id * txns + tx_index
-            "UPDATE bench_mw_shared SET val = ${tx_index} WHERE id = ${id}"
-        } else {
-            let id: u64 = worker_id + 1
-            "UPDATE bench_mw_hot SET val = ${tx_index} WHERE id = ${id}"
-        }
         let committed = false
         while !committed {
             attempts += 1
+            let params: Vec<Value> = if mode == "disjoint" {
+                [Value.Int(tx_index.to_i64())]
+            } else if mode == "ranges" {
+                let id: u64 = worker_id * txns + tx_index
+                [Value.Int(tx_index.to_i64()), Value.Int(id.to_i64())]
+            } else {
+                let id: u64 = worker_id + 1
+                [Value.Int(tx_index.to_i64()), Value.Int(id.to_i64())]
+            }
             let tx = db.begin_tx(.Snapshot)?
             let res: Result<ExecResult, Error> = try {
-                .Ok(tx.exec(db, sql)?)
+                .Ok(tx.exec_prepared(db, prepared, params)?)
             } catch { err => .Err(err) }
             let out = match res {
                 .Ok(r) => r,
@@ -404,6 +413,8 @@ priv fn mw_line(mut out: str, mode: str, workers: u64, txns: u64, committed: u64
 }
 
 /// Multi-writer benchmark over three contention patterns:
+/// Workers prepare their `UPDATE` once per process and bind values with
+/// `Prepared.bind` on every attempt (no per-transaction SQL parsing).
 /// - `disjoint`: each worker updates its own table (separate B-tree pages).
 /// - `ranges`: workers update disjoint contiguous row ranges in one shared table.
 /// - `hot`: workers update their own row in the same single leaf page (disjoint
