@@ -88,9 +88,32 @@ recent Node (tested on Node 26).
 | Express 2 workers | 2,674 | **6,373** | 0.42× | 13.05 ms | **5.94 ms** | 0 / 13,470 vs 0 / 31,907 |
 
 All runs conserved balance (16,000,000), checkpointed during traffic, and passed
-backup/restore verification. Ordinary SQLite is faster on this simple HTTP
-CRUD/tiny-transfer workload; engine-level multi-writer wins are documented in
-`BENCHMARKS.md`, and the gap is mostly driver/SQL/cache overhead to close in M7/M8.
+backup/restore verification.
+
+### Higher-concurrency comparison (8 workers × 32 VUs × 5s, tmpfs)
+
+At 2 workers SQLite wins simple CRUD/tiny-transfer traffic (mature C driver).
+Increasing app workers to 8 flips the result toward Sqlite++'s multi-writer engine:
+
+| workload | stack | Sqlite++ req/s | SQLite3 req/s | ratio | Sqlite++ p95 | SQLite3 p95 |
+|---|---|---:|---:|---:|---:|---:|
+| mixed, 16 accounts | FastAPI 8w | **3,739** | 3,115 | **1.20×** | 20.30 ms | 35.62 ms |
+| mixed, 16 accounts | Express 8w | **9,075** | 6,993 | **1.30×** | 7.37 ms | 14.37 ms |
+| transfers only, 256 accounts | FastAPI 8w | **3,333** | 1,577 | **2.11×** | 20.17 ms | 83.72 ms |
+| transfers only, 256 accounts | Express 8w | **5,850** | 4,083 | **1.43×** | 10.78 ms | 27.50 ms |
+
+Reproduce:
+
+```sh
+python3 examples/web/loadtest.py --app fastapi --python /tmp/sqlpp-web-venv/bin/python \
+  --workers 8 --vus 32 --duration 5s --mix mixed --accounts 16
+python3 examples/web/loadtest.py --app fastapi-sqlite --python /tmp/sqlpp-web-venv/bin/python \
+  --workers 8 --vus 32 --duration 5s --mix mixed --accounts 16
+# write-heavy: add --mix transfers --accounts 256 (and express/express-sqlite)
+```
+
+All 8 goes: 0 HTTP failures, balance conserved, checkpoint during traffic Done,
+backup/restore PASS. See `BENCHMARKS.md` for full caveats.
 
 ### k6 scripts
 

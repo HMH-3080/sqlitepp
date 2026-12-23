@@ -44,7 +44,7 @@ SQLite3's single writer lock is held for the whole `BEGIN IMMEDIATE` transaction
 
 ### Web-app layer comparison (FastAPI + Express samples, k6 16 VUs × 5s, 2 workers)
 
-Recorded in `BENCHMARKS.md` (`M6d-sqlite`): equivalent apps backed by ordinary SQLite3 (`WAL`, `synchronous=FULL`, `busy_timeout=5000`, `BEGIN IMMEDIATE`) run the same k6 workload. In this simple CRUD/tiny-transfer HTTP test SQLite is faster at the app layer: FastAPI **2,296 vs 1,907 req/s** (0.83×) and Express **6,373 vs 2,674 req/s** (0.42×), with 0 failures and balance conservation on both. The engine-level multi-writer lead is real, but translating it to web throughput needs SQL/planner and driver/cache optimization (M7/M8); see the honest interpretation and caveats in `BENCHMARKS.md`.
+Recorded in `BENCHMARKS.md` (`M6d-sqlite` / `M6d-8w`): equivalent apps backed by ordinary SQLite3 (`WAL`, `synchronous=FULL`, `busy_timeout=5000`, `BEGIN IMMEDIATE`) run the same k6 workload. At **2 workers** SQLite wins the simple CRUD/tiny-transfer test (FastAPI 2,296 vs 1,907 req/s, 0.83×; Express 6,373 vs 2,674, 0.42×) — app-driver/FFI overhead dominates. At **8 workers × 32 VUs** the multi-writer advantage flips the result: Sqlite++ leads mixed traffic **1.20× / 1.30×** (FastAPI 3,739 vs 3,115; Express 9,075 vs 6,993) and write-heavy atomic transfers **2.11× / 1.43×** (FastAPI 3,333 vs 1,577; Express 5,850 vs 4,083) with much lower p95/max latency. All runs 0 failures, balance conserved, checkpoint during traffic Done, backup/restore PASS; see honest interpretation/caveats in `BENCHMARKS.md`.
 
 ### Fairness caveats
 ### Fairness caveats

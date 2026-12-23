@@ -17,6 +17,13 @@ Done in M4zk (SimFs shared active-write fault injection + shared index-write poi
 - `publish_tx` now marks the engine poisoned if appending the auxiliary `<path>-idx` entries fails after the WAL sync (ambiguous IO state; reopen recovers the committed WAL transaction or baseline).
 - `fault_tests.blood` adds a shared-mode SimFs test: 8 `Disk.crash` seeds after a shared commit keep committed pages; an `eio_at` sweep (1..24) with `drop_dirty_on_sync_eio` during shared commit asserts either clean commit or `Error.Io` + `Engine.is_poisoned` + read rejection, followed by crash seeds and shared reopen recovering txid1 baseline or txid2 pages. Suite **93 tests**.
 
+Done in M6d-8w (higher concurrency k6 comparison):
+
+- k6 scripts gained `MIX` env (`mixed`, `transfers`, `writes`, `orders`, `reads`) and `loadtest.py` gained `--mix`; re-ran both Sqlite++ and ordinary SQLite3 apps with **8 workers × 32 VUs × 5s**:
+  - Mixed (16 accounts): FastAPI Sqlite++ **3,739** vs SQLite 3,115 req/s (**1.20×**, p95 20.3 vs 35.6ms, max 111 vs 630ms); Express **9,075** vs 6,993 (**1.30×**, p95 7.37 vs 14.37ms).
+  - Write-heavy transfers only (256 accounts): FastAPI **3,333** vs 1,577 req/s (**2.11×**, p95 20.2 vs 83.7ms, max 67.5ms vs 1.13s); Express **5,850** vs 4,083 (**1.43×**, p95 10.8 vs 27.5ms).
+  - All 0 HTTP failures, balance conserved, checkpoint during traffic Done, backup/restore PASS. Conclusion: low-concurrency CRUD is driver-bound (SQLite mature library wins), while under 8-worker write contention SQLite's single writer lock queues (large tail latency) and Sqlite++ optimistic multi-writer keeps throughput and tail latency better. Recorded in BENCHMARKS/README/examples/web/README; caveats tmpfs single sample, sync app handlers, SQLite busy_timeout=5000.
+
 Done in M6d-sqlite (equivalent ordinary-SQLite web apps + comparison):
 
 - Added `examples/web/fastapi_sqlite` (`sqlite3` WAL/synchronous=FULL/busy_timeout=5000/BEGIN IMMEDIATE) and `examples/web/express_sqlite` (`node:sqlite` DatabaseSync + cluster) with the same schema/endpoints/retry/backup/checkpoint behavior as the Sqlite++ samples; `examples/web/loadtest.py` supports `--app fastapi-sqlite|express-sqlite` and verifies SQLite backups via `sqlite3` restore copy.

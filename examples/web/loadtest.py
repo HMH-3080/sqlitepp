@@ -146,6 +146,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--python", default=sys.executable, help="interpreter with fastapi/uvicorn for FastAPI app")
     ap.add_argument("--k6", default=os.environ.get("K6", "k6"))
+    ap.add_argument("--mix", choices=["mixed", "transfers", "writes", "orders", "reads"], default="mixed")
     ap.add_argument("--keep", action="store_true", help="keep DB/backup files")
     args = ap.parse_args()
 
@@ -195,7 +196,7 @@ def main() -> int:
         code, before = http_json("GET", base + "/admin/summary")
         if code != 200:
             raise RuntimeError(f"initial summary failed: {code} {before}")
-        print(f"app={app_name} backend={backend} workers={args.workers} health={health} initial={before}")
+        print(f"app={app_name} backend={backend} workers={args.workers} vus={args.vus} duration={args.duration} mix={args.mix} accounts={args.accounts} health={health} initial={before}")
 
         k6_cmd = [
             args.k6, "run", "--quiet",
@@ -203,6 +204,7 @@ def main() -> int:
             "-e", f"VUS={args.vus}",
             "-e", f"DURATION={args.duration}",
             "-e", f"ACCOUNTS={args.accounts}",
+            "-e", f"MIX={args.mix}",
             str(WEB / "k6" / f"{base_app}.js"),
         ]
         k6_proc = subprocess.Popen(k6_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

@@ -574,6 +574,26 @@ Both apps in all runs: 0 HTTP failures, balance conserved at 16,000,000, checkpo
 
 **Interpretation (honest):** on this simple CRUD + tiny-transfer HTTP workload, ordinary SQLite is faster than Sqlite++ at the app layer — especially Express (Node built-in SQLite is C++ prepared statements; Sqlite++ Node driver pays synchronous FFI box/parse/AST-clone/materialized-row overhead and the Express sample prepares SQL per request). SQLite `busy_timeout=5000` absorbs the single-writer serialization because transfers are short; its max latency was worse for Python (131.9 ms vs 50.0 ms) but p95/avg were lower. This does **not** contradict the engine-level multi-writer results (Sqlite++ 1.37–1.70× on explicit write transactions and ~12× when think/business time is held inside a transaction): engine advantage has not yet translated through the current synchronous drivers/SQL execution layer for read/CRUD-heavy web traffic. Next engine/API work (M7 SQL + M8 persistent schema/plan/statement caches, fewer FFI crossings, prepared-statement reuse) targets exactly this gap. Both comparisons use tmpfs, single sample, same host; app server overhead included.
 
+### M6d-8w: higher multi-writer concurrency (8 workers × 32 VUs × 5s, tmpfs)
+
+The 2-worker CRUD test above was dominated by driver/SQL overhead (SQLite ahead). Raising the app processes to **8 workers** and VUs to 32 with the same stack/k6 workload shows the multi-writer effect:
+
+**Mixed workload (same mix as 2-worker test, 16 accounts):**
+
+| stack | Sqlite++ req/s | SQLite3 req/s | Sqlite++ / SQLite | Sqlite++ avg / p95 / max | SQLite3 avg / p95 / max | failed checks |
+|---|---:|---:|---:|---|---|---:|
+| FastAPI 8 workers | **3,739** | 3,115 | **1.20×** | 8.31 / 20.30 / 110.98 ms | 10.03 / 35.62 / 630.35 ms | 0 / 0 |
+| Express 8 workers | **9,075** | 6,993 | **1.30×** | 3.31 / 7.37 / 45.34 ms | 4.41 / 14.37 / 136.89 ms | 0 / 0 |
+
+**Write-heavy transfers only (`--mix transfers`, 256 accounts, every request is an atomic transfer):**
+
+| stack | Sqlite++ req/s | SQLite3 req/s | Sqlite++ / SQLite | Sqlite++ avg / p95 / max | SQLite3 avg / p95 / max | failed checks |
+|---|---:|---:|---:|---|---|---:|
+| FastAPI 8 workers | **3,333** | 1,577 | **2.11×** | 9.34 / 20.17 / 67.54 ms | 19.53 / 83.72 / 1,130 ms | 0 / 0 |
+| Express 8 workers | **5,850** | 4,083 | **1.43×** | 5.24 / 10.78 / 44.20 ms | 7.66 / 27.50 / 207.22 ms | 0 / 0 |
+
+All runs: balance conserved, 0 HTTP failures, checkpoint during traffic Done, backup/restore PASS. The trend: at low concurrency/CRUD-heavy load SQLite's mature native library/driver wins; as worker concurrency and write/transaction contention increase, SQLite's single-writer lock queues requests (large p95/max latency) while Sqlite++ optimistic multi-writer commits stay parallel. Caveats: tmpfs single sample, synchronous FastAPI/Express handlers, application retries/locks, SQLite `busy_timeout=5000`, not real-disk. Reproduce with `--workers 8 --vus 32 --duration 5s` (and `--mix transfers --accounts 256`).
+
 ### M5c: group-commit-friendly WAL sync + merged-leaf WAL pages (re-benchmark)
 
 Shared WAL durability fsync moved outside the publish lock (after snap release/unlock) so concurrent writers' fsyncs can coalesce/group; Snapshot leaf-merge commits now write final merged leaf pages directly as full WAL `KIND_PAGE` records (covered by one WAL sync) instead of restaging+fsyncing the lane under the lock. Invalidates CRC-verified across WAL/lane versions; merged-leaf SQL test reopens a fresh engine from WAL. Suite 99 tests.
