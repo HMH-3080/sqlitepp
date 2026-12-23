@@ -147,6 +147,7 @@ def main() -> int:
     ap.add_argument("--python", default=sys.executable, help="interpreter with fastapi/uvicorn for FastAPI app")
     ap.add_argument("--k6", default=os.environ.get("K6", "k6"))
     ap.add_argument("--mix", choices=["mixed", "transfers", "writes", "orders", "reads"], default="mixed")
+    ap.add_argument("--dir", default="/tmp", help="directory for temporary DB/backup/log files (use NVMe path for real-disk tests)")
     ap.add_argument("--keep", action="store_true", help="keep DB/backup files")
     args = ap.parse_args()
 
@@ -155,7 +156,9 @@ def main() -> int:
     default_port = {"fastapi": 18081, "express": 18082, "fastapi-sqlite": 18091, "express-sqlite": 18092}[app_name]
     port = args.port or default_port
     base = f"http://127.0.0.1:{port}"
-    db_path = f"/tmp/{backend}_web_{app_name}_{os.getpid()}.db"
+    work_dir = args.dir
+    os.makedirs(work_dir, exist_ok=True)
+    db_path = os.path.join(work_dir, f"{backend}_web_{app_name}_{os.getpid()}.db")
     backup_path = db_path + ".bak"
     restored_path = db_path + ".restored.db"
     cleanup_db(db_path)
@@ -187,7 +190,7 @@ def main() -> int:
         env["WEB_CONCURRENCY"] = str(args.workers)
         cwd = WEB / ("express_sqlite" if backend == "sqlite" else "express")
 
-    log_path = f"/tmp/{backend}_web_{app_name}_{os.getpid()}.log"
+    log_path = os.path.join(work_dir, f"{backend}_web_{app_name}_{os.getpid()}.log")
     log = open(log_path, "w")
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     k6_proc = None

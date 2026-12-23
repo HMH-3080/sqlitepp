@@ -3165,6 +3165,8 @@ test "SQL views, DEFAULT, AUTOINCREMENT, CHECK and FOREIGN KEY" {
         assert t_sql_fails(mut db, "INSERT INTO child2 VALUES (2, 1)")?
         assert t_sql_fails(mut db, "DELETE FROM parent WHERE id = 2")?
 
+        // VACUUM must preserve checks, FKs, defaults, autoinc and views.
+        t_changed(db.exec("VACUUM")?)?
         // Dump/restore preserves defaults, checks, FKs, autoinc and views.
         let dump = db.dump_sql()?
         assert dump.contains("DEFAULT 7") && dump.contains("CHECK(") && dump.contains("FOREIGN KEY") && dump.contains("CREATE VIEW v_agg")

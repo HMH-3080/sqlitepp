@@ -1,12 +1,15 @@
-CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT, tag TEXT);
+CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT, tag TEXT DEFAULT 'work', CHECK (length(title) > 0));
 CREATE INDEX idx_notes_tag ON notes (tag);
-INSERT INTO notes VALUES (1, 'first', 'hello', 'work'), (2, 'second', 'world', 'home'), (3, 'third', 'again', 'work');
+INSERT INTO notes (id, title, body, tag) VALUES (1, 'first', 'hello', 'work'), (2, 'second', 'world', 'home'), (3, 'third', 'again', 'work');
+INSERT INTO notes (id, title, body, tag) VALUES (1, 'updated', 'hello again', 'work') ON CONFLICT(id) DO UPDATE SET title = excluded.title, body = excluded.body;
 BEGIN;
 UPDATE notes SET title = 'first edited' WHERE id = 1;
 COMMIT;
 .tables
 .schema
-SELECT id, title FROM notes WHERE tag >= 'home' AND tag <= 'work' ORDER BY id;
+SELECT id, title, tag FROM notes WHERE lower(tag) IN ('home', 'work') ORDER BY id;
+.stats
+.integrity_check
 .dump demo_dump.sql
 .backup demo_backup.db
 .checkpoint

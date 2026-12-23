@@ -54,6 +54,8 @@ python3 examples/web/loadtest.py --app fastapi \
 python3 examples/web/loadtest.py --app express --vus 16 --duration 5s --workers 2
 ```
 
+`--dir /path/on/disk` moves temporary DB/backup/log files off `/tmp` (e.g. to an NVMe mount for real-disk measurements; default `/tmp`).
+
 `loadtest.py`:
 1. starts the app with 2 worker processes on a fresh shared DB seeded with 16 accounts (balance 1,000,000 each),
 2. checks `/health` and initial `/admin/summary`,

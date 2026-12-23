@@ -67,6 +67,18 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 | `batch_shared` | **24,505 tx/s** (784,189 row-writes/s) | 20,309 tx/s | **1.21×** | 0 | 110,906 |
 | `batch_insert` | **7,510 tx/s** (240,323 row-writes/s) | 6,623 tx/s | **1.13×** | 0 | 404,473 |
 
+### Realistic mixed OLTP + analytics workload — local NVMe
+
+`examples/real_workload_bench.py`: 8 worker processes × 150 requests (1,200 total; 55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order transactions with balance+stock updates and insert), Python driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE` + `busy_timeout=5000`:
+
+| engine | req/s | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Sqlite++ | **809** | 659 | 541 | 100 | 7.64 ms | 21.66 ms | 125.98 ms | OK |
+| SQLite3 WAL | 431 | 659 | 541 | 0 | 0.32 ms | 4.70 ms | 2,340 ms | OK |
+| ratio | **1.88×** | | | | | | | |
+
+On tmpfs (`8 × 100`) SQLite3 wins tiny-query reads (5,852 vs 1,523 req/s). Full methodology/caveats in [BENCHMARKS.md](BENCHMARKS.md).
+
 ### Web app samples — FastAPI + Express under k6, 8 workers × 32 VUs × 5s
 
 Equivalent apps on **ordinary SQLite3** (WAL, `synchronous=FULL`, `busy_timeout=5000`, `BEGIN IMMEDIATE`) run the exact same k6 workload and checks.

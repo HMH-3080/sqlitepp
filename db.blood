@@ -4279,12 +4279,23 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
         let built = btree_bulk_build(e, mut tx, move es, next_id)?
         let meta_id = built.next_page
         write_meta_root(mut tx, meta_id, built.root)?
+        let fks_copy: Vec<ForeignKey> = []
+        let fki: u64 = 0
+        while fki < info.fks.len() {
+            let fk = info.fks[fki]
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fki += 1
+        }
         new_tables.push(TableInfo {
             name: info.name.clone(),
             root: built.root,
             meta: meta_id,
             pk_col: info.pk_col,
             cols: info.cols.clone(),
+            checks: info.checks.clone(),
+            fks: fks_copy,
+            autoinc: info.autoinc,
+            autoinc_next: info.autoinc_next,
         })
         next_id = meta_id + 1
         t += 1
@@ -4308,7 +4319,14 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
         next_id = meta_id + 1
         k += 1
     }
-    let fresh = Catalog { tables: new_tables, indexes: new_indexes, free_head: NONE_PAGE }
+    let views_copy: Vec<ViewInfo> = []
+    let vi: u64 = 0
+    while vi < catalog.views.len() {
+        let v = catalog.views[vi]
+        views_copy.push(ViewInfo { name: v.name.clone(), sql: v.sql.clone() })
+        vi += 1
+    }
+    let fresh = Catalog { tables: new_tables, indexes: new_indexes, free_head: NONE_PAGE, views: views_copy }
     write_catalog(mut tx, fresh)?
     if old_pages > next_id {
         let zero = std.bytes.Bytes.zeroed(PAGE_SIZE)

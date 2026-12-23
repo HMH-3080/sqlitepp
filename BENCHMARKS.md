@@ -538,6 +538,30 @@ leads `disjoint`/`ranges` by ~5–6%.
 - Not measured: RSS/memory, WAL/main-file size, disk I/O bytes, concurrent
   reads, SQL feature coverage, crash safety during benchmark.
 
+### Realistic mixed OLTP + analytics workload (local NVMe)
+
+`examples/real_workload_bench.py` creates an accounts/products/orders schema
+(100 accounts, 100 products, 500 seeded orders; CHECK/UNIQUE/secondary indexes)
+and runs 8 separate worker processes × 150 requests (1,200 total; 55% read-only
+point/join/correlated-subquery/grouped-scan queries, 45% explicit order
+transactions: read balance/product, update balance+stock, insert order, commit;
+conflict/retry handling and parent invariant verification). Local encrypted btrfs
+NVMe (88% full), Python driver layer (Sqlite++ ctypes vs stdlib sqlite3),
+SQLite3 WAL `synchronous=FULL` + `BEGIN IMMEDIATE` + `busy_timeout=5000`:
+
+| engine | req/s | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Sqlite++ | **809** | 659 | 541 | 100 | 7.64 ms | 21.66 ms | 125.98 ms | OK (`orders=1041`, `new_total=1,062,924`, balance/stock exact) |
+| SQLite3 WAL | 431 | 659 | 541 | 0 | 0.32 ms | 4.70 ms | 2,340.00 ms | OK |
+| ratio | **1.88×** | | | | | | | |
+
+On tmpfs the same workload with `8 × 100` is SQLite3-favored: 5,852 vs 1,523
+req/s (0.26×) because tiny reads are dominated by the Python ctypes vs native
+sqlite3 overhead and durable writes are cheap on tmpfs. Caveats: Python driver
+benchmark, single sample, 88%-full encrypted zstd btrfs, no CPU affinity; read
+p50/p95 favor native SQLite while Sqlite++ wins throughput and avoids SQLite's
+multi-second lock-wait max latency on NVMe.
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200
