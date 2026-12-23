@@ -134,9 +134,16 @@ priv fn run_repl(move db: Db) -> u8 needs { std.sys.Fs, std.sys.Stdio, ShmLockSy
     0
 }
 
+priv fn bench_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("SQLPP_BENCH_DIR") {
+        .Some(d) => d,
+        .None => "/tmp",
+    }
+}
+
 priv fn remove_bench_files(path: str) -> () needs { std.sys.Fs, ShmLockSys } fails { std.sys.IoError } {
     cleanup_lane_files(path)
-    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum", "$path-idx", "$path-alloc", "$path-lanes", "$path-shm"]
+    let files: Vec<str> = [path.clone(), "$path-wal", "$path-lock", "$path-snaps", "$path-sum", "$path-idx", "$path-alloc", "$path-lanes", "$path-shm", "$path-meta"]
     for f in files {
         if std.sys.Fs.exists(f)? {
             std.sys.Fs.remove(f)?
@@ -181,7 +188,8 @@ priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
         let txns: u64 = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 300u64 } else { 300u64 }
         let batch: u64 = if args.len() >= 4 { std.num.parse_u64(args[3]) ?? 32u64 } else { 32u64 }
         let pid = std.os.current_pid()
-        let bench_path = "/tmp/sqlpp-bench-heavy-${pid}.db"
+        let bench_dir = bench_root()
+        let bench_path = "${bench_dir}/sqlpp-bench-heavy-${pid}.db"
         let phases: Vec<str> = [
             "$bench_path.batch_tables", "$bench_path.batch_shared", "$bench_path.batch_insert",
         ]
@@ -248,7 +256,8 @@ priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
         let workers: u64 = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 16u64 } else { 16u64 }
         let txns: u64 = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 200u64 } else { 200u64 }
         let pid = std.os.current_pid()
-        let bench_path = "/tmp/sqlpp-bench-profile-${pid}.db"
+        let bench_dir = bench_root()
+        let bench_path = "${bench_dir}/sqlpp-bench-profile-${pid}.db"
         remove_bench_files(bench_path)?
         let res: Result<str, Error> = try {
             .Ok(profile_report(bench_path, workers, txns)?)
@@ -270,7 +279,8 @@ priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
         let txns: u64 = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 50u64 } else { 50u64 }
         let think: u64 = if args.len() >= 4 { std.num.parse_u64(args[3]) ?? 2000u64 } else { 2000u64 }
         let pid = std.os.current_pid()
-        let bench_path = "/tmp/sqlpp-bench-app-${pid}.db"
+        let bench_dir = bench_root()
+        let bench_path = "${bench_dir}/sqlpp-bench-app-${pid}.db"
         remove_bench_files(bench_path)?
         let res: Result<str, Error> = try {
             .Ok(app_benchmark_report(bench_path, workers, txns, think)?)
@@ -311,7 +321,8 @@ priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
     if args[0] == "--bench-scaling" {
         let txns: u64 = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 500u64 } else { 500u64 }
         let pid = std.os.current_pid()
-        let bench_path = "/tmp/sqlpp-bench-scaling-${pid}.db"
+        let bench_dir = bench_root()
+        let bench_path = "${bench_dir}/sqlpp-bench-scaling-${pid}.db"
         remove_bench_files("$bench_path.scaling")?
         let res: Result<str, Error> = try {
             .Ok(scaling_report(bench_path, txns)?)
@@ -332,7 +343,8 @@ priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
         let workers: u64 = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 4u64 } else { 4u64 }
         let txns: u64 = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 50u64 } else { 50u64 }
         let pid = std.os.current_pid()
-        let bench_path = "/tmp/sqlpp-bench-writers-${pid}.db"
+        let bench_dir = bench_root()
+        let bench_path = "${bench_dir}/sqlpp-bench-writers-${pid}.db"
         let phases: Vec<str> = ["$bench_path.disjoint", "$bench_path.ranges", "$bench_path.hot"]
         for p in phases {
             remove_bench_files(p)?
@@ -356,7 +368,8 @@ priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
     }
     if args[0] == "--bench" {
         let pid = std.os.current_pid()
-        let bench_path = "/tmp/sqlpp-bench-${pid}.db"
+        let bench_dir = bench_root()
+        let bench_path = "${bench_dir}/sqlpp-bench-${pid}.db"
         remove_bench_files(bench_path)?
         let res: Result<str, Error> = try {
             .Ok(run_benchmark(bench_path)?)

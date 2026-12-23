@@ -742,3 +742,137 @@ test "SimFs shared mode: crash seeds and commit EIO recover through WAL and side
     assert failures >= 1
     let _ = p3
 }
+
+test "SimFs lane payload CRC detects corruption on runtime read and reopen" {
+    let ok = provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, ShmLockSys } {
+            try {
+                let e = Engine.open_shared("/lane-crc.db")?
+                let p1 = ft_page(71)
+                let tx = e.begin_write(.Snapshot)?
+                tx.write(1, p1.view_of())?
+                match e.commit(move tx)? {
+                    .Committed { txid } => assert txid == 1,
+                    .Conflict => assert false,
+                }
+                // Flip a byte inside the staged page in lane file 1.
+                let lane_path = "/lane-crc.db-lane-1"
+                let raw = std.bytes.Bytes.from_vec(std.sys.Fs.read(lane_path)?)
+                let orig = raw.view_of()[100]
+                let lfd = std.sys.Fs.open(lane_path, .ReadWrite)?
+                defer std.sys.close_quiet(move lfd)
+                let one = std.bytes.Bytes.zeroed(1)
+                one.set(0, orig ^ 0x5au8)
+                let _ = std.sys.Fs.write_at(lfd, 100, one.view_of())?
+
+                let r = e.begin_read()?
+                let rt: bool = try {
+                    let _ = r.read(e, 1)?
+                    false
+                } catch { Error.Corrupt => true, err => fail err }
+                assert rt
+                e.end_read(move r)
+                Engine.close(move e)
+
+                let reopened: bool = try {
+                    let e2 = Engine.open_shared("/lane-crc.db")?
+                    Engine.close(move e2)
+                    false
+                } catch { Error.Corrupt => true, err => fail err }
+                assert reopened
+                true
+            } catch { err => fail err }
+        }
+    };
+    assert ok
+}
+
+test "SimFs incremental checkpoint fault sweep recovers latest committed state" {
+    let failures: u64 = 0
+    let k: u64 = 1
+    while k <= 100 {
+        let hit = provide { std.sim.SimDisk } {
+            let faulted = provide { std.sys.SimFs, ShmLockSys } {
+                try {
+                    let e1 = Engine.open_shared("/inc-fault.db")?
+                    let e2 = Engine.open_shared("/inc-fault.db")?
+                    let p1 = ft_page(81)
+                    let p2 = ft_page(82)
+                    let p3 = ft_page(83)
+                    let t1 = e1.begin_write(.Snapshot)?
+                    t1.write(1, p1.view_of())?
+                    match e1.commit(move t1)? {
+                        .Committed { txid } => assert txid == 1,
+                        .Conflict => assert false,
+                    }
+                    let old_reader = e1.begin_read()?
+                    let t2 = e2.begin_write(.Snapshot)?
+                    t2.write(2, p2.view_of())?
+                    match e2.commit(move t2)? {
+                        .Committed { txid } => assert txid == 2,
+                        .Conflict => assert false,
+                    }
+                    let t3 = e2.begin_write(.Snapshot)?
+                    t3.write(1, p3.view_of())?
+                    match e2.commit(move t3)? {
+                        .Committed { txid } => assert txid == 3,
+                        .Conflict => assert false,
+                    }
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: k, space: 0, drop_dirty_on_sync_eio: true })
+                    let res: Result<CheckpointOutcome, Error> = try {
+                        .Ok(e2.checkpoint()?)
+                    } catch { err => .Err(err) }
+                    match res {
+                        .Ok(outcome) => {
+                            match outcome {
+                                .Done { txid, pages } => {
+                                    assert txid == 1
+                                    assert pages == 2
+                                },
+                                .Busy => assert false,
+                            }
+                            assert !e2.is_poisoned()
+                            assert old_reader.read(e1, 1)? == p1
+                            e1.end_read(move old_reader)
+                            Engine.close(move e2)
+                            Engine.close(move e1)
+                            false
+                        },
+                        .Err(err) => {
+                            match err {
+                                Error.Io => {},
+                                _ => fail Error.Sql { msg: "expected Error.Io from incremental checkpoint" },
+                            }
+                            assert e2.is_poisoned()
+                            e1.end_read(move old_reader)
+                            Engine.close(move e2)
+                            Engine.close(move e1)
+                            true
+                        },
+                    }
+                } catch { err => fail err }
+            };
+            if faulted {
+                std.sim.Disk.crash(k % 16)
+                let recovered = provide { std.sys.SimFs, ShmLockSys } {
+                    try {
+                        let e4 = Engine.open_shared("/inc-fault.db")?
+                        assert e4.latest_txid() == 3
+                        let r = e4.begin_read()?
+                        assert r.read(e4, 1)? == ft_page(83)
+                        assert r.read(e4, 2)? == ft_page(82)
+                        e4.end_read(move r)
+                        Engine.close(move e4)
+                        true
+                    } catch { err => fail err }
+                }
+                recovered
+            } else {
+                true
+            }
+        };
+        if hit { failures += 1 }
+        k += 1
+    }
+    assert failures >= 1
+}

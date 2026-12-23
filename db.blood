@@ -364,7 +364,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLoc
     let tmp_path = "${open_path}.restore-${pid}"
     let cleanup_files: Vec<str> = [
         tmp_path.clone(), "${tmp_path}-wal", "${tmp_path}-lock", "${tmp_path}-snaps",
-        "${tmp_path}-sum", "${tmp_path}-idx", "${tmp_path}-alloc", "${tmp_path}-lanes", "${tmp_path}-shm",
+        "${tmp_path}-sum", "${tmp_path}-idx", "${tmp_path}-alloc", "${tmp_path}-lanes", "${tmp_path}-shm", "${tmp_path}-meta",
     ]
     for f in cleanup_files { try { if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)? } } catch { std.sys.IoError { .. } => fail Error.Io } }
 
@@ -397,7 +397,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLoc
     let dst_sum: str = "${open_path}-sum"
     Engine.close_in_place(mut db.engine)
     cleanup_lane_files(open_path)
-    let remove_sides: Vec<str> = ["${open_path}-wal", "${open_path}-idx", "${open_path}-alloc", "${open_path}-lanes", "${open_path}-shm"]
+    let remove_sides: Vec<str> = ["${open_path}-wal", "${open_path}-idx", "${open_path}-alloc", "${open_path}-lanes", "${open_path}-shm", "${open_path}-meta"]
     for f in remove_sides {
         try {
             if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)? }

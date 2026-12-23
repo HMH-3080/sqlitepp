@@ -22,7 +22,7 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **96 tests passing**. All benchmark databases are temporary and
+findings**, **99 tests passing**. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -551,6 +551,34 @@ temporary DB first (checkpoints it, swaps main+sum after closing the old
 engine, cleans target WAL/idx/alloc, reopens shared/non-shared mode), so an
 invalid restore script leaves the live database untouched; shared reopen also
 rejects checkpointed main-page checksum corruption.
+
+### M5a/M5b: lane CRC + SimFs incremental fault matrix + dead-owner lock + real-disk harness (re-benchmark)
+
+M5a adds CRC-32 to lane payloads (WAL kind-3 refs, idx entries, Version; verified on open/recovery/runtime read), a `<path>-meta` fallback so SimFs shared engines exercise online incremental checkpoint/GC/quota, a SimFs `eio_at` 1..100 fault sweep for incremental checkpoint with active old reader + `Disk.crash` recovery, a shm dead-owner PID recovery test, and an updated model check for horizon-based online checkpoint. Suite: **99 tests**. M5b adds `SQLPP_BENCH_DIR` for real-disk runs.
+
+Tmpfs re-benchmark after M5a (compare with M4zn):
+
+| metric | M4zn | M5a |
+|---|---:|---:|
+| scaling 16w tx/s | 43,429 | 42,886 |
+| paired disjoint tx/s | 41,328 | 42,160 |
+| paired ranges tx/s | 46,016 | 45,189 |
+| paired hot tx/s | 38,365 | 34,772 |
+| ratio disjoint/ranges/hot vs SQLite3 | 1.43/1.69/1.47× | 1.43/1.58/1.34× |
+| heavy tables/shared/insert tx/s | 40,398/37,509/12,094 | 38,311/32,953/12,263 |
+| heavy ratios | 1.32/1.61/1.23× | 1.33/1.26/1.20× |
+
+All phases still 0 conflicts: SQLite3 busy retries 191k–251k (short), 67k–293k (heavy). Slight regression (~5–10% on hot/heavy_shared) is the cost of per-read/per-stage CRC-32 verification.
+
+Real-disk sample (btrfs `/home`, 93% full, `synchronous=FULL` equivalent fsync; `SQLPP_BENCH_DIR=/home/hmh/sqlpp-realbench TMPDIR=...`, 4 workers × 20 tx):
+
+| phase | Sqlite++ tx/s | SQLite3 tx/s | ratio | Sqlite++ conflicts | SQLite3 busy |
+|---|---:|---:|---:|---:|---:|
+| disjoint | 129 | 138 | 0.93× | 0 | 252,968 |
+| ranges | 64 | 131 | 0.49× | 0 | 248,038 |
+| hot | 54 | 135 | 0.40× | 0 | 256,955 |
+
+A larger 16×500 real-disk paired run timed out (>180 s), confirming fsync latency dominates: each Sqlite++ commit currently does a lane-file fsync plus a serialized WAL fsync. Caveats: tiny sample, btrfs near full/CoW, high run-to-run variance, no group commit yet; tmpfs results must not be presented as real-disk parity. Next performance milestone: group commit / batched durability (and then re-run real-disk benchmarks).
 
 ### M4zn: online incremental checkpoint + snapshot-epoch GC + lane quota (re-benchmark)
 

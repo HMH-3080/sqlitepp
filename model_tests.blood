@@ -83,6 +83,15 @@ priv fn cp_any_active(s: CommitProtocolState) -> bool {
     s.r0_active || s.w0_active || s.w1_active
 }
 
+/// Oldest live snapshot (or latest txid when none): online checkpoint base.
+priv fn cp_horizon(s: CommitProtocolState) -> u8 {
+    let h = s.txid
+    if s.r0_active && s.r0_snap < h { h = s.r0_snap }
+    if s.w0_active && s.w0_snap < h { h = s.w0_snap }
+    if s.w1_active && s.w1_snap < h { h = s.w1_snap }
+    h
+}
+
 priv fn cp_clear_w0(move ns: CommitProtocolState) -> CommitProtocolState {
     ns.w0_active = false
     ns.w0_snap = 0
@@ -118,11 +127,7 @@ priv fn cp_actions(m: CommitProtocolModel, s: CommitProtocolState, mut out: Vec<
         if s.txid < CP_MAX_TX { out.push(CommitAct.CommitW1) }
     }
     if s.base_txid < s.txid {
-        if m.bug == CP_BUG_BAD_CKPT {
-            out.push(CommitAct.Checkpoint)
-        } else if !cp_has_old_active(s) {
-            out.push(CommitAct.Checkpoint)
-        }
+        out.push(CommitAct.Checkpoint)
     }
     if cp_any_active(s) { out.push(CommitAct.Crash) }
 }
@@ -252,9 +257,14 @@ priv fn cp_step(m: CommitProtocolModel, s: CommitProtocolState, a: CommitAct) ->
     }
     if a is CommitAct.Checkpoint {
         if s.base_txid >= s.txid { return .None }
-        if m.bug != CP_BUG_BAD_CKPT && cp_has_old_active(s) { return .None }
         let ns = s
-        ns.base_txid = s.txid
+        if m.bug == CP_BUG_BAD_CKPT {
+            ns.base_txid = s.txid
+        } else {
+            let h = cp_horizon(s)
+            if h < s.base_txid { return .None }
+            ns.base_txid = h
+        }
         return .Some(ns)
     }
     if a is CommitAct.Crash {

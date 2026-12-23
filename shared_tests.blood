@@ -775,3 +775,33 @@ test "shared lane quota triggers automatic checkpoint on next write" {
         e.end_read(move r)
     }
 }
+
+test "shm lock recovers from a dead owner pid" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-dead")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "lock.shm")?
+        let initb = std.bytes.Bytes.zeroed(4096)
+        let _ = std.sys.Fs.write(path, initb.into_vec())?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let raw = std.os.into_raw(move fd)
+        defer std.sys.close_quiet(std.os.from_raw(raw))
+        let ptr = ShmLockSys.map(raw, 4096)
+        assert ptr != 0
+        defer { let _ = ShmLockSys.unmap(ptr, 4096) }
+        let _ = ShmLockSys.init(ptr)
+        assert ShmLockSys.lock(ptr) == 0
+        assert ShmLockSys.unlock(ptr) == 0
+
+        // Write a locked state owned by a nonexistent PID directly into the
+        // shared page (locked=1 at offset 8, owner=999999 at offset 12).
+        let fake = std.bytes.Bytes.zeroed(8)
+        fake.put_u32_le(0, 1)
+        fake.put_u32_le(4, 999999u32)
+        let wfd = std.os.from_raw(raw)
+        defer { let _ = std.os.into_raw(move wfd) }
+        let _ = std.sys.Fs.write_at(wfd, 8, fake.view_of())?
+        assert ShmLockSys.lock(ptr) == 0
+        assert ShmLockSys.unlock(ptr) == 0
+    }
+}
