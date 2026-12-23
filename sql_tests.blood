@@ -1602,3 +1602,162 @@ test "SQL ORDER BY ASC/DESC, LIMIT and OFFSET" {
         assert t_sql_fails(mut db, "SELECT id FROM ord WHERE (")?
     }
 }
+
+test "SQL aggregates COUNT SUM MIN MAX AVG and DISTINCT" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-agg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER, tag TEXT)")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (1, 'east', 10, 'a')")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (2, 'east', 20, 'b')")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (3, 'west', 5, 'a')")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (4, 'west', NULL, NULL)")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (5, 'east', 30, 'a')")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (6, NULL, 15, 'c')")?)?
+
+        let (c0, r0) = t_rows(db.exec("SELECT COUNT(*) FROM sales")?)?
+        assert c0.len() == 1 && c0[0] == "COUNT(*)"
+        assert r0.len() == 1 && t_is_int(r0[0][0], 6)
+        let (_, r1) = t_rows(db.exec("SELECT COUNT(amount) FROM sales")?)?
+        assert r1.len() == 1 && t_is_int(r1[0][0], 5)
+        let (_, r2) = t_rows(db.exec("SELECT COUNT(DISTINCT tag) FROM sales")?)?
+        assert r2.len() == 1 && t_is_int(r2[0][0], 3)
+        let (c3, r3) = t_rows(db.exec("SELECT SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM sales")?)?
+        assert c3.len() == 4
+        assert c3[0] == "SUM(amount)" && c3[1] == "MIN(amount)"
+        assert c3[2] == "MAX(amount)" && c3[3] == "AVG(amount)"
+        assert r3.len() == 1
+        assert t_is_int(r3[0][0], 80) && t_is_int(r3[0][1], 5)
+        assert t_is_int(r3[0][2], 30) && t_is_int(r3[0][3], 16)
+        // WHERE narrowing and aggregates over empty input.
+        let (_, rw) = t_rows(db.exec("SELECT COUNT(amount), SUM(amount), AVG(amount) FROM sales WHERE region = 'west'")?)?
+        assert rw.len() == 1
+        assert t_is_int(rw[0][0], 1) && t_is_int(rw[0][1], 5) && t_is_int(rw[0][2], 5)
+        let (_, re) = t_rows(db.exec("SELECT COUNT(*), COUNT(amount), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM sales WHERE id < 0")?)?
+        assert re.len() == 1
+        assert t_is_int(re[0][0], 0) && t_is_int(re[0][1], 0)
+        assert t_is_null(re[0][2]) && t_is_null(re[0][3])
+        assert t_is_null(re[0][4]) && t_is_null(re[0][5])
+        // Aliases.
+        let (ca, ra) = t_rows(db.exec("SELECT COUNT(*) AS n, SUM(amount) AS total FROM sales")?)?
+        assert ca.len() == 2 && ca[0] == "n" && ca[1] == "total"
+        assert ra.len() == 1 && t_is_int(ra[0][0], 6) && t_is_int(ra[0][1], 80)
+
+        // DISTINCT on projections, with ordering and LIMIT/OFFSET.
+        let (cd, rd) = t_rows(db.exec("SELECT DISTINCT region FROM sales")?)?
+        assert cd.len() == 1 && cd[0] == "region"
+        assert rd.len() == 3
+        assert t_is_text(rd[0][0], "east") && t_is_text(rd[1][0], "west") && t_is_null(rd[2][0])
+        let (_, rt) = t_rows(db.exec("SELECT DISTINCT tag FROM sales ORDER BY tag ASC")?)?
+        assert rt.len() == 4
+        assert t_is_null(rt[0][0]) && t_is_text(rt[1][0], "a")
+        assert t_is_text(rt[2][0], "b") && t_is_text(rt[3][0], "c")
+        let (_, rtd) = t_rows(db.exec("SELECT DISTINCT tag FROM sales ORDER BY tag DESC")?)?
+        assert rtd.len() == 4
+        assert t_is_text(rtd[0][0], "c") && t_is_text(rtd[1][0], "b")
+        assert t_is_text(rtd[2][0], "a") && t_is_null(rtd[3][0])
+        let (_, rtab) = t_rows(db.exec("SELECT DISTINCT tag FROM sales ORDER BY tag ASC LIMIT 2 OFFSET 1")?)?
+        assert rtab.len() == 2 && t_is_text(rtab[0][0], "a") && t_is_text(rtab[1][0], "b")
+        let (_, rpair) = t_rows(db.exec("SELECT DISTINCT region, tag FROM sales ORDER BY region ASC, tag ASC")?)?
+        assert rpair.len() == 5
+
+        // Validation errors.
+        assert t_sql_fails(mut db, "SELECT region, COUNT(*) FROM sales")?
+        assert t_sql_fails(mut db, "SELECT COUNT(*) FROM sales WHERE COUNT(*) > 1")?
+        assert t_sql_fails(mut db, "SELECT SUM(region) FROM sales")?
+        assert t_sql_fails(mut db, "SELECT * FROM sales GROUP BY region")?
+        assert t_sql_fails(mut db, "SELECT COUNT(DISTINCT *) FROM sales")?
+        assert t_sql_fails(mut db, "SELECT SUM(*) FROM sales")?
+        assert t_sql_fails(mut db, "SELECT region FROM sales ORDER BY COUNT(*)")?
+        assert t_sql_fails(mut db, "UPDATE sales SET amount = 1 WHERE COUNT(*) > 1")?
+        assert t_sql_fails(mut db, "DELETE FROM sales WHERE COUNT(*) > 1")?
+    }
+}
+
+test "SQL GROUP BY, HAVING and ORDER BY aggregates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-group")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER, tag TEXT)")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (1, 'east', 10, 'a')")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (2, 'east', 20, 'b')")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (3, 'west', 5, 'a')")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (4, 'west', NULL, NULL)")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (5, 'east', 30, 'a')")?)?
+        t_changed(db.exec("INSERT INTO sales VALUES (6, NULL, 15, 'c')")?)?
+
+        let (cg, rg) = t_rows(db.exec("SELECT region, COUNT(*) AS n, SUM(amount) AS total FROM sales GROUP BY region ORDER BY region ASC")?)?
+        assert cg.len() == 3 && cg[0] == "region" && cg[1] == "n" && cg[2] == "total"
+        assert rg.len() == 3
+        assert t_is_null(rg[0][0]) && t_is_int(rg[0][1], 1) && t_is_int(rg[0][2], 15)
+        assert t_is_text(rg[1][0], "east") && t_is_int(rg[1][1], 3) && t_is_int(rg[1][2], 60)
+        assert t_is_text(rg[2][0], "west") && t_is_int(rg[2][1], 2) && t_is_int(rg[2][2], 5)
+
+        // ORDER BY aggregate, alias and integer ASC/DESC.
+        let (_, rtot) = t_rows(db.exec("SELECT region, SUM(amount) AS total FROM sales GROUP BY region ORDER BY total DESC")?)?
+        assert rtot.len() == 3
+        assert t_is_text(rtot[0][0], "east") && t_is_int(rtot[0][1], 60)
+        assert t_is_null(rtot[1][0]) && t_is_int(rtot[1][1], 15)
+        assert t_is_text(rtot[2][0], "west") && t_is_int(rtot[2][1], 5)
+        let (_, rcnt) = t_rows(db.exec("SELECT region, COUNT(*) AS n FROM sales GROUP BY region ORDER BY COUNT(*) DESC")?)?
+        assert rcnt.len() == 3
+        assert t_is_text(rcnt[0][0], "east") && t_is_int(rcnt[0][1], 3)
+        assert t_is_text(rcnt[1][0], "west") && t_is_int(rcnt[1][1], 2)
+        assert t_is_null(rcnt[2][0]) && t_is_int(rcnt[2][1], 1)
+
+        // HAVING with aggregates, group columns, OR and NOT.
+        let (_, rh) = t_rows(db.exec("SELECT region, COUNT(*) AS n FROM sales GROUP BY region HAVING COUNT(*) > 1 ORDER BY region ASC")?)?
+        assert rh.len() == 2
+        assert t_is_text(rh[0][0], "east") && t_is_text(rh[1][0], "west")
+        let (_, rh2) = t_rows(db.exec("SELECT region, SUM(amount) AS s FROM sales GROUP BY region HAVING region = 'east'")?)?
+        assert rh2.len() == 1 && t_is_text(rh2[0][0], "east") && t_is_int(rh2[0][1], 60)
+        let (_, rh3) = t_rows(db.exec("SELECT region FROM sales GROUP BY region HAVING COUNT(*) = 1 OR SUM(amount) > 50 ORDER BY region ASC")?)?
+        assert rh3.len() == 2
+        assert t_is_null(rh3[0][0]) && t_is_text(rh3[1][0], "east")
+        let (_, rh4) = t_rows(db.exec("SELECT region, COUNT(*) AS n FROM sales GROUP BY region HAVING NOT (COUNT(*) > 1)")?)?
+        assert rh4.len() == 1 && t_is_null(rh4[0][0]) && t_is_int(rh4[0][1], 1)
+        let (_, rh5) = t_rows(db.exec("SELECT region, COUNT(*) AS n FROM sales GROUP BY region HAVING COUNT(amount) >= 2 ORDER BY region")?)?
+        assert rh5.len() == 1 && t_is_text(rh5[0][0], "east") && t_is_int(rh5[0][1], 3)
+        let (_, rh6) = t_rows(db.exec("SELECT region FROM sales GROUP BY region HAVING COUNT(amount) >= 1 ORDER BY region")?)?
+        assert rh6.len() == 3 && t_is_null(rh6[0][0]) && t_is_text(rh6[1][0], "east") && t_is_text(rh6[2][0], "west")
+
+        // Multiple GROUP BY columns, NULL grouping, WHERE before grouping.
+        let (_, rmulti) = t_rows(db.exec("SELECT region, tag, COUNT(*) AS n FROM sales GROUP BY region, tag ORDER BY region ASC, tag ASC")?)?
+        assert rmulti.len() == 5
+        assert t_is_null(rmulti[0][0]) && t_is_text(rmulti[0][1], "c") && t_is_int(rmulti[0][2], 1)
+        assert t_is_text(rmulti[1][0], "east") && t_is_text(rmulti[1][1], "a") && t_is_int(rmulti[1][2], 2)
+        assert t_is_text(rmulti[2][0], "east") && t_is_text(rmulti[2][1], "b") && t_is_int(rmulti[2][2], 1)
+        assert t_is_text(rmulti[3][0], "west") && t_is_null(rmulti[3][1]) && t_is_int(rmulti[3][2], 1)
+        assert t_is_text(rmulti[4][0], "west") && t_is_text(rmulti[4][1], "a") && t_is_int(rmulti[4][2], 1)
+        let (_, rwhere) = t_rows(db.exec("SELECT region, SUM(amount) AS s FROM sales WHERE amount >= 15 GROUP BY region ORDER BY region ASC")?)?
+        assert rwhere.len() == 2
+        assert t_is_null(rwhere[0][0]) && t_is_int(rwhere[0][1], 15)
+        assert t_is_text(rwhere[1][0], "east") && t_is_int(rwhere[1][1], 50)
+
+        // GROUP BY over empty input yields zero rows; aggregate without GROUP
+        // BY + HAVING yields one row filtered by the HAVING expression.
+        let (_, rempty) = t_rows(db.exec("SELECT region, COUNT(*) FROM sales WHERE id < 0 GROUP BY region")?)?
+        assert rempty.len() == 0
+        let (_, rhn) = t_rows(db.exec("SELECT COUNT(*) AS n FROM sales HAVING COUNT(*) > 3")?)?
+        assert rhn.len() == 1 && t_is_int(rhn[0][0], 6)
+        let (_, rhz) = t_rows(db.exec("SELECT COUNT(*) AS n FROM sales HAVING COUNT(*) > 10")?)?
+        assert rhz.len() == 0
+        let (_, rlimit) = t_rows(db.exec("SELECT region, COUNT(*) AS n FROM sales GROUP BY region ORDER BY COUNT(*) DESC LIMIT 2")?)?
+        assert rlimit.len() == 2 && t_is_text(rlimit[0][0], "east") && t_is_text(rlimit[1][0], "west")
+
+        // Validation errors for grouped queries.
+        assert t_sql_fails(mut db, "SELECT region, tag, COUNT(*) FROM sales GROUP BY region")?
+        assert t_sql_fails(mut db, "SELECT region, COUNT(*) FROM sales HAVING region = 'east'")?
+        assert t_sql_fails(mut db, "SELECT region FROM sales GROUP BY region HAVING tag = 'a'")?
+        assert t_sql_fails(mut db, "SELECT region FROM sales HAVING COUNT(*) > 1 AND region = 'east'")?
+        assert t_sql_fails(mut db, "SELECT COUNT(*) FROM sales ORDER BY region")?
+    }
+}

@@ -722,7 +722,7 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
                 .Insert { table, cols, rows } => exec_insert(e, mut tx, table, cols, rows, mut catalog)?,
                 .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog)?,
                 .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog)?,
-                .Select { table, cols, cond, order_by, limit, offset } => exec_select(e, mut tx, table, cols, cond, order_by, limit, offset, catalog)?,
+                .Select { table, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
                 .Vacuum => exec_vacuum(e, mut tx)?,
                 .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
                 .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
@@ -1479,6 +1479,7 @@ priv fn eval_where(row: Vec<Value>, cond: Where, col_map: Vec<u64>, id: u64) -> 
         .Or { left, right } => tri_or(eval_where(row, cond, col_map, left), eval_where(row, cond, col_map, right)),
         .Not { child } => tri_not(eval_where(row, cond, col_map, child)),
         .Pred { col: _, op, value } => pred_tri(row[col_map[id]], op, value),
+        .AggCmp { call: _, op: _, value: _ } => .U,
         .IsNull { col: _, not } => {
             let is = value_is_null(row[col_map[id]])
             if not {
@@ -1522,6 +1523,13 @@ priv fn resolve_where_cols(cols: Vec<Column>, cond: Where) -> Vec<u64> fails { E
     while i < cond.nodes.len() {
         match cond.nodes[i] {
             .Pred { col, op: _, value: _ } => col_map.push(column_index(cols, col)?),
+            .AggCmp { call, op: _, value: _ } => {
+                if call.star {
+                    col_map.push(0)
+                } else {
+                    col_map.push(column_index(cols, call.col)?)
+                }
+            },
             .IsNull { col, not: _ } => col_map.push(column_index(cols, col)?),
             .In { col, values: _, not: _ } => col_map.push(column_index(cols, col)?),
             .Between { col, low: _, high: _, not: _ } => col_map.push(column_index(cols, col)?),
@@ -1595,7 +1603,264 @@ priv fn cmp_rows(a: Vec<Value>, b: Vec<Value>, order_idx: Vec<u64>, desc: Vec<bo
     .Equal
 }
 
+priv fn where_has_agg(cond: Where) -> bool {
+    let i: u64 = 0
+    while i < cond.nodes.len() {
+        match cond.nodes[i] {
+            .AggCmp { call: _, op: _, value: _ } => return true,
+            _ => {},
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn values_equal(a: Value, b: Value) -> bool {
+    match a {
+        .Null => match b {
+            .Null => true,
+            _ => false,
+        },
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            _ => false,
+        },
+        .Text(x) => match b {
+            .Text(y) => x == y,
+            _ => false,
+        },
+    }
+}
+
+priv fn same_group_key(a: Vec<Value>, b: Vec<Value>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if !values_equal(a[i], b[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn dedupe_values(move vals: Vec<Value>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for v in move vals {
+        let dup = false
+        let j: u64 = 0
+        while j < out.len() {
+            if values_equal(out[j], v) {
+                dup = true
+                break
+            }
+            j += 1
+        }
+        if !dup { out.push(v) }
+    }
+    out
+}
+
+priv fn same_output_row(a: Vec<Value>, b: Vec<Value>) -> bool {
+    same_group_key(a, b)
+}
+
+priv fn dedupe_rows(move rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    let out: Vec<Vec<Value>> = []
+    for row in move rows {
+        let dup = false
+        let j: u64 = 0
+        while j < out.len() {
+            if same_output_row(out[j], row) {
+                dup = true
+                break
+            }
+            j += 1
+        }
+        if !dup { out.push(row) }
+    }
+    out
+}
+
+priv fn agg_call_label(call: AggCall) -> str {
+    let s: str = ""
+    match call.func {
+        .Count => s.push("COUNT"),
+        .Sum => s.push("SUM"),
+        .Min => s.push("MIN"),
+        .Max => s.push("MAX"),
+        .Avg => s.push("AVG"),
+    }
+    s.push("(")
+    if call.star {
+        s.push("*")
+    } else {
+        if call.distinct { s.push("DISTINCT ") }
+        s.push(call.col)
+    }
+    s.push(")")
+    s
+}
+
+priv fn agg_calls_equal(a: AggCall, b: AggCall) -> bool {
+    if !(a.func == b.func) { return false }
+    if !(a.star == b.star) { return false }
+    if !(a.distinct == b.distinct) { return false }
+    if a.star { return true }
+    a.col == b.col
+}
+
+priv fn eval_aggregate(matched: Vec<Vec<Value>>, group: Vec<u64>, func: AggFunc, star: bool, distinct: bool, ci: u64) -> Value fails { Error } {
+    if star {
+        if func is .Count {
+            return Value.Int(group.len().to_i64())
+        }
+        fail Error.Sql { msg: "invalid aggregate *" }
+    }
+    let vals: Vec<Value> = []
+    let i: u64 = 0
+    while i < group.len() {
+        let v = matched[group[i]][ci].clone()
+        if !value_is_null(v) { vals.push(v) }
+        i += 1
+    }
+    let vals2: Vec<Value> = if distinct { dedupe_values(move vals) } else { vals }
+    match func {
+        .Count => Value.Int(vals2.len().to_i64()),
+        .Sum => {
+            if vals2.len() == 0 { return Value.Null }
+            let total: i64 = 0
+            let j: u64 = 0
+            while j < vals2.len() {
+                match vals2[j] {
+                    .Int(n) => { total = total.wrapping_add(n) },
+                    _ => fail Error.Sql { msg: "SUM requires an INTEGER column" },
+                }
+                j += 1
+            }
+            Value.Int(total)
+        },
+        .Avg => {
+            if vals2.len() == 0 { return Value.Null }
+            let total: i64 = 0
+            let j: u64 = 0
+            while j < vals2.len() {
+                match vals2[j] {
+                    .Int(n) => { total = total.wrapping_add(n) },
+                    _ => fail Error.Sql { msg: "AVG requires an INTEGER column" },
+                }
+                j += 1
+            }
+            Value.Int(total / vals2.len().to_i64())
+        },
+        .Min => {
+            if vals2.len() == 0 { return Value.Null }
+            let best = vals2[0].clone()
+            let j: u64 = 1
+            while j < vals2.len() {
+                match cmp_value_sql(vals2[j], best) {
+                    .Less => { best = vals2[j].clone() },
+                    _ => {},
+                }
+                j += 1
+            }
+            best
+        },
+        .Max => {
+            if vals2.len() == 0 { return Value.Null }
+            let best = vals2[0].clone()
+            let j: u64 = 1
+            while j < vals2.len() {
+                match cmp_value_sql(vals2[j], best) {
+                    .Greater => { best = vals2[j].clone() },
+                    _ => {},
+                }
+                j += 1
+            }
+            best
+        },
+    }
+}
+
+priv fn eval_having(matched: Vec<Vec<Value>>, group: Vec<u64>, cond: Where, col_map: Vec<u64>, id: u64) -> Tri fails { Error } {
+    match cond.nodes[id] {
+        .And { left, right } => tri_and(eval_having(matched, group, cond, col_map, left)?, eval_having(matched, group, cond, col_map, right)?),
+        .Or { left, right } => tri_or(eval_having(matched, group, cond, col_map, left)?, eval_having(matched, group, cond, col_map, right)?),
+        .Not { child } => tri_not(eval_having(matched, group, cond, col_map, child)?),
+        .AggCmp { call, op, value } => {
+            let ci: u64 = 0
+            if !call.star { ci = col_map[id] }
+            let v = eval_aggregate(matched, group, call.func, call.star, call.distinct, ci)?
+            pred_tri(v, op, value)
+        },
+        .Pred { col: _, op, value } => {
+            if group.len() == 0 { return .U }
+            pred_tri(matched[group[0]][col_map[id]], op, value)
+        },
+        .IsNull { col: _, not } => {
+            if group.len() == 0 { return .U }
+            let is = value_is_null(matched[group[0]][col_map[id]])
+            if not {
+                if is { .F } else { .T }
+            } else {
+                if is { .T } else { .F }
+            }
+        },
+        .In { col: _, values, not } => {
+            if group.len() == 0 { return .U }
+            eval_in(matched[group[0]][col_map[id]], values, not)
+        },
+        .Between { col: _, low, high, not } => {
+            if group.len() == 0 { return .U }
+            let cell = matched[group[0]][col_map[id]]
+            let t = tri_and(pred_tri(cell, .Ge, low), pred_tri(cell, .Le, high))
+            if not { tri_not(t) } else { t }
+        },
+        .Like { col: _, pattern, not } => {
+            if group.len() == 0 { return .U }
+            eval_like(matched[group[0]][col_map[id]], pattern, not)
+        },
+    }
+}
+
+priv fn column_index_opt(cols: Vec<Column>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < cols.len() {
+        if cols[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn apply_limit(move rows: Vec<Vec<Value>>, limit: Option<u64>, offset: Option<u64>) -> Vec<Vec<Value>> {
+    let len = rows.len()
+    let start: u64 = match offset {
+        .Some(n) => n,
+        .None => 0,
+    }
+    let start_i = if start > len { len } else { start }
+    let end_i: u64 = match limit {
+        .Some(n) => {
+            let rem = len - start_i
+            if n >= rem { len } else { start_i + n }
+        },
+        .None => len,
+    }
+    let out: Vec<Vec<Value>> = []
+    let i = start_i
+    while i < end_i {
+        out.push(rows[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv enum ProjItem {
+    Col { idx: u64 }
+    Agg { call: AggCall, ci: u64 }
+}
+
+
 priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let pk_col = catalog.tables[ti].pk_col
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
@@ -1898,6 +2163,7 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
 }
 
 priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
@@ -2004,36 +2270,127 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
     .Changed { affected: 0 }
 }
 
-priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList, cond: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let all_cols: Vec<Column> = catalog.tables[ti].cols.clone()
-    let out_names: Vec<str> = []
-    let out_idx: Vec<u64> = []
-    match sel {
+    if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
+    let star_select = false
+    let raw_items: Vec<SelectItem> = match move sel {
         .All => {
+            star_select = true
+            let items: Vec<SelectItem> = []
             let i: u64 = 0
             while i < all_cols.len() {
-                out_names.push(all_cols[i].name.clone())
-                out_idx.push(i)
+                items.push(SelectItem.Column { name: all_cols[i].name.clone(), alias: .None })
                 i += 1
             }
+            items
         },
-        .Names(names) => {
-            for n in names {
-                let ci = column_index(all_cols, n)?
-                out_names.push(n.clone())
-                out_idx.push(ci)
-            }
+        .Items(items) => items,
+    }
+    let has_agg_item = false
+    let ai: u64 = 0
+    while ai < raw_items.len() {
+        match raw_items[ai] {
+            .Aggregate { call: _, alias: _ } => { has_agg_item = true },
+            _ => {},
+        }
+        ai += 1
+    }
+    let having_agg = where_has_agg(having)
+    let aggregate_query = has_agg_item || group_by.len() > 0 || having_agg
+    match having.root {
+        .Some(_) => {
+            if !aggregate_query { fail Error.Sql { msg: "HAVING requires GROUP BY or an aggregate" } }
         },
+        .None => {},
     }
-    let order_idx: Vec<u64> = []
-    let order_desc: Vec<bool> = []
-    let ot: u64 = 0
-    while ot < order_by.len() {
-        order_idx.push(column_index(all_cols, order_by[ot].col)?)
-        order_desc.push(order_by[ot].desc)
-        ot += 1
+    if aggregate_query && star_select { fail Error.Sql { msg: "SELECT * is not allowed with GROUP BY or aggregates" } }
+
+    let group_idx: Vec<u64> = []
+    let gb: u64 = 0
+    while gb < group_by.len() {
+        group_idx.push(column_index(all_cols, group_by[gb])?)
+        gb += 1
     }
+
+    let out_names: Vec<str> = []
+    let projections: Vec<ProjItem> = []
+    for item in move raw_items {
+        match item {
+            .Column { name, alias } => {
+                let ci = column_index(all_cols, name)?
+                if aggregate_query && !group_idx.contains(ci) {
+                    fail Error.Sql { msg: "column ${all_cols[ci].name} must appear in GROUP BY or be used in an aggregate" }
+                }
+                let oname: str = match alias {
+                    .Some(a) => a,
+                    .None => all_cols[ci].name.clone(),
+                }
+                out_names.push(oname)
+                projections.push(ProjItem.Col { idx: ci })
+            },
+            .Aggregate { call, alias } => {
+                let ci: u64 = 0
+                if !call.star {
+                    let c = column_index(all_cols, call.col)?
+                    ci = c
+                    match call.func {
+                        .Sum => {
+                            if !(all_cols[c].kind is .Int) {
+                                fail Error.Sql { msg: "SUM requires an INTEGER column" }
+                            }
+                        },
+                        .Avg => {
+                            if !(all_cols[c].kind is .Int) {
+                                fail Error.Sql { msg: "AVG requires an INTEGER column" }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                let oname: str = match alias {
+                    .Some(a) => a,
+                    .None => agg_call_label(call),
+                }
+                out_names.push(oname)
+                projections.push(ProjItem.Agg { call, ci })
+            },
+        }
+    }
+
+    let having_col_map = resolve_where_cols(all_cols, having)?
+    let hi: u64 = 0
+    while hi < having.nodes.len() {
+        match having.nodes[hi] {
+            .AggCmp { call, op: _, value: _ } => {
+                if !call.star {
+                    let c = having_col_map[hi]
+                    match call.func {
+                        .Sum => {
+                            if !(all_cols[c].kind is .Int) {
+                                fail Error.Sql { msg: "SUM requires an INTEGER column" }
+                            }
+                        },
+                        .Avg => {
+                            if !(all_cols[c].kind is .Int) {
+                                fail Error.Sql { msg: "AVG requires an INTEGER column" }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            .Pred { col: _, op: _, value: _ } | .IsNull { col: _, not: _ } | .In { col: _, values: _, not: _ } | .Between { col: _, low: _, high: _, not: _ } | .Like { col: _, pattern: _, not: _ } => {
+                if group_idx.len() == 0 || !group_idx.contains(having_col_map[hi]) {
+                    fail Error.Sql { msg: "column ${all_cols[having_col_map[hi]].name} must appear in GROUP BY or be used in an aggregate" }
+                }
+            },
+            _ => {},
+        }
+        hi += 1
+    }
+
     let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(all_cols, preds)?
     let col_map = resolve_where_cols(all_cols, cond)?
@@ -2047,35 +2404,204 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: str, sel: SelectList
             matched.push(row)
         }
     }
-    if order_idx.len() > 0 {
-        matched.sort_by(|a: Vec<Value>, b: Vec<Value>| -> std.Ordering {
-            cmp_rows(a, b, order_idx, order_desc)
-        });
-    }
-    let start: u64 = match offset {
-        .Some(n) => n,
-        .None => 0,
-    }
-    let len = matched.len()
-    let start_i = if start > len { len } else { start }
-    let end_i: u64 = match limit {
-        .Some(n) => {
-            let rem = len - start_i
-            if n >= rem { len } else { start_i + n }
-        },
-        .None => len,
-    }
-    let rows: Vec<Vec<Value>> = []
-    let ri = start_i
-    while ri < end_i {
-        let out_row: Vec<Value> = []
-        let j: u64 = 0
-        while j < out_idx.len() {
-            out_row.push(matched[ri][out_idx[j]].clone())
-            j += 1
+
+    if !aggregate_query {
+        let order_idx: Vec<u64> = []
+        let order_desc: Vec<bool> = []
+        let ot: u64 = 0
+        while ot < order_by.len() {
+            let found = false
+            let order_col: u64 = 0
+            match order_by[ot].key {
+                .Column { name } => {
+                    match column_index_opt(all_cols, name) {
+                        .Some(ci) => {
+                            order_col = ci
+                            found = true
+                        },
+                        .None => {
+                            let k: u64 = 0
+                            while k < out_names.len() {
+                                if out_names[k] == name {
+                                    match projections[k] {
+                                        .Col { idx } => {
+                                            order_col = idx
+                                            found = true
+                                        },
+                                        .Agg { call: _, ci: _ } => {},
+                                    }
+                                    if found { break }
+                                }
+                                k += 1
+                            }
+                        },
+                    }
+                },
+                .Aggregate { call: _ } => fail Error.Sql { msg: "aggregate in ORDER BY requires GROUP BY or aggregate query" },
+            }
+            if !found { fail Error.Sql { msg: "no such column in ORDER BY" } }
+            order_idx.push(order_col)
+            order_desc.push(order_by[ot].desc)
+            ot += 1
         }
-        rows.push(out_row)
-        ri += 1
+        if order_idx.len() > 0 {
+            matched.sort_by(|a: Vec<Value>, b: Vec<Value>| -> std.Ordering {
+                cmp_rows(a, b, order_idx, order_desc)
+            });
+        }
+        let rows: Vec<Vec<Value>> = []
+        for row in move matched {
+            let out_row: Vec<Value> = []
+            let j: u64 = 0
+            while j < projections.len() {
+                match projections[j] {
+                    .Col { idx } => out_row.push(row[idx].clone()),
+                    .Agg { call: _, ci: _ } => fail Error.Corrupt,
+                }
+                j += 1
+            }
+            rows.push(out_row)
+        }
+        let deduped: Vec<Vec<Value>> = if distinct { dedupe_rows(move rows) } else { rows }
+        let sliced = apply_limit(move deduped, limit, offset)
+        .Rows { columns: out_names, rows: sliced }
+    } else {
+        let groups: Vec<Vec<u64>> = []
+        if group_idx.len() == 0 {
+            let all_idx: Vec<u64> = []
+            let ri: u64 = 0
+            while ri < matched.len() {
+                all_idx.push(ri)
+                ri += 1
+            }
+            groups.push(all_idx)
+        } else {
+            let keys: Vec<Vec<Value>> = []
+            let ri: u64 = 0
+            while ri < matched.len() {
+                let keyv: Vec<Value> = []
+                let gi: u64 = 0
+                while gi < group_idx.len() {
+                    keyv.push(matched[ri][group_idx[gi]].clone())
+                    gi += 1
+                }
+                let found = false
+                let found_idx: u64 = 0
+                let gidx: u64 = 0
+                while gidx < keys.len() {
+                    if same_group_key(keys[gidx], keyv) {
+                        found = true
+                        found_idx = gidx
+                        break
+                    }
+                    gidx += 1
+                }
+                if found {
+                    groups[found_idx].push(ri)
+                } else {
+                    keys.push(keyv)
+                    let ng: Vec<u64> = [ri]
+                    groups.push(ng)
+                }
+                ri += 1
+            }
+        }
+        let result_rows: Vec<Vec<Value>> = []
+        let g: u64 = 0
+        while g < groups.len() {
+            let grp = groups[g]
+            let keep = true
+            match having.root {
+                .Some(hid) => {
+                    match eval_having(matched, grp, having, having_col_map, hid)? {
+                        .T => {},
+                        _ => { keep = false },
+                    }
+                },
+                .None => {},
+            }
+            if keep {
+                let out_row: Vec<Value> = []
+                let pi: u64 = 0
+                while pi < projections.len() {
+                    match projections[pi] {
+                        .Col { idx } => {
+                            if grp.len() == 0 { fail Error.Sql { msg: "non-aggregate column in empty group" } }
+                            out_row.push(matched[grp[0]][idx].clone())
+                        },
+                        .Agg { call, ci } => {
+                            out_row.push(eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?)
+                        },
+                    }
+                    pi += 1
+                }
+                result_rows.push(out_row)
+            }
+            g += 1
+        }
+        let order_idx: Vec<u64> = []
+        let order_desc: Vec<bool> = []
+        let ot: u64 = 0
+        while ot < order_by.len() {
+            let found = false
+            let result_col: u64 = 0
+            match order_by[ot].key {
+                .Column { name } => {
+                    let k: u64 = 0
+                    while k < out_names.len() {
+                        if out_names[k] == name {
+                            result_col = k
+                            found = true
+                            break
+                        }
+                        k += 1
+                    }
+                    if !found {
+                        let k2: u64 = 0
+                        while k2 < projections.len() {
+                            match projections[k2] {
+                                .Col { idx } => {
+                                    if all_cols[idx].name == name {
+                                        result_col = k2
+                                        found = true
+                                        break
+                                    }
+                                },
+                                .Agg { call: _, ci: _ } => {},
+                            }
+                            k2 += 1
+                        }
+                    }
+                },
+                .Aggregate { call } => {
+                    let k: u64 = 0
+                    while k < projections.len() {
+                        match projections[k] {
+                            .Agg { call: pcall, ci: _ } => {
+                                if agg_calls_equal(pcall, call) {
+                                    result_col = k
+                                    found = true
+                                    break
+                                }
+                            },
+                            .Col { idx: _ } => {},
+                        }
+                        k += 1
+                    }
+                },
+            }
+            if !found { fail Error.Sql { msg: "ORDER BY term not found in aggregate result" } }
+            order_idx.push(result_col)
+            order_desc.push(order_by[ot].desc)
+            ot += 1
+        }
+        if order_idx.len() > 0 {
+            result_rows.sort_by(|a: Vec<Value>, b: Vec<Value>| -> std.Ordering {
+                cmp_rows(a, b, order_idx, order_desc)
+            });
+        }
+        let deduped: Vec<Vec<Value>> = if distinct { dedupe_rows(move result_rows) } else { result_rows }
+        let sliced = apply_limit(move deduped, limit, offset)
+        .Rows { columns: out_names, rows: sliced }
     }
-    .Rows { columns: out_names, rows }
 }

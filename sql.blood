@@ -28,9 +28,35 @@ pub struct Pred {
     pub value: Value
 }
 
+@derive(Copy, Eq)
+pub enum AggFunc {
+    Count
+    Sum
+    Min
+    Max
+    Avg
+}
+
+pub struct AggCall {
+    pub func: AggFunc
+    pub star: bool
+    pub col: str
+    pub distinct: bool
+}
+
+pub enum SelectItem {
+    Column { name: str, alias: Option<str> }
+    Aggregate { call: AggCall, alias: Option<str> }
+}
+
 pub enum SelectList {
     All
-    Names(Vec<str>)
+    Items(Vec<SelectItem>)
+}
+
+pub enum OrderKey {
+    Column { name: str }
+    Aggregate { call: AggCall }
 }
 
 pub struct Assignment {
@@ -39,13 +65,14 @@ pub struct Assignment {
 }
 
 pub struct OrderTerm {
-    pub col: str
+    pub key: OrderKey
     pub desc: bool
 }
 
 /// Flat expression tree node: children are indices into `Where.nodes`.
 pub enum ExprNode {
     Pred { col: str, op: CmpOp, value: Value }
+    AggCmp { call: AggCall, op: CmpOp, value: Value }
     IsNull { col: str, not: bool }
     In { col: str, values: Vec<Value>, not: bool }
     Between { col: str, low: Value, high: Value, not: bool }
@@ -71,7 +98,7 @@ pub enum Stmt {
     Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Value>> }
     Update { table: str, sets: Vec<Assignment>, cond: Where }
     Delete { table: str, cond: Where }
-    Select { table: str, cols: SelectList, cond: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64> }
+    Select { table: str, cols: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64> }
     Vacuum
     Begin
     Commit
@@ -458,6 +485,75 @@ priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {
     Stmt.Insert { table, cols, rows }
 }
 
+priv fn is_agg_start(p: Parser) -> bool {
+    if p.toks[p.pos].kind is .Word {
+        let word = p.toks[p.pos].text
+        if ci_eq(word, "COUNT") || ci_eq(word, "SUM") || ci_eq(word, "MIN") || ci_eq(word, "MAX") || ci_eq(word, "AVG") {
+            let next = p.pos + 1
+            if next < p.toks.len() && p.toks[next].kind is .Sym && p.toks[next].text == "(" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_agg_call(mut p: Parser) -> AggCall fails { Error } {
+    let word = p.toks[p.pos].text.clone()
+    let func: AggFunc = if ci_eq(word, "COUNT") {
+        .Count
+    } else if ci_eq(word, "SUM") {
+        .Sum
+    } else if ci_eq(word, "MIN") {
+        .Min
+    } else if ci_eq(word, "MAX") {
+        .Max
+    } else if ci_eq(word, "AVG") {
+        .Avg
+    } else {
+        fail Error.Sql { msg: "unknown aggregate: $word" }
+    }
+    p.pos += 1
+    expect_sym(mut p, "(")?
+    let distinct = false
+    if tok_is_word(p, "DISTINCT") {
+        p.pos += 1
+        distinct = true
+    }
+    let star = false
+    let col: str = ""
+    if tok_is_sym(p, "*") {
+        p.pos += 1
+        star = true
+    } else {
+        col = take_name(mut p)?
+    }
+    expect_sym(mut p, ")")?
+    if star && !(func is .Count) { fail Error.Sql { msg: "only COUNT accepts *" } }
+    if star && distinct { fail Error.Sql { msg: "COUNT(DISTINCT *) is not supported" } }
+    AggCall { func, star, col, distinct }
+}
+
+priv fn parse_cmp_op(mut p: Parser) -> CmpOp fails { Error } {
+    let op: CmpOp = if tok_is_sym(p, "=") {
+        .Eq
+    } else if tok_is_sym(p, "!=") {
+        .Ne
+    } else if tok_is_sym(p, "<") {
+        .Lt
+    } else if tok_is_sym(p, "<=") {
+        .Le
+    } else if tok_is_sym(p, ">") {
+        .Gt
+    } else if tok_is_sym(p, ">=") {
+        .Ge
+    } else {
+        fail Error.Sql { msg: "expected a comparison operator" }
+    }
+    p.pos += 1
+    op
+}
+
 priv fn push_expr(mut nodes: Vec<ExprNode>, move node: ExprNode) -> u64 {
     let id = nodes.len()
     nodes.push(node)
@@ -499,6 +595,12 @@ priv fn parse_primary_expr(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails
         let id = parse_or(mut p, mut nodes)?
         expect_sym(mut p, ")")?
         return id
+    }
+    if is_agg_start(p) {
+        let call = parse_agg_call(mut p)?
+        let op = parse_cmp_op(mut p)?
+        let value = parse_literal(mut p)?
+        return push_expr(mut nodes, ExprNode.AggCmp { call, op, value })
     }
     let col = take_name(mut p)?
     if tok_is_word(p, "IS") {
@@ -549,34 +651,23 @@ priv fn parse_primary_expr(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails
         return push_expr(mut nodes, ExprNode.Like { col, pattern, not: negated })
     }
     if negated { fail Error.Sql { msg: "expected IN, BETWEEN or LIKE after NOT" } }
-    let op: CmpOp = if tok_is_sym(p, "=") {
-        .Eq
-    } else if tok_is_sym(p, "!=") {
-        .Ne
-    } else if tok_is_sym(p, "<") {
-        .Lt
-    } else if tok_is_sym(p, "<=") {
-        .Le
-    } else if tok_is_sym(p, ">") {
-        .Gt
-    } else if tok_is_sym(p, ">=") {
-        .Ge
-    } else {
-        fail Error.Sql { msg: "expected a comparison operator" }
-    }
-    p.pos += 1
+    let op = parse_cmp_op(mut p)?
     let value = parse_literal(mut p)?
     push_expr(mut nodes, ExprNode.Pred { col, op, value })
 }
 
-priv fn parse_where(mut p: Parser) -> Where fails { Error } {
-    if tok_is_word(p, "WHERE") {
+priv fn parse_clause_expr(mut p: Parser, keyword: str) -> Where fails { Error } {
+    if tok_is_word(p, keyword) {
         p.pos += 1
         let nodes: Vec<ExprNode> = []
         let root = parse_or(mut p, mut nodes)?
         return Where { nodes, root: .Some(root) }
     }
     Where { nodes: [], root: .None }
+}
+
+priv fn parse_where(mut p: Parser) -> Where fails { Error } {
+    parse_clause_expr(mut p, "WHERE")?
 }
 
 priv fn parse_count(mut p: Parser) -> u64 fails { Error } {
@@ -618,34 +709,77 @@ priv fn parse_delete(mut p: Parser) -> Stmt fails { Error } {
     Stmt.Delete { table, cond }
 }
 
+priv fn parse_select_item(mut p: Parser) -> SelectItem fails { Error } {
+    if is_agg_start(p) {
+        let call = parse_agg_call(mut p)?
+        let alias: Option<str> = .None
+        if tok_is_word(p, "AS") {
+            p.pos += 1
+            alias = .Some(take_name(mut p)?)
+        }
+        return SelectItem.Aggregate { call, alias }
+    }
+    let name = take_name(mut p)?
+    let alias: Option<str> = .None
+    if tok_is_word(p, "AS") {
+        p.pos += 1
+        alias = .Some(take_name(mut p)?)
+    }
+    SelectItem.Column { name, alias }
+}
+
 priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "SELECT")?
+    let distinct = false
+    if tok_is_word(p, "DISTINCT") {
+        p.pos += 1
+        distinct = true
+    }
     let cols: SelectList = if tok_is_sym(p, "*") {
         p.pos += 1
         .All
     } else {
-        let names: Vec<str> = []
+        let items: Vec<SelectItem> = []
         let more = true
         while more {
-            names.push(take_name(mut p)?)
+            items.push(parse_select_item(mut p)?)
             if tok_is_sym(p, ",") {
                 p.pos += 1
             } else {
                 more = false
             }
         }
-        .Names(names)
+        SelectList.Items(items)
     }
     expect_word(mut p, "FROM")?
     let table = take_name(mut p)?
     let cond = parse_where(mut p)?
+    let group_by: Vec<str> = []
+    if tok_is_word(p, "GROUP") {
+        p.pos += 1
+        expect_word(mut p, "BY")?
+        let more = true
+        while more {
+            group_by.push(take_name(mut p)?)
+            if tok_is_sym(p, ",") {
+                p.pos += 1
+            } else {
+                more = false
+            }
+        }
+    }
+    let having = parse_clause_expr(mut p, "HAVING")?
     let order_by: Vec<OrderTerm> = []
     if tok_is_word(p, "ORDER") {
         p.pos += 1
         expect_word(mut p, "BY")?
         let more = true
         while more {
-            let col = take_name(mut p)?
+            let key: OrderKey = if is_agg_start(p) {
+                OrderKey.Aggregate { call: parse_agg_call(mut p)? }
+            } else {
+                OrderKey.Column { name: take_name(mut p)? }
+            }
             let desc = false
             if tok_is_word(p, "ASC") {
                 p.pos += 1
@@ -653,7 +787,7 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
                 p.pos += 1
                 desc = true
             }
-            order_by.push(OrderTerm { col, desc })
+            order_by.push(OrderTerm { key, desc })
             if tok_is_sym(p, ",") {
                 p.pos += 1
             } else {
@@ -671,5 +805,5 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
             offset = .Some(parse_count(mut p)?)
         }
     }
-    Stmt.Select { table, cols, cond, order_by, limit, offset }
+    Stmt.Select { table, cols, distinct, cond, group_by, having, order_by, limit, offset }
 }
