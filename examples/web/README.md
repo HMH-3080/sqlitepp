@@ -1,4 +1,4 @@
-# Sqlite++ web samples (FastAPI + Express) + k6 load tests
+# Sqlite++ web samples (FastAPI + Express) + ordinary SQLite comparison + k6 load tests
 
 These samples exercise the Python DB-API driver and Node N-API driver end-to-end
 against a shared Sqlite++ database with multiple worker processes.
@@ -62,6 +62,35 @@ python3 examples/web/loadtest.py --app express --vus 16 --duration 5s --workers 
 5. verifies final balance conservation + account count,
 6. runs a clean checkpoint + binary `/admin/backup`,
 7. copies backup main+sum to a fresh path and verifies the restored DB through the Python driver.
+
+## Equivalent ordinary SQLite apps (for production comparison)
+
+`examples/web/fastapi_sqlite/` and `examples/web/express_sqlite/` implement the
+same API with Python stdlib `sqlite3` and Node built-in `node:sqlite`
+(WAL, `synchronous=FULL`, `busy_timeout=5000`, `BEGIN IMMEDIATE`). Run the same
+k6 load test and consistency/backup checks:
+
+```sh
+python3 examples/web/loadtest.py --app fastapi-sqlite \
+  --python /tmp/sqlpp-web-venv/bin/python --vus 16 --duration 5s --workers 2
+python3 examples/web/loadtest.py --app express-sqlite --vus 16 --duration 5s --workers 2
+```
+
+`express_sqlite` reuses `express` from `examples/web/express/node_modules` (install
+there) or you can `npm install` inside `express_sqlite`. `node:sqlite` requires a
+recent Node (tested on Node 26).
+
+### Recorded comparison (16 VUs × 5s, 2 workers, tmpfs)
+
+| stack | Sqlite++ req/s | SQLite3 req/s | Sqlite++ / SQLite | Sqlite++ p95 | SQLite3 p95 | failed checks |
+|---|---:|---:|---:|---:|---:|---:|
+| FastAPI 2 workers | 1,907 | **2,296** | 0.83× | 16.05 ms | **13.40 ms** | 0 / 9,600 vs 0 / 11,534 |
+| Express 2 workers | 2,674 | **6,373** | 0.42× | 13.05 ms | **5.94 ms** | 0 / 13,470 vs 0 / 31,907 |
+
+All runs conserved balance (16,000,000), checkpointed during traffic, and passed
+backup/restore verification. Ordinary SQLite is faster on this simple HTTP
+CRUD/tiny-transfer workload; engine-level multi-writer wins are documented in
+`BENCHMARKS.md`, and the gap is mostly driver/SQL/cache overhead to close in M7/M8.
 
 ### k6 scripts
 

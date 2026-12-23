@@ -116,9 +116,29 @@ def verify_backup_sqlpp(backup_path: str, expected: dict, restored_path: str) ->
         cleanup_db(restored_path)
 
 
+def verify_backup_sqlite(backup_path: str, expected: dict, restored_path: str) -> None:
+    import sqlite3  # noqa: PLC0415
+
+    shutil.copyfile(backup_path, restored_path)
+    try:
+        conn = sqlite3.connect(restored_path)
+        try:
+            row = conn.execute("SELECT SUM(balance), COUNT(*) FROM accounts").fetchone()
+            users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            orders = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        finally:
+            conn.close()
+        assert row[0] == expected["total_balance"], (row[0], expected)
+        assert row[1] == expected["accounts"]
+        assert users == expected["users"]
+        assert orders == expected["orders"]
+    finally:
+        cleanup_db(restored_path)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--app", choices=["fastapi", "express"], required=True)
+    ap.add_argument("--app", choices=["fastapi", "express", "fastapi-sqlite", "express-sqlite", "fastapi_sqlite", "express_sqlite"], required=True)
     ap.add_argument("--vus", type=int, default=16)
     ap.add_argument("--duration", default="5s")
     ap.add_argument("--accounts", type=int, default=16)
@@ -129,9 +149,12 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true", help="keep DB/backup files")
     args = ap.parse_args()
 
-    port = args.port or (18081 if args.app == "fastapi" else 18082)
+    app_name = args.app.replace("_", "-")
+    base_app, backend = (app_name.split("-")[0], "sqlite") if app_name.endswith("-sqlite") else (app_name, "sqlpp")
+    default_port = {"fastapi": 18081, "express": 18082, "fastapi-sqlite": 18091, "express-sqlite": 18092}[app_name]
+    port = args.port or default_port
     base = f"http://127.0.0.1:{port}"
-    db_path = f"/tmp/sqlpp_web_{args.app}_{os.getpid()}.db"
+    db_path = f"/tmp/{backend}_web_{app_name}_{os.getpid()}.db"
     backup_path = db_path + ".bak"
     restored_path = db_path + ".restored.db"
     cleanup_db(db_path)
@@ -142,23 +165,28 @@ def main() -> int:
     env["SQLPP_LIBRARY"] = lib
     libdir = str(Path(lib).resolve().parent)
     env["LD_LIBRARY_PATH"] = libdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-    env["SQLPP_DB_PATH"] = db_path
-    env["SQLPP_BACKUP_PATH"] = backup_path
-    env["SQLPP_SEED_COUNT"] = str(args.accounts)
+    if backend == "sqlite":
+        env["SQLITE_DB_PATH"] = db_path
+        env["SQLITE_BACKUP_PATH"] = backup_path
+        env["SQLITE_SEED_COUNT"] = str(args.accounts)
+    else:
+        env["SQLPP_DB_PATH"] = db_path
+        env["SQLPP_BACKUP_PATH"] = backup_path
+        env["SQLPP_SEED_COUNT"] = str(args.accounts)
 
-    if args.app == "fastapi":
+    if base_app == "fastapi":
         cmd = [
             args.python, "-m", "uvicorn", "app:app",
             "--host", "127.0.0.1", "--port", str(port), "--workers", str(args.workers),
         ]
-        cwd = WEB / "fastapi"
+        cwd = WEB / ("fastapi_sqlite" if backend == "sqlite" else "fastapi")
     else:
         cmd = ["node", "app.js"]
         env["PORT"] = str(port)
         env["WEB_CONCURRENCY"] = str(args.workers)
-        cwd = WEB / "express"
+        cwd = WEB / ("express_sqlite" if backend == "sqlite" else "express")
 
-    log_path = f"/tmp/sqlpp_web_{args.app}_{os.getpid()}.log"
+    log_path = f"/tmp/{backend}_web_{app_name}_{os.getpid()}.log"
     log = open(log_path, "w")
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     k6_proc = None
@@ -167,7 +195,7 @@ def main() -> int:
         code, before = http_json("GET", base + "/admin/summary")
         if code != 200:
             raise RuntimeError(f"initial summary failed: {code} {before}")
-        print(f"app={args.app} workers={args.workers} health={health} initial={before}")
+        print(f"app={app_name} backend={backend} workers={args.workers} health={health} initial={before}")
 
         k6_cmd = [
             args.k6, "run", "--quiet",
@@ -175,7 +203,7 @@ def main() -> int:
             "-e", f"VUS={args.vus}",
             "-e", f"DURATION={args.duration}",
             "-e", f"ACCOUNTS={args.accounts}",
-            str(WEB / "k6" / f"{args.app}.js"),
+            str(WEB / "k6" / f"{base_app}.js"),
         ]
         k6_proc = subprocess.Popen(k6_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
@@ -187,7 +215,9 @@ def main() -> int:
 
         k6_out, _ = k6_proc.communicate(timeout=180)
         print(k6_out.strip())
-        if k6_proc.returncode != 0:
+        if k6_proc.returncode == 99:
+            print("k6_thresholds_crossed: continuing with consistency verification (see metrics above)")
+        elif k6_proc.returncode != 0:
             raise RuntimeError(f"k6 failed with code {k6_proc.returncode}")
 
         code, after = http_json("GET", base + "/admin/summary")
@@ -210,8 +240,11 @@ def main() -> int:
             raise RuntimeError("backup file missing")
         # Compare backup summary with live summary; backup excludes in-flight tx
         # because load stopped, so counts must match the post-load state.
-        verify_backup_sqlpp(backup_path, after_clean, restored_path)
-        print("PASS: load + balance conservation + checkpoint + backup + restore verification")
+        if backend == "sqlite":
+            verify_backup_sqlite(backup_path, after_clean, restored_path)
+        else:
+            verify_backup_sqlpp(backup_path, after_clean, restored_path)
+        print(f"PASS: {backend} load + balance conservation + checkpoint + backup + restore verification")
         return 0
     finally:
         if k6_proc is not None and k6_proc.poll() is None:

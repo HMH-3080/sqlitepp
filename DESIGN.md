@@ -17,6 +17,12 @@ Done in M4zk (SimFs shared active-write fault injection + shared index-write poi
 - `publish_tx` now marks the engine poisoned if appending the auxiliary `<path>-idx` entries fails after the WAL sync (ambiguous IO state; reopen recovers the committed WAL transaction or baseline).
 - `fault_tests.blood` adds a shared-mode SimFs test: 8 `Disk.crash` seeds after a shared commit keep committed pages; an `eio_at` sweep (1..24) with `drop_dirty_on_sync_eio` during shared commit asserts either clean commit or `Error.Io` + `Engine.is_poisoned` + read rejection, followed by crash seeds and shared reopen recovering txid1 baseline or txid2 pages. Suite **93 tests**.
 
+Done in M6d-sqlite (equivalent ordinary-SQLite web apps + comparison):
+
+- Added `examples/web/fastapi_sqlite` (`sqlite3` WAL/synchronous=FULL/busy_timeout=5000/BEGIN IMMEDIATE) and `examples/web/express_sqlite` (`node:sqlite` DatabaseSync + cluster) with the same schema/endpoints/retry/backup/checkpoint behavior as the Sqlite++ samples; `examples/web/loadtest.py` supports `--app fastapi-sqlite|express-sqlite` and verifies SQLite backups via `sqlite3` restore copy.
+- Same 16 VUs ×5s/2 workers k6 run: FastAPI SQLite **2,296 req/s** vs Sqlite++ 1,907 (0.83×), p95 13.40 vs 16.05ms; Express SQLite **6,373 req/s** vs 2,674 (0.42×), p95 5.94 vs 13.05ms. All 0 failures, balance conserved 16,000,000, checkpoint during load Done, backup/restore PASS on both stacks. Honest takeaway: raw engine multi-writer lead does not yet translate to HTTP app throughput on CRUD-heavy traffic with current sync drivers/parse-per-request/materialized rows; M7 SQL + M8 caches/prepared reuse are the path to closing this layer.
+- Caveats: tmpfs single sample, 2 workers, sync Python/Node servers; Node built-in SQLite is highly optimized C++ while Sqlite++ Node wrapper does FFI box/parse/bind/materialization per request.
+
 Done in M6d (FastAPI + Express samples, k6 load tests, checkpoint/backup flow):
 
 - **FastAPI sample** (`examples/web/fastapi/app.py`, requirements): users/accounts/orders schema, CRUD endpoints, atomic `POST /transfer` using explicit `BEGIN`/`COMMIT` with retry on SQLPP_BUSY/CONFLICT (`write_retry`/`retry_tx`), `/health`, `/admin/summary`, `/admin/checkpoint`, `/admin/backup` (verifies backup by opening it). Shared connection per uvicorn worker (`SQLPP_SEED_COUNT` seeds users+accounts with balance 1,000,000), idempotent schema/seed under multiple workers.

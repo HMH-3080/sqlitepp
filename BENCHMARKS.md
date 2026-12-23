@@ -561,6 +561,19 @@ rejects checkpointed main-page checksum corruption.
 
 Workload: 16 seeded accounts balance 1,000,000; mixed GET account/user, POST order with unique id, POST transfer amount 1; k6 setup/teardown asserts total balance unchanged (16,000,000); loadtest.py also fires `/admin/checkpoint` while k6 is running, then after k6 does checkpoint + binary backup + copy backup main/sum to fresh path + Python-driver restore verification. Both pass via `examples/web/loadtest.py`. Caveats: sync Python/Node drivers, application-level locks per process, two workers, tmpfs, single sample; numbers are app-level HTTP throughput including server overhead.
 
+### M6d-sqlite: equivalent apps on ordinary SQLite3 (same k6 workload, 16 VUs × 5s, 2 workers, tmpfs)
+
+To compare at the HTTP/application layer rather than direct engine transactions, equivalent FastAPI (`examples/web/fastapi_sqlite`) and Express (`examples/web/express_sqlite`) apps use ordinary Python stdlib `sqlite3` / Node built-in `node:sqlite` with WAL, `synchronous=FULL`, `busy_timeout=5000`, `BEGIN IMMEDIATE` for transfers, and the same schema/endpoints/retries. Same k6 scripts and `examples/web/loadtest.py` runner (fresh DB, 16 seeded accounts balance 1,000,000, mixed GET accounts/users, POST orders, POST transfers, checkpoint during traffic, backup/restore verification).
+
+| stack | Sqlite++ req/s | SQLite3 req/s | Sqlite++ / SQLite | Sqlite++ p95 | SQLite3 p95 | Sqlite++ failed | SQLite3 failed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| FastAPI (2 uvicorn workers) | 1,907 | **2,296** | 0.83× | 16.05 ms | **13.40 ms** | 0 / 9,600 | 0 / 11,534 |
+| Express (2 cluster workers) | 2,674 | **6,373** | 0.42× | 13.05 ms | **5.94 ms** | 0 / 13,470 | 0 / 31,907 |
+
+Both apps in all runs: 0 HTTP failures, balance conserved at 16,000,000, checkpoint during load returned Done (SQLite PASSIVE `busy=0`), backup/restore verification PASS.
+
+**Interpretation (honest):** on this simple CRUD + tiny-transfer HTTP workload, ordinary SQLite is faster than Sqlite++ at the app layer — especially Express (Node built-in SQLite is C++ prepared statements; Sqlite++ Node driver pays synchronous FFI box/parse/AST-clone/materialized-row overhead and the Express sample prepares SQL per request). SQLite `busy_timeout=5000` absorbs the single-writer serialization because transfers are short; its max latency was worse for Python (131.9 ms vs 50.0 ms) but p95/avg were lower. This does **not** contradict the engine-level multi-writer results (Sqlite++ 1.37–1.70× on explicit write transactions and ~12× when think/business time is held inside a transaction): engine advantage has not yet translated through the current synchronous drivers/SQL execution layer for read/CRUD-heavy web traffic. Next engine/API work (M7 SQL + M8 persistent schema/plan/statement caches, fewer FFI crossings, prepared-statement reuse) targets exactly this gap. Both comparisons use tmpfs, single sample, same host; app server overhead included.
+
 ### M5c: group-commit-friendly WAL sync + merged-leaf WAL pages (re-benchmark)
 
 Shared WAL durability fsync moved outside the publish lock (after snap release/unlock) so concurrent writers' fsyncs can coalesce/group; Snapshot leaf-merge commits now write final merged leaf pages directly as full WAL `KIND_PAGE` records (covered by one WAL sync) instead of restaging+fsyncing the lane under the lock. Invalidates CRC-verified across WAL/lane versions; merged-leaf SQL test reopens a fresh engine from WAL. Suite 99 tests.

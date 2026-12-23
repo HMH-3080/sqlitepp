@@ -42,6 +42,11 @@ SQLite3's single writer lock is held for the whole `BEGIN IMMEDIATE` transaction
 
 **Why Sqlite++ can commit concurrently:** SQLite WAL allows one writer at a time per database, so even writers touching independent tables/rows collide on the writer lock (`SQLITE_BUSY` / retries). Sqlite++ uses optimistic snapshot transactions with page-level validation, Snapshot leaf-merge for disjoint inline row updates, per-writer append-only lane staging, a process-shared spin/futex publish lock, group-commit-friendly WAL sync outside the lock, and online incremental checkpoint/GC. In these workloads it commits with **0 optimistic conflicts** while SQLite3 records hundreds of thousands of busy retries.
 
+### Web-app layer comparison (FastAPI + Express samples, k6 16 VUs × 5s, 2 workers)
+
+Recorded in `BENCHMARKS.md` (`M6d-sqlite`): equivalent apps backed by ordinary SQLite3 (`WAL`, `synchronous=FULL`, `busy_timeout=5000`, `BEGIN IMMEDIATE`) run the same k6 workload. In this simple CRUD/tiny-transfer HTTP test SQLite is faster at the app layer: FastAPI **2,296 vs 1,907 req/s** (0.83×) and Express **6,373 vs 2,674 req/s** (0.42×), with 0 failures and balance conservation on both. The engine-level multi-writer lead is real, but translating it to web throughput needs SQL/planner and driver/cache optimization (M7/M8); see the honest interpretation and caveats in `BENCHMARKS.md`.
+
+### Fairness caveats
 ### Fairness caveats
 
 - Numbers are from `/tmp` **tmpfs**, not a durable SSD/NVMe; real-disk results and their caveats (fsync dominates, small noisy sample) are tracked in [BENCHMARKS.md](BENCHMARKS.md). `SQLPP_BENCH_DIR=/path` runs CLI benchmarks on a real directory.
