@@ -1,0 +1,201 @@
+/// Tests for CLI dot commands, SQL dump/schema and backup/restore helpers.
+namespace sqlpp
+
+priv fn ct_long_text(n: u64) -> str {
+    let s: str = ""
+    let i: u64 = 0
+    while i < n {
+        s.push("x")
+        i += 1
+    }
+    s
+}
+
+priv fn ct_output(mut db: Db, line: str) -> str needs { std.sys.Fs } fails { Error } {
+    match Db.dot_command(mut db, line)? {
+        .Output { text } => text,
+        .Quit => fail Error.Sql { msg: "unexpected quit" },
+    }
+}
+
+priv fn ct_sql_fails(mut db: Db, line: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = Db.dot_command(mut db, line)?
+        false
+    } catch {
+        Error.Sql { .. } => true,
+        _ => ?,
+    }
+}
+
+priv fn ct_sel_fails(mut db: Db, sql: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = db.exec(sql)?
+        false
+    } catch {
+        Error.Sql { .. } => true,
+        _ => ?,
+    }
+}
+
+priv fn ct_rows(move res: ExecResult) -> Vec<Vec<Value>> fails { Error } {
+    match res {
+        .Rows { columns: _, rows } => rows,
+        .Changed { .. } => fail Error.Sql { msg: "ct expected rows" },
+    }
+}
+
+priv fn ct_is_int(v: Value, want: i64) -> bool {
+    match v {
+        .Int(n) => n == want,
+        _ => false,
+    }
+}
+
+priv fn ct_is_text(v: Value, want: str) -> bool {
+    match v {
+        .Text(s) => s == want,
+        _ => false,
+    }
+}
+
+test "CLI dot commands: tables, schema, dump, checkpoint, help and quit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-cli-dot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let dump_path = std.r#test.TempDir.join(tmp, "dump.sql")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT NOT NULL)")?)?
+        t_changed(db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")?)?
+        t_changed(db.exec("CREATE INDEX idx_notes_body ON notes (body)")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (1, 'a@x', 'O''Brien')")?)?
+        t_changed(db.exec("INSERT INTO users VALUES (2, NULL, 'Bob')")?)?
+        let big = ct_long_text(5000)
+        t_changed(db.exec("INSERT INTO notes VALUES (1, '${big}')")?)?
+        t_changed(db.exec("INSERT INTO notes VALUES (2, NULL)")?)?
+
+        // .tables prints sorted table names.
+        assert ct_output(mut db, ".tables")? == "notes\nusers\n"
+        // .help and quit.
+        let help = ct_output(mut db, ".help")?
+        assert help.contains(".backup") && help.contains(".dump") && help.contains(".quit")
+        match Db.dot_command(mut db, ".quit")? {
+            .Quit => {},
+            .Output { .. } => assert false,
+        }
+        // Unknown/malformed dot commands fail with Error.Sql.
+        assert ct_sql_fails(mut db, ".nope")?
+        assert ct_sql_fails(mut db, "not a dot command")?
+        assert ct_sql_fails(mut db, ".tables extra")?
+
+        // .schema renders constraints/indexes but not internal auto indexes.
+        let schema = ct_output(mut db, ".schema")?
+        assert schema.contains("CREATE TABLE users")
+        assert schema.contains("email TEXT UNIQUE")
+        assert schema.contains("name TEXT NOT NULL")
+        assert schema.contains("CREATE INDEX idx_notes_body ON notes (body);")
+        assert !schema.contains("_auto_users_email")
+        let users_schema = ct_output(mut db, ".schema users")?
+        assert users_schema.contains("CREATE TABLE users")
+        assert !users_schema.contains("CREATE TABLE notes")
+        assert !users_schema.contains("idx_notes_body")
+        assert ct_output(mut db, ".schema missing")? == ""
+
+        // .dump emits a transactional SQL script with escaped text and NULLs.
+        let dump = ct_output(mut db, ".dump")?
+        assert dump.starts_with("BEGIN TRANSACTION;\n")
+        assert dump.ends_with("COMMIT;\n")
+        assert dump.contains("INSERT INTO users VALUES (1, 'a@x', 'O''Brien');")
+        assert dump.contains("INSERT INTO users VALUES (2, NULL, 'Bob');")
+        assert dump.contains("INSERT INTO notes VALUES (2, NULL);")
+        assert dump.contains(big)
+        // .dump FILE writes the same script to disk.
+        let write_out = ct_output(mut db, ".dump ${dump_path}")?
+        assert write_out.contains("dump written:")
+        let file_text = std.sys.Fs.read_text(dump_path)?
+        assert file_text.contains("CREATE TABLE users")
+        assert file_text.contains("O''Brien")
+
+        // .checkpoint materializes the WAL into the main file.
+        let cp = ct_output(mut db, ".checkpoint")?
+        assert cp == "checkpoint done\n"
+
+        // Metadata commands see uncommitted DDL inside a SQL transaction.
+        t_changed(db.exec("BEGIN")?)?
+        t_changed(db.exec("CREATE TABLE temp_tbl (id INTEGER)")?)?
+        assert ct_output(mut db, ".tables")? == "notes\ntemp_tbl\nusers\n"
+        t_changed(db.exec("ROLLBACK")?)?
+        assert ct_output(mut db, ".tables")? == "notes\nusers\n"
+    }
+}
+
+test "CLI backup and restore from SQL dump and binary backup" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-cli-backup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let dump_path = std.r#test.TempDir.join(tmp, "backup.sql")?
+        let bin_path = std.r#test.TempDir.join(tmp, "backup.db")?
+        let restore_sql_path = std.r#test.TempDir.join(tmp, "restore_sql.db")?
+        let restore_bin_path = std.r#test.TempDir.join(tmp, "restore_bin.db")?
+
+        let db = Db.open(path)?
+        t_changed(db.exec("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT UNIQUE, tag TEXT NOT NULL)")?)?
+        t_changed(db.exec("CREATE INDEX idx_tag ON docs (tag)")?)?
+        t_changed(db.exec("CREATE TABLE empty_tbl (id INTEGER PRIMARY KEY)")?)?
+        let big = ct_long_text(6000)
+        t_changed(db.exec("INSERT INTO docs VALUES (1, 'O''Brien', 'a')")?)?
+        t_changed(db.exec("INSERT INTO docs VALUES (-5, NULL, 'a')")?)?
+        t_changed(db.exec("INSERT INTO docs VALUES (2, '${big}', 'b')")?)?
+
+        // Transaction guard for backup/restore.
+        t_changed(db.exec("BEGIN")?)?
+        assert ct_sql_fails(mut db, ".backup ${bin_path}")?
+        assert ct_sql_fails(mut db, ".restore ${dump_path}")?
+        t_changed(db.exec("ROLLBACK")?)?
+
+        // SQL dump and binary backup.
+        let dump_msg = ct_output(mut db, ".dump ${dump_path}")?
+        assert dump_msg.contains("dump written:")
+        let bin_msg = ct_output(mut db, ".backup ${bin_path}")?
+        assert bin_msg.contains("backup written:")
+        let bin_bytes = std.sys.Fs.read(bin_path)?
+        assert bin_bytes.len() >= 4
+        assert bin_bytes[0] == 0x43 && bin_bytes[1] == 0x41 && bin_bytes[2] == 0x54 && bin_bytes[3] == 0x35
+        Db.close(move db)
+
+        // Restore SQL dump into a database that already has an old table.
+        let db2 = Db.open(restore_sql_path)?
+        t_changed(db2.exec("CREATE TABLE old (id INTEGER)")?)?
+        t_changed(db2.exec("INSERT INTO old VALUES (9)")?)?
+        let msg_sql = ct_output(mut db2, ".restore ${dump_path}")?
+        assert msg_sql.contains("restored:")
+        assert ct_output(mut db2, ".tables")? == "docs\nempty_tbl\n"
+        assert ct_sel_fails(mut db2, "SELECT id FROM old")?
+        let r_big2 = ct_rows(db2.exec("SELECT body FROM docs WHERE id = 2")?)?
+        assert r_big2.len() == 1 && ct_is_text(r_big2[0][0], big)
+        assert ct_sel_fails(mut db2, "INSERT INTO docs VALUES (3, 'O''Brien', 'c')")?
+        Db.close(move db2)
+
+        // Restore binary backup into another database.
+        let db3 = Db.open(restore_bin_path)?
+        let msg_bin = ct_output(mut db3, ".restore ${bin_path}")?
+        assert msg_bin.contains("restored:")
+        assert ct_output(mut db3, ".tables")? == "docs\nempty_tbl\n"
+        let r_big = ct_rows(db3.exec("SELECT body FROM docs WHERE id = 2")?)?
+        assert r_big.len() == 1 && ct_is_text(r_big[0][0], big)
+        let r_quote = ct_rows(db3.exec("SELECT body FROM docs WHERE id = 1")?)?
+        assert r_quote.len() == 1 && ct_is_text(r_quote[0][0], "O'Brien")
+        let r_neg = ct_rows(db3.exec("SELECT tag FROM docs WHERE id = -5")?)?
+        assert r_neg.len() == 1 && ct_is_text(r_neg[0][0], "a")
+        let r_idx = ct_rows(db3.exec("SELECT id FROM docs WHERE tag = 'b'")?)?
+        assert r_idx.len() == 1 && ct_is_int(r_idx[0][0], 2)
+        assert t_sql_fails(mut db3, "INSERT INTO docs VALUES (3, 'O''Brien', 'c')")?
+        let r_empty = ct_rows(db3.exec("SELECT id FROM empty_tbl")?)?
+        assert r_empty.len() == 0
+        Db.close(move db3)
+    }
+}

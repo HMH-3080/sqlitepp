@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, secondary indexes (`CREATE [UNIQUE] INDEX`), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... WHERE ... ORDER BY ... LIMIT/OFFSET`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, and flock/snapshot-registry coordination so multiple processes can write concurrently. No joins, aggregates or GROUP BY yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
+**Status:** storage engine (M1), minimal SQL layer (M2), cross-process shared mode (M3), and ordered B+tree tables keyed by rowid / `INTEGER PRIMARY KEY` (M4) with point/range fast paths, secondary indexes (`CREATE [UNIQUE] INDEX`), `UNIQUE`/`NOT NULL` column constraints, `DROP TABLE`/`DROP INDEX`, `ALTER TABLE ... ADD COLUMN`/`RENAME TO`, `UPDATE` of key columns, overflow pages for large rows/index lists, leaf merging, a page freelist and `VACUUM` compaction: `Db.exec` / explicit transactions for `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `ALTER TABLE`, multi-row `INSERT`, `UPDATE`, `DELETE`, `SELECT ... WHERE ... ORDER BY ... LIMIT/OFFSET`, `VACUUM` and SQL `BEGIN`/`COMMIT`/`ROLLBACK` session transactions, an interactive CLI shell (REPL with `.tables`/`.schema`/`.dump`/`.backup`/`.restore`/`.checkpoint`), and flock/snapshot-registry coordination so multiple processes can write concurrently. No joins, aggregates or GROUP BY yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
 
 ## What works today
 
@@ -56,12 +56,13 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `btree.blood` | Ordered B+tree: leaf/internal encoding, inline/overflow entry storage, insert/put/splits, delete/merge, freelist allocation, bulk build, get/scan/collect, max key |
 | `sql.blood` | Lexer, parser and AST for the SQL subset (WHERE expression tree, ORDER BY/LIMIT) |
 | `db.blood` | `Db`, `SqlTx`, execution, WHERE tri-state evaluator, sorting/limit, auto-commit retry, scripts, TSV formatting |
-| `main.blood` | CLI entry (`sqlpp.main`): runs SQL arguments or stdin, prints TSV rows |
+| `main.blood` | CLI entry (`sqlpp.main`): SQL argument/script mode, interactive REPL with dot commands, TSV rows |
 | `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery, explicit page-count shrink |
 | `storage_tests.blood` | Row/page/catalog/free-page codecs |
 | `btree_tests.blood` | B+tree ordering, lookups, duplicates, splits, overflow chains, delete/merge, freelist reuse, bulk build, persistence |
 | `sql_tests.blood` | SQL end-to-end, WHERE expressions, ORDER BY/LIMIT/OFFSET, explicit/SQL session transactions, multi-row INSERT, constraints/unique indexes, DDL (DROP/ALTER), conflicts, rollback, B-tree tables, secondary indexes, UPDATE of IPK, large rows/index lists, freelist reuse, `VACUUM` |
 | `shared_tests.blood` | Cross-engine shared mode: disjoint commits, conflicts, snapshots, checkpoint, SQL |
+| `cli_tests.blood` | Dot commands: tables/schema/dump SQL, binary backup and SQL/binary restore, checkpoints, transaction guards |
 
 ## CLI
 
@@ -69,10 +70,26 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 blood build sqlpp.main -o sqlpp
 ./sqlpp app.db "CREATE TABLE users (id INTEGER, name TEXT); INSERT INTO users VALUES (1, 'Alice'); SELECT * FROM users;"
 printf 'SELECT name FROM users WHERE id = 1;' | ./sqlpp app.db
+./sqlpp app.db              # interactive shell when stdin is a terminal
+./sqlpp --repl app.db       # force the interactive shell (also works in pipes)
 ```
 
-SELECT results print as tab-separated columns with a header row; data-changing
-statements print nothing; errors print to stderr and exit 1.
+Script modes: SQL results print as tab-separated columns with a header row; data-changing statements print nothing; errors print to stderr and exit 1.
+
+Interactive shell (auto when no SQL argument and stdin is a TTY, or `--repl`): prompts with `sqlpp>` (continuation `...>`), executes SQL when a line ends with `;` (multi-line statements accumulate), prints results/errors and keeps going, and supports dot commands at an empty SQL buffer:
+
+| Command | Effect |
+|---|---|
+| `.help` | list dot commands |
+| `.tables` | sorted table names (includes uncommitted DDL inside an active SQL transaction) |
+| `.schema [TABLE]` | `CREATE TABLE` (+ constraints, explicit `CREATE INDEX`) statements; auto unique indexes are omitted so column `UNIQUE` recreates them |
+| `.dump [FILE]` | transactional SQL dump (schema + `INSERT`s) to stdout or `FILE`; text quotes are doubled and NULL/ints rendered as SQL literals |
+| `.backup FILE` | rejects an active transaction, checkpoints the WAL, then copies the materialized database file to `FILE` as a binary backup |
+| `.restore FILE` | rejects an active transaction; accepts either a SQL dump or a binary `.backup` (detected by the `CAT5` catalog magic), drops existing tables, then executes the recovered SQL script |
+| `.checkpoint` | checkpoints the WAL and prints `checkpoint done`/`checkpoint busy` |
+| `.quit` / `.exit` | leave the shell (uncommitted SQL transaction is rolled back on close) |
+
+`--help` prints usage and the dot-command summary.
 
 ## Run the checks
 

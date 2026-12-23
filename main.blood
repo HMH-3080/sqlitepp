@@ -1,32 +1,179 @@
-/// Command-line runner: `sqlpp <db-path> [sql]` (reads the SQL script from
-/// stdin when no SQL argument follows the database path). SELECT results print
-/// as tab-separated columns and rows; data-changing statements print nothing.
+/// Command-line runner for Sqlite++.
+///
+/// Usage: `sqlpp <db-path> [sql]` runs the SQL argument (or reads a script
+/// from non-interactive stdin). With no SQL argument and a terminal on stdin
+/// (or with `--repl <db-path>`), it starts the interactive shell where SQL
+/// statements end with `;` and dot commands (`.tables`, `.schema`, `.dump`,
+/// `.backup`, `.restore`, `.checkpoint`, `.help`, `.quit`) are available.
 namespace sqlpp
+
+@derive(Copy, Eq)
+priv enum ReplAction {
+    Continue
+    Quit
+}
+
+priv fn repl_exec_sql(mut db: Db, sql_text: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let run: Result<Vec<ExecResult>, Error> = try {
+        .Ok(db.exec_script(sql_text)?)
+    } catch { err => .Err(err) }
+    match run {
+        .Ok(results) => {
+            let i: u64 = 0
+            while i < results.len() {
+                let text = format_result(results[i])
+                if text.len() > 0 {
+                    std.sys.Stdio.write_out(text)?
+                }
+                i += 1
+            }
+        },
+        .Err(err) => std.sys.Stdio.eprintln(Error.message(err)),
+    }
+}
+
+priv fn repl_handle_line(mut db: Db, line: str, mut sql_buf: std.bytes.Bytes) -> ReplAction needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let trimmed = std.text.trim(line)
+    if sql_buf.len() == 0 && trimmed.len() > 0 && trimmed.byte(0) == '.' {
+        let out: Result<DotResult, Error> = try {
+            .Ok(Db.dot_command(mut db, trimmed)?)
+        } catch { err => .Err(err) }
+        match out {
+            .Ok(res) => match res {
+                .Output { text } => {
+                    if text.len() > 0 {
+                        std.sys.Stdio.write_out(text)?
+                    }
+                },
+                .Quit => return .Quit,
+            },
+            .Err(err) => std.sys.Stdio.eprintln(Error.message(err)),
+        }
+        return .Continue
+    }
+    if trimmed.len() == 0 && sql_buf.len() == 0 {
+        return .Continue
+    }
+    sql_buf.push_str(line)
+    sql_buf.push_byte('\n')
+    if trimmed.len() > 0 && trimmed.byte(trimmed.len() - 1) == ';' {
+        let sql_text: str = try {
+            sql_buf.to_str()?
+        } catch {
+            std.Malformed { .. } => {
+                sql_buf.clear()
+                std.sys.Stdio.eprintln("invalid UTF-8 in input")
+                return .Continue
+            }
+        }
+        sql_buf.clear()
+        repl_exec_sql(mut db, sql_text)?
+    }
+    .Continue
+}
+
+priv fn run_repl(move db: Db) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Sqlite++ interactive shell. Type .help for commands, .quit to exit.\n")?
+    let sql_buf = std.bytes.Bytes.new()
+    let pending_line = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        if sql_buf.len() == 0 {
+            std.sys.Stdio.write_out("sqlpp> ")?
+        } else {
+            std.sys.Stdio.write_out("   ...> ")?
+        }
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            done = true
+            break
+        }
+        let i: u64 = 0
+        while i < n {
+            let c = chunk.byte(i)
+            if c == '\n' {
+                let line = std.text.from_utf8_lossy(pending_line.view_of())
+                pending_line.clear()
+                match repl_handle_line(mut db, line, mut sql_buf)? {
+                    .Quit => {
+                        done = true
+                        break
+                    },
+                    .Continue => {},
+                }
+            } else if c != '\r' {
+                pending_line.push_byte(c)
+            }
+            i += 1
+        }
+    }
+    if pending_line.len() > 0 {
+        let line2 = std.text.from_utf8_lossy(pending_line.view_of())
+        pending_line.clear()
+        match repl_handle_line(mut db, line2, mut sql_buf)? {
+            .Quit => {},
+            .Continue => {},
+        }
+    }
+    if sql_buf.len() > 0 {
+        let leftover: str = try {
+            sql_buf.to_str()?
+        } catch {
+            std.Malformed { .. } => {
+                sql_buf.clear()
+                ""
+            }
+        }
+        let trimmed = std.text.trim(leftover)
+        if trimmed.len() > 0 {
+            repl_exec_sql(mut db, leftover)?
+        }
+    }
+    Db.close(move db)
+    0
+}
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() < 1 {
-        std.sys.Stdio.eprintln("usage: sqlpp <db-path> [sql]")
+        std.sys.Stdio.eprintln("usage: sqlpp <db-path> [sql] | sqlpp --repl <db-path>")
         return 1
     }
-    let db_path = args[0]
-    let sql_text: str = if args.len() >= 2 {
-        let s: str = ""
-        let i: u64 = 1
-        while i < args.len() {
-            if i > 1 { s.push(" ") }
-            s.push(args[i])
-            i += 1
+    if args[0] == "--help" || args[0] == "-h" {
+        std.sys.Stdio.write_out("usage: sqlpp <db-path> [sql]\n       sqlpp --repl <db-path>\n\nInteractive dot commands:\n  .help  .tables  .schema [TABLE]  .dump [FILE]\n  .backup FILE  .restore FILE  .checkpoint  .quit/.exit\n")?
+        return 0
+    }
+    let force_repl = false
+    let db_path: str = ""
+    let sql_text: str = ""
+    if args[0] == "--repl" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: sqlpp --repl <db-path>")
+            return 1
         }
-        s
+        force_repl = true
+        db_path = args[1].clone()
     } else {
-        let buf = std.bytes.Bytes.new()
-        let chunk = std.bytes.Bytes.with_capacity(4096)
-        while std.sys.Stdio.read_in(mut chunk)? > 0 {
-            buf.push_bytes(chunk.view_of())
-            chunk.clear()
+        db_path = args[0].clone()
+        if args.len() >= 2 {
+            let s: str = ""
+            let i: u64 = 1
+            while i < args.len() {
+                if i > 1 { s.push(" ") }
+                s.push(args[i])
+                i += 1
+            }
+            sql_text = s
+        } else if !std.sys.Stdio.is_tty(0) {
+            let buf = std.bytes.Bytes.new()
+            let chunk = std.bytes.Bytes.with_capacity(4096)
+            while std.sys.Stdio.read_in(mut chunk)? > 0 {
+                buf.push_bytes(chunk.view_of())
+                chunk.clear()
+            }
+            sql_text = std.text.from_utf8_lossy(buf.view_of())
         }
-        std.text.from_utf8_lossy(buf.view_of())
     }
     let opened: Result<Db, Error> = try {
         .Ok(Db.open_shared(db_path)?)
@@ -37,6 +184,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std
             std.sys.Stdio.eprintln(Error.message(err))
             return 1
         },
+    }
+    if force_repl || (args.len() == 1 && std.sys.Stdio.is_tty(0)) {
+        return run_repl(move db)?
     }
     let run: Result<Vec<ExecResult>, Error> = try {
         .Ok(db.exec_script(sql_text)?)

@@ -15,6 +15,8 @@ pub enum ExecResult {
 
 pub struct Db {
     priv engine: Engine
+    /// Path this database was opened from (used by `.backup`/`.restore`).
+    priv path: str
     /// Active SQL-session transaction started by `BEGIN` (separate from
     /// explicit `SqlTx` handles returned by `Db.begin_tx`).
     priv session: Option<WriteTx>
@@ -26,16 +28,17 @@ pub struct SqlTx {
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let engine = Engine.open(path)?
-    Db { engine, session: .None }
+    Db { engine, path: path.clone(), session: .None }
 }
 
 pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     let engine = Engine.open_shared(path)?
-    Db { engine, session: .None }
+    Db { engine, path: path.clone(), session: .None }
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs } {
-    let Db { engine, session } = db
+    let Db { engine, path, session } = db
+    let _ = path
     let e = engine
     match session {
         .Some(tx) => Engine.rollback(mut e, move tx),
@@ -69,6 +72,349 @@ pub fn Db.page_count(db: Db) -> u64 {
 /// no active snapshot blocks it (in shared mode: no active transaction).
 pub fn Db.checkpoint(mut db: Db) -> CheckpointOutcome needs { std.sys.Fs } fails { Error } {
     Engine.checkpoint(mut db.engine)?
+}
+
+/// Result of executing a CLI dot command (`Db.dot_command`).
+pub enum DotResult {
+    Output { text: str }
+    Quit
+}
+
+/// Whether a SQL `BEGIN` session transaction is currently active on `db`.
+pub fn Db.in_transaction(db: Db) -> bool {
+    match db.session {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Loads the current catalog using the active session transaction when present
+/// (so metadata commands see uncommitted DDL) or a fresh snapshot otherwise.
+priv fn read_catalog_now(mut db: Db) -> Catalog needs { std.sys.Fs } fails { Error } {
+    let session: Option<WriteTx> = move db.session
+    db.session = .None
+    match session {
+        .Some(tx) => {
+            let res: Result<Catalog, Error> = try {
+                .Ok(load_catalog(db.engine, mut tx)?)
+            } catch { err => .Err(err) }
+            db.session = .Some(tx)
+            match res {
+                .Ok(cat) => cat,
+                .Err(err) => fail err,
+            }
+        },
+        .None => {
+            let tx = db.begin_tx(.Snapshot)?
+            let res: Result<Catalog, Error> = try {
+                .Ok(load_catalog(db.engine, mut tx.tx)?)
+            } catch { err => .Err(err) }
+            db.rollback_tx(move tx)
+            match res {
+                .Ok(cat) => cat,
+                .Err(err) => fail err,
+            }
+        },
+    }
+}
+
+/// Sorted list of table names currently visible on `db` (including uncommitted
+/// DDL inside an active SQL session transaction).
+pub fn Db.table_names(mut db: Db) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let cat = read_catalog_now(mut db)?
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < cat.tables.len() {
+        names.push(cat.tables[i].name.clone())
+        i += 1
+    }
+    names.sort()
+    names
+}
+
+priv fn column_name_of(catalog: Catalog, table: str, col: u64) -> str fails { Error } {
+    let ti: u64 = 0
+    while ti < catalog.tables.len() {
+        if catalog.tables[ti].name == table {
+            let cols = catalog.tables[ti].cols
+            if col >= cols.len() { fail Error.Corrupt }
+            return cols[col].name.clone()
+        }
+        ti += 1
+    }
+    fail Error.Corrupt
+}
+
+/// Renders CREATE TABLE / explicit CREATE INDEX statements; `table_filter` ""
+/// means all tables.
+priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error } {
+    let out: str = ""
+    let i: u64 = 0
+    while i < catalog.tables.len() {
+        let tname = catalog.tables[i].name
+        if table_filter.len() == 0 || tname == table_filter {
+            out.push("CREATE TABLE ")
+            out.push(tname)
+            out.push(" (")
+            let cols = catalog.tables[i].cols
+            let j: u64 = 0
+            while j < cols.len() {
+                if j > 0 { out.push(", ") }
+                out.push(cols[j].name.clone())
+                out.push(" ")
+                if cols[j].kind is .Int { out.push("INTEGER") } else { out.push("TEXT") }
+                if catalog.tables[i].pk_col == j { out.push(" PRIMARY KEY") }
+                if cols[j].not_null { out.push(" NOT NULL") }
+                if cols[j].unique { out.push(" UNIQUE") }
+                j += 1
+            }
+            out.push(");\n")
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < catalog.indexes.len() {
+        if !catalog.indexes[k].auto && (table_filter.len() == 0 || catalog.indexes[k].table == table_filter) {
+            out.push("CREATE ")
+            if catalog.indexes[k].unique { out.push("UNIQUE ") }
+            out.push("INDEX ")
+            out.push(catalog.indexes[k].name.clone())
+            out.push(" ON ")
+            out.push(catalog.indexes[k].table.clone())
+            out.push(" (")
+            let cname = column_name_of(catalog, catalog.indexes[k].table, catalog.indexes[k].col)?
+            out.push(cname)
+            out.push(");\n")
+        }
+        k += 1
+    }
+    out
+}
+
+/// CREATE TABLE / CREATE INDEX DDL for all tables.
+pub fn Db.schema_sql(mut db: Db) -> str needs { std.sys.Fs } fails { Error } {
+    Db.schema_sql_for(mut db, "")?
+}
+
+/// DDL for one table (empty string = all tables).
+pub fn Db.schema_sql_for(mut db: Db, table: str) -> str needs { std.sys.Fs } fails { Error } {
+    let cat = read_catalog_now(mut db)?
+    render_schema(cat, table)?
+}
+
+priv fn sql_quote(s: str) -> str fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    b.push_byte('\'')
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\'' {
+            b.push_byte('\'')
+            b.push_byte('\'')
+        } else {
+            b.push_byte(c)
+        }
+        i += 1
+    }
+    b.push_byte('\'')
+    try {
+        b.to_str()?
+    } catch { std.Malformed { .. } => fail Error.Corrupt }
+}
+
+priv fn sql_literal(v: Value) -> str fails { Error } {
+    match v {
+        .Null => "NULL",
+        .Int(n) => {
+            let s: str = ""
+            s.push_i64(n)
+            s
+        },
+        .Text(t) => sql_quote(t)?,
+    }
+}
+
+priv fn dump_with_tx(e: view Engine, mut tx: WriteTx, catalog: Catalog) -> str needs { std.sys.Fs } fails { Error } {
+    let out: str = "BEGIN TRANSACTION;\n"
+    out.push(render_schema(catalog, "")?)
+    let ti: u64 = 0
+    while ti < catalog.tables.len() {
+        let tname = catalog.tables[ti].name
+        let ncols = catalog.tables[ti].cols.len()
+        let entries = btree_collect(e, mut tx, catalog.tables[ti].root)?
+        for ent in move entries {
+            let cell = std.bytes.Bytes.from_vec(move ent.value)
+            let row = decode_row(cell)?
+            if row.len() != ncols { fail Error.Corrupt }
+            out.push("INSERT INTO ")
+            out.push(tname)
+            out.push(" VALUES (")
+            let j: u64 = 0
+            while j < row.len() {
+                if j > 0 { out.push(", ") }
+                out.push(sql_literal(row[j])?)
+                j += 1
+            }
+            out.push(");\n")
+        }
+        ti += 1
+    }
+    out.push("COMMIT;\n")
+    out
+}
+
+/// Full SQL dump (schema + INSERT statements, wrapped in BEGIN/COMMIT).
+pub fn Db.dump_sql(mut db: Db) -> str needs { std.sys.Fs } fails { Error } {
+    let session: Option<WriteTx> = move db.session
+    db.session = .None
+    match session {
+        .Some(tx) => {
+            let res: Result<str, Error> = try {
+                let cat = load_catalog(db.engine, mut tx)?
+                .Ok(dump_with_tx(db.engine, mut tx, cat)?)
+            } catch { err => .Err(err) }
+            db.session = .Some(tx)
+            match res {
+                .Ok(text) => text,
+                .Err(err) => fail err,
+            }
+        },
+        .None => {
+            let tx = db.begin_tx(.Snapshot)?
+            let res: Result<str, Error> = try {
+                let cat = load_catalog(db.engine, mut tx.tx)?
+                .Ok(dump_with_tx(db.engine, mut tx.tx, cat)?)
+            } catch { err => .Err(err) }
+            db.rollback_tx(move tx)
+            match res {
+                .Ok(text) => text,
+                .Err(err) => fail err,
+            }
+        },
+    }
+}
+
+/// Checkpoints `db` and copies the materialized main database file to `dest`
+/// as a valid binary Sqlite++ database backup.
+pub fn Db.backup_to(mut db: Db, dest: str) -> () needs { std.sys.Fs } fails { Error } {
+    if Db.in_transaction(db) {
+        fail Error.Sql { msg: "cannot backup while a transaction is active" }
+    }
+    let src = db.path.clone()
+    if dest == src { fail Error.Sql { msg: "backup destination is the open database file" } }
+    match Db.checkpoint(mut db)? {
+        .Done { .. } => {},
+        .Busy => fail Error.Sql { msg: "cannot backup: active transactions" },
+    }
+    try {
+        let _ = std.sys.Fs.copy_file(src, dest)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+/// Restores `db` from a SQL dump file or a binary backup created by
+/// `.backup`: existing tables are dropped, then the recovered SQL script runs.
+pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs } fails { Error } {
+    if Db.in_transaction(db) {
+        fail Error.Sql { msg: "cannot restore while a transaction is active" }
+    }
+    let open_path = db.path.clone()
+    if source == open_path {
+        fail Error.Sql { msg: "cannot restore from the open database file" }
+    }
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(source)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    let is_binary: bool = data.len() >= 4 && data[0] == 0x43 && data[1] == 0x41 && data[2] == 0x54 && data[3] == 0x35
+    let script: str = if is_binary {
+        let bdb = Db.open(source)?
+        let text = Db.dump_sql(mut bdb)?
+        Db.close(move bdb)
+        text
+    } else {
+        let b = std.bytes.Bytes.from_vec(move data)
+        try {
+            b.to_str()?
+        } catch { std.Malformed { .. } => fail Error.Sql { msg: "restore file is not valid SQL or a Sqlite++ backup" } }
+    }
+    let names = Db.table_names(mut db)?
+    let i: u64 = 0
+    while i < names.len() {
+        let sql: str = "DROP TABLE ${names[i]}"
+        let res: Result<ExecResult, Error> = try {
+            .Ok(db.exec(sql)?)
+        } catch { err => .Err(err) }
+        match res {
+            .Ok(_) => {},
+            .Err(err) => fail err,
+        }
+        i += 1
+    }
+    let _ = db.exec_script(script)?
+}
+
+const DOT_HELP: str = ".help              show this help\n.tables            list table names\n.schema [TABLE]    show CREATE TABLE/INDEX statements\n.dump [FILE]       SQL dump to stdout or FILE\n.backup FILE       checkpoint and write a binary backup\n.restore FILE      restore from a SQL dump or binary backup\n.checkpoint        checkpoint WAL into the main database file\n.quit / .exit      leave the shell\nSQL statements run when a line ends with ';' (multi-line accumulates).\n"
+
+/// Executes one CLI dot command line (starting with `.`), returning output or
+/// `.Quit`. Used by the interactive REPL and testable without stdio.
+pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs } fails { Error } {
+    let raw = std.text.trim(line)
+    if raw.len() == 0 || raw.byte(0) != '.' { fail Error.Sql { msg: "not a dot command" } }
+    let i: u64 = 1
+    while i < raw.len() && raw.byte(i) != ' ' && raw.byte(i) != '\t' {
+        i += 1
+    }
+    let cmd = raw[0..i]
+    let arg = std.text.trim(raw[i..raw.len()].clone())
+    if cmd == ".quit" || cmd == ".exit" {
+        return .Quit
+    }
+    if cmd == ".help" {
+        return .Output { text: DOT_HELP.clone() }
+    }
+    if cmd == ".tables" {
+        if arg.len() > 0 { fail Error.Sql { msg: "usage: .tables" } }
+        let names = Db.table_names(mut db)?
+        let out: str = ""
+        for n in names {
+            out.push(n)
+            out.push("\n")
+        }
+        return .Output { text: out }
+    }
+    if cmd == ".schema" {
+        let text = Db.schema_sql_for(mut db, arg)?
+        return .Output { text }
+    }
+    if cmd == ".dump" {
+        let text = Db.dump_sql(mut db)?
+        if arg.len() == 0 {
+            return .Output { text }
+        }
+        let b = std.bytes.Bytes.with_capacity(text.len)
+        b.push_str(text)
+        try {
+            std.sys.Fs.write(arg, b.into_vec())?
+        } catch { std.sys.IoError { .. } => fail Error.Io }
+        return .Output { text: "dump written: ${arg}\n" }
+    }
+    if cmd == ".backup" {
+        if arg.len() == 0 { fail Error.Sql { msg: "usage: .backup FILE" } }
+        Db.backup_to(mut db, arg)?
+        return .Output { text: "backup written: ${arg}\n" }
+    }
+    if cmd == ".restore" {
+        if arg.len() == 0 { fail Error.Sql { msg: "usage: .restore FILE" } }
+        Db.restore_from(mut db, arg)?
+        return .Output { text: "restored: ${arg}\n" }
+    }
+    if cmd == ".checkpoint" {
+        if arg.len() > 0 { fail Error.Sql { msg: "usage: .checkpoint" } }
+        match Db.checkpoint(mut db)? {
+            .Done { .. } => return .Output { text: "checkpoint done\n" },
+            .Busy => return .Output { text: "checkpoint busy\n" },
+        }
+    }
+    fail Error.Sql { msg: "unknown command: $cmd (try .help)" }
 }
 
 /// Runs one statement inside the explicit transaction. SQL transaction-control
