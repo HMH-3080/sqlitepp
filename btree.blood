@@ -1020,3 +1020,30 @@ pub fn btree_delete(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> BTr
     }
     BTreeDelete { root, removed: true }
 }
+
+/// Frees an entire B+tree rooted at `root`: every leaf entry's overflow chain,
+/// all leaf/internal pages, and the root page itself are pushed onto the
+/// catalog freelist (used by SQL DROP TABLE / DROP INDEX).
+pub fn btree_free_tree(e: view Engine, mut tx: WriteTx, root: u64) -> () needs { std.sys.Fs } fails { Error } {
+    free_tree_rec(e, mut tx, root)?
+}
+
+priv fn free_tree_rec(e: view Engine, mut tx: WriteTx, page_id: u64) -> () needs { std.sys.Fs } fails { Error } {
+    let pv = tx.read(e, page_id)?
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kind = btree_page_kind(page)
+    if kind == NODE_LEAF {
+        let entries = decode_leaf_stored(page)?
+        for ent in move entries {
+            free_stored_entry(e, mut tx, move ent)?
+        }
+        free_btree_page(e, mut tx, page_id)?
+        return
+    }
+    if kind != NODE_INTERNAL { fail Error.Corrupt }
+    let kids = btree_children(page)?
+    for kid in move kids {
+        free_tree_rec(e, mut tx, kid)?
+    }
+    free_btree_page(e, mut tx, page_id)?
+}

@@ -16,6 +16,8 @@ pub struct ColSpec {
     pub name: str
     pub kind: ColKind
     pub primary: bool
+    pub not_null: bool
+    pub unique: bool
 }
 
 pub struct Pred {
@@ -36,7 +38,11 @@ pub struct Assignment {
 
 pub enum Stmt {
     Create { table: str, cols: Vec<ColSpec> }
-    CreateIndex { name: str, table: str, col: str }
+    CreateIndex { name: str, table: str, col: str, unique: bool }
+    DropTable { table: str }
+    DropIndex { name: str }
+    AlterRename { table: str, new_name: str }
+    AlterAddColumn { table: str, col: str, kind: ColKind }
     Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Value>> }
     Update { table: str, sets: Vec<Assignment>, preds: Vec<Pred> }
     Delete { table: str, preds: Vec<Pred> }
@@ -250,6 +256,8 @@ pub fn parse_sql(sql: str) -> Stmt fails { Error } {
 
 priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
     if tok_is_word(p, "CREATE") { return parse_create(mut p)? }
+    if tok_is_word(p, "DROP") { return parse_drop(mut p)? }
+    if tok_is_word(p, "ALTER") { return parse_alter(mut p)? }
     if tok_is_word(p, "INSERT") { return parse_insert(mut p)? }
     if tok_is_word(p, "UPDATE") { return parse_update(mut p)? }
     if tok_is_word(p, "DELETE") { return parse_delete(mut p)? }
@@ -276,8 +284,24 @@ priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
     fail Error.Sql { msg: "unsupported statement" }
 }
 
+priv fn parse_col_kind(mut p: Parser) -> ColKind fails { Error } {
+    let tname = take_name(mut p)?
+    if ci_eq(tname, "INTEGER") || ci_eq(tname, "INT") {
+        .Int
+    } else if ci_eq(tname, "TEXT") {
+        .Text
+    } else {
+        fail Error.Sql { msg: "unsupported column type: $tname" }
+    }
+}
+
 priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "CREATE")?
+    let unique_idx = false
+    if tok_is_word(p, "UNIQUE") {
+        p.pos += 1
+        unique_idx = true
+    }
     if tok_is_word(p, "INDEX") {
         p.pos += 1
         let name = take_name(mut p)?
@@ -286,8 +310,9 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
         expect_sym(mut p, "(")?
         let col = take_name(mut p)?
         expect_sym(mut p, ")")?
-        return Stmt.CreateIndex { name, table, col }
+        return Stmt.CreateIndex { name, table, col, unique: unique_idx }
     }
+    if unique_idx { fail Error.Sql { msg: "expected INDEX after UNIQUE" } }
     expect_word(mut p, "TABLE")?
     let table = take_name(mut p)?
     expect_sym(mut p, "(")?
@@ -295,21 +320,28 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
     let more = true
     while more {
         let cname = take_name(mut p)?
-        let tname = take_name(mut p)?
-        let kind: ColKind = if ci_eq(tname, "INTEGER") || ci_eq(tname, "INT") {
-            .Int
-        } else if ci_eq(tname, "TEXT") {
-            .Text
-        } else {
-            fail Error.Sql { msg: "unsupported column type: $tname" }
-        }
+        let kind = parse_col_kind(mut p)?
         let primary = false
-        if tok_is_word(p, "PRIMARY") {
-            p.pos += 1
-            expect_word(mut p, "KEY")?
-            primary = true
+        let not_null = false
+        let unique = false
+        let more_constraints = true
+        while more_constraints {
+            if tok_is_word(p, "PRIMARY") {
+                p.pos += 1
+                expect_word(mut p, "KEY")?
+                primary = true
+            } else if tok_is_word(p, "NOT") {
+                p.pos += 1
+                expect_word(mut p, "NULL")?
+                not_null = true
+            } else if tok_is_word(p, "UNIQUE") {
+                p.pos += 1
+                unique = true
+            } else {
+                more_constraints = false
+            }
         }
-        cols.push(ColSpec { name: cname, kind, primary })
+        cols.push(ColSpec { name: cname, kind, primary, not_null, unique })
         if tok_is_sym(p, ",") {
             p.pos += 1
         } else {
@@ -318,6 +350,41 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
     }
     expect_sym(mut p, ")")?
     Stmt.Create { table, cols }
+}
+
+priv fn parse_drop(mut p: Parser) -> Stmt fails { Error } {
+    expect_word(mut p, "DROP")?
+    if tok_is_word(p, "TABLE") {
+        p.pos += 1
+        let table = take_name(mut p)?
+        return Stmt.DropTable { table }
+    }
+    if tok_is_word(p, "INDEX") {
+        p.pos += 1
+        let name = take_name(mut p)?
+        return Stmt.DropIndex { name }
+    }
+    fail Error.Sql { msg: "expected TABLE or INDEX after DROP" }
+}
+
+priv fn parse_alter(mut p: Parser) -> Stmt fails { Error } {
+    expect_word(mut p, "ALTER")?
+    expect_word(mut p, "TABLE")?
+    let table = take_name(mut p)?
+    if tok_is_word(p, "RENAME") {
+        p.pos += 1
+        expect_word(mut p, "TO")?
+        let new_name = take_name(mut p)?
+        return Stmt.AlterRename { table, new_name }
+    }
+    if tok_is_word(p, "ADD") {
+        p.pos += 1
+        if tok_is_word(p, "COLUMN") { p.pos += 1 }
+        let col = take_name(mut p)?
+        let kind = parse_col_kind(mut p)?
+        return Stmt.AlterAddColumn { table, col, kind }
+    }
+    fail Error.Sql { msg: "unsupported ALTER TABLE action" }
 }
 
 priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {

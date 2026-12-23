@@ -12,8 +12,8 @@ pub const NO_PK: u64 = 0xffff_ffff_ffff_ffff
 
 const PAGE_HEADER: u64 = 16
 const SLOT_SIZE: u64 = 4
-/// Little-endian u32 for the ASCII bytes `CAT4`.
-priv const CATALOG_MAGIC: u32 = 0x3454_4143
+/// Little-endian u32 for the ASCII bytes `CAT5`.
+priv const CATALOG_MAGIC: u32 = 0x3554_4143
 /// Little-endian u32 for the ASCII bytes `FREE` that starts a free page.
 priv const FREE_MAGIC: u32 = 0x4545_5246
 /// Free-page header: u32 magic, u32 reserved, u64 next free page id.
@@ -49,6 +49,8 @@ pub fn Value.render(v: Value) -> str {
 pub struct Column {
     pub name: str
     pub kind: ColKind
+    pub not_null: bool
+    pub unique: bool
 }
 
 pub struct TableInfo {
@@ -68,6 +70,8 @@ pub struct IndexInfo {
     pub table: str
     pub col: u64
     pub root: u64
+    pub unique: bool
+    pub auto: bool
 }
 
 /// Page-0 catalog contents: table metadata, secondary indexes and the freelist
@@ -249,8 +253,9 @@ priv fn kind_byte(kind: ColKind) -> u8 {
     if kind is .Int { 1 } else { 2 }
 }
 
-/// Serializes the catalog (CAT4: magic, table count, freelist head, tables,
-/// index count, indexes); fails `Error.Sql` when it cannot fit page 0.
+/// Serializes the catalog (CAT5: magic, table count, freelist head, tables with
+/// column constraint flags, index count, indexes with unique/auto flags); fails
+/// `Error.Sql` when it cannot fit page 0.
 pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
     let out = std.bytes.Bytes.new()
     out.push_u32_le(CATALOG_MAGIC)
@@ -266,6 +271,8 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
             out.push_u16_le(c.name.len().to_u16())
             out.push_str(c.name)
             out.push_byte(kind_byte(c.kind))
+            let flags: u8 = (if c.not_null { 1 } else { 0 }) | (if c.unique { 2 } else { 0 })
+            out.push_byte(flags)
         }
     }
     out.push_u32_le(catalog.indexes.len().to_u32())
@@ -276,6 +283,8 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
         out.push_str(idx.table)
         out.push_u64_le(idx.col)
         out.push_u64_le(idx.root)
+        let flags: u8 = (if idx.unique { 1 } else { 0 }) | (if idx.auto { 2 } else { 0 })
+        out.push_byte(flags)
     }
     if out.len() > PAGE_SIZE { fail Error.Sql { msg: "catalog page is full" } }
     out.resize(PAGE_SIZE, 0)
@@ -348,7 +357,15 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
             } else {
                 fail Error.Corrupt
             }
-            cols.push(Column { name: cname, kind })
+            if pos >= page.len() { fail Error.Corrupt }
+            let flags = page.byte(pos)
+            pos += 1
+            cols.push(Column {
+                name: cname,
+                kind,
+                not_null: (flags & 1) != 0,
+                unique: (flags & 2) != 0,
+            })
             ci += 1
         }
         out.push(TableInfo { name: tname, root, pk_col, cols })
@@ -366,7 +383,17 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
         let itable = take_str(page, mut pos, tname_len)?
         let col = take_u64(page, mut pos)?
         let root = take_u64(page, mut pos)?
-        indexes.push(IndexInfo { name: iname, table: itable, col, root })
+        if pos >= page.len() { fail Error.Corrupt }
+        let flags = page.byte(pos)
+        pos += 1
+        indexes.push(IndexInfo {
+            name: iname,
+            table: itable,
+            col,
+            root,
+            unique: (flags & 1) != 0,
+            auto: (flags & 2) != 0,
+        })
         ii += 1
     }
     Catalog { tables: out, indexes, free_head }

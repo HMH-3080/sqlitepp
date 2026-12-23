@@ -108,7 +108,7 @@ test "SQL create, insert, select, where and parser errors" {
         assert t_sql_fails(mut db, "SELECT * FROM users WHERE nope = 1")?
         assert t_sql_fails(mut db, "INSERT INTO users VALUES (1)")?
         assert t_sql_fails(mut db, "INSERT INTO users VALUES ('bad', 9)")?
-        assert t_sql_fails(mut db, "DROP TABLE users")?
+        assert t_sql_fails(mut db, "DROP VIEW users")?
     }
 }
 
@@ -1245,5 +1245,191 @@ test "SQL COMMIT conflict reports an error and clears the session" {
         assert t_affected(db2.exec("UPDATE t SET v = 'three' WHERE id = 1")?)? == 1
         let (_, r_after2) = t_rows(db2.exec("SELECT v FROM t WHERE id = 1")?)?
         assert r_after2.len() == 1 && t_is_text(r_after2[0][0], "three")
+    }
+}
+
+test "SQL UNIQUE and NOT NULL column constraints" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-constraints")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT NOT NULL, code INTEGER UNIQUE)")?)?
+        t_changed(db.exec("INSERT INTO people VALUES (1, 'a@x', 'Alice', 10)")?)?
+        t_changed(db.exec("INSERT INTO people VALUES (2, NULL, 'Bob', NULL)")?)?
+        t_changed(db.exec("INSERT INTO people VALUES (3, NULL, 'Cara', NULL)")?)?
+        t_changed(db.exec("INSERT INTO people VALUES (4, 'b@x', 'Dan', 20)")?)?
+
+        // Column UNIQUE constraints are enforced (multiple NULLs allowed).
+        assert t_sql_fails(mut db, "INSERT INTO people VALUES (5, 'a@x', 'Eve', 30)")?
+        assert t_sql_fails(mut db, "INSERT INTO people VALUES (5, 'c@x', 'Eve', 10)")?
+        // NOT NULL rejects a missing/NULL value.
+        assert t_sql_fails(mut db, "INSERT INTO people VALUES (5, 'c@x', NULL, 30)")?
+        assert t_sql_fails(mut db, "UPDATE people SET name = NULL WHERE id = 1")?
+        // Auto generated unique indexes are usable by the planner.
+        let (_, re) = t_rows(db.exec("SELECT id FROM people WHERE email = 'b@x'")?)?
+        assert re.len() == 1 && t_is_int(re[0][0], 4)
+        let (_, rc) = t_rows(db.exec("SELECT name FROM people WHERE code = 10")?)?
+        assert rc.len() == 1 && t_is_text(rc[0][0], "Alice")
+        // Auto indexes cannot be dropped.
+        assert t_sql_fails(mut db, "DROP INDEX _auto_people_email")?
+
+        // Multi-row INSERT preflight rejects duplicate unique values within the
+        // statement or against existing rows, atomically.
+        assert t_sql_fails(mut db, "INSERT INTO people VALUES (5, 'e@x', 'Eve', 30), (6, 'f@x', 'Fay', 30)")?
+        assert t_sql_fails(mut db, "INSERT INTO people VALUES (5, 'e@x', 'Eve', 30), (6, 'e@x', 'Fay', 40)")?
+        assert t_sql_fails(mut db, "INSERT INTO people VALUES (5, 'e@x', 'Eve', 30), (1, 'g@x', 'Gale', 40)")?
+        let (_, rcount0) = t_rows(db.exec("SELECT id FROM people")?)?
+        assert rcount0.len() == 4
+        assert t_affected(db.exec("INSERT INTO people VALUES (5, 'e@x', 'Eve', 30), (6, 'f@x', 'Fay', 40)")?)? == 2
+        let (_, rf) = t_rows(db.exec("SELECT id FROM people WHERE email = 'f@x'")?)?
+        assert rf.len() == 1 && t_is_int(rf[0][0], 6)
+
+        // UPDATE preflight rejects a unique conflict among updated rows before
+        // mutating anything (the session transaction stays active).
+        t_changed(db.exec("BEGIN")?)?
+        assert t_sql_fails(mut db, "UPDATE people SET code = 99 WHERE id <= 3")?
+        let (_, ru) = t_rows(db.exec("SELECT id FROM people WHERE code = 10")?)?
+        assert ru.len() == 1 && t_is_int(ru[0][0], 1)
+        t_changed(db.exec("ROLLBACK")?)?
+        // Updating several rows to NULL is fine for UNIQUE columns.
+        assert t_affected(db.exec("UPDATE people SET email = NULL WHERE id <= 3")?)? == 3
+        let (_, rafter) = t_rows(db.exec("SELECT id FROM people WHERE email = 'a@x'")?)?
+        assert rafter.len() == 0
+        // The freed unique value can be reused.
+        assert t_affected(db.exec("UPDATE people SET email = 'a@x' WHERE id = 5")?)? == 1
+        let (_, rreuse) = t_rows(db.exec("SELECT id FROM people WHERE email = 'a@x'")?)?
+        assert rreuse.len() == 1 && t_is_int(rreuse[0][0], 5)
+        assert t_sql_fails(mut db, "UPDATE people SET code = 20 WHERE id = 5")?
+
+        // NOT NULL + INTEGER PRIMARY KEY still auto-assigns NULL rowids.
+        t_changed(db.exec("CREATE TABLE nn (id INTEGER PRIMARY KEY NOT NULL, v TEXT NOT NULL)")?)?
+        t_changed(db.exec("INSERT INTO nn VALUES (NULL, 'ok')")?)?
+        let (_, rnn) = t_rows(db.exec("SELECT id FROM nn")?)?
+        assert rnn.len() == 1 && t_is_int(rnn[0][0], 1)
+    }
+}
+
+test "SQL CREATE UNIQUE INDEX, DROP INDEX and DROP TABLE reclaim pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-drop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT, score INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO t VALUES (1, 'dup@x', 5)")?)?
+        t_changed(db.exec("INSERT INTO t VALUES (2, 'dup@x', 5)")?)?
+        t_changed(db.exec("INSERT INTO t VALUES (3, 'other@x', 7)")?)?
+        // Creating a UNIQUE index over existing duplicates fails cleanly.
+        assert t_sql_fails(mut db, "CREATE UNIQUE INDEX u_email ON t (email)")?
+        assert t_affected(db.exec("DELETE FROM t WHERE id = 2")?)? == 1
+        t_changed(db.exec("CREATE UNIQUE INDEX u_email ON t (email)")?)?
+        t_changed(db.exec("CREATE UNIQUE INDEX u_score ON t (score)")?)?
+        assert t_sql_fails(mut db, "CREATE UNIQUE INDEX u_email ON t (email)")?
+        // Unique index maintenance on INSERT/UPDATE and NULL duplicates.
+        assert t_sql_fails(mut db, "INSERT INTO t VALUES (4, 'dup@x', 9)")?
+        t_changed(db.exec("INSERT INTO t VALUES (4, NULL, 9)")?)?
+        t_changed(db.exec("INSERT INTO t VALUES (5, NULL, 10)")?)?
+        assert t_sql_fails(mut db, "UPDATE t SET email = 'other@x' WHERE id = 4")?
+        t_changed(db.exec("UPDATE t SET email = 'new@x' WHERE id = 4")?)?
+        let (_, rnew) = t_rows(db.exec("SELECT id FROM t WHERE email = 'new@x'")?)?
+        assert rnew.len() == 1 && t_is_int(rnew[0][0], 4)
+
+        // DROP INDEX removes constraint enforcement while the table stays usable.
+        t_changed(db.exec("DROP INDEX u_score")?)?
+        t_changed(db.exec("INSERT INTO t VALUES (6, 'six@x', 5)")?)?
+        assert t_sql_fails(mut db, "DROP INDEX u_score")?
+        assert t_sql_fails(mut db, "DROP INDEX missing_idx")?
+        // Recreating the unique index now fails because of duplicate scores.
+        assert t_sql_fails(mut db, "CREATE UNIQUE INDEX u_score ON t (score)")?
+        let (_, rscore) = t_rows(db.exec("SELECT id FROM t WHERE score = 5")?)?
+        assert rscore.len() == 2
+        t_changed(db.exec("DROP TABLE t")?)?
+        assert t_sql_fails(mut db, "SELECT id FROM t")?
+        assert t_sql_fails(mut db, "DROP TABLE t")?
+        // Dropping a table frees its name and index names for reuse.
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT)")?)?
+        t_changed(db.exec("CREATE UNIQUE INDEX u_email ON t (email)")?)?
+        t_changed(db.exec("INSERT INTO t VALUES (1, 'x@y')")?)?
+        assert t_sql_fails(mut db, "INSERT INTO t VALUES (2, 'x@y')")?
+
+        // DROP TABLE also frees overflow chains and index pages for reuse.
+        t_changed(db.exec("CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT, tag TEXT)")?)?
+        t_changed(db.exec("CREATE INDEX big_tag ON big (tag)")?)?
+        let big = t_long_text(6000)
+        t_changed(db.exec("INSERT INTO big VALUES (1, '${big}', 'a')")?)?
+        t_changed(db.exec("INSERT INTO big VALUES (2, '${big}', 'b')")?)?
+        t_changed(db.exec("INSERT INTO big VALUES (3, '${big}', 'c')")?)?
+        let pages_big = Db.page_count(db)
+        t_changed(db.exec("DROP TABLE big")?)?
+        assert t_sql_fails(mut db, "SELECT id FROM big")?
+        t_changed(db.exec("CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT, tag TEXT)")?)?
+        t_changed(db.exec("CREATE INDEX big_tag ON big (tag)")?)?
+        t_changed(db.exec("INSERT INTO big VALUES (1, '${big}', 'a')")?)?
+        t_changed(db.exec("INSERT INTO big VALUES (2, '${big}', 'b')")?)?
+        t_changed(db.exec("INSERT INTO big VALUES (3, '${big}', 'c')")?)?
+        assert Db.page_count(db) <= pages_big
+        let (_, rb) = t_rows(db.exec("SELECT id FROM big WHERE tag = 'b'")?)?
+        assert rb.len() == 1 && t_is_int(rb[0][0], 2)
+    }
+}
+
+test "SQL ALTER TABLE ADD COLUMN and RENAME TO preserve data and indexes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-alter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")?)?
+        t_changed(db.exec("CREATE INDEX idx_body ON docs (body)")?)?
+        let big = t_long_text(5000)
+        t_changed(db.exec("INSERT INTO docs VALUES (1, 'hello')")?)?
+        t_changed(db.exec("INSERT INTO docs VALUES (2, '${big}')")?)?
+
+        // ADD COLUMN backfills NULL for existing rows (including overflow rows)
+        // and leaves existing secondary indexes intact.
+        t_changed(db.exec("ALTER TABLE docs ADD COLUMN score INTEGER")?)?
+        let (cols0, r0) = t_rows(db.exec("SELECT * FROM docs")?)?
+        assert cols0.len() == 3 && cols0[0] == "id" && cols0[1] == "body" && cols0[2] == "score"
+        assert r0.len() == 2
+        assert t_is_int(r0[0][0], 1) && t_is_text(r0[0][1], "hello") && t_is_null(r0[0][2])
+        assert t_is_int(r0[1][0], 2) && t_is_text(r0[1][1], big) && t_is_null(r0[1][2])
+        t_changed(db.exec("INSERT INTO docs VALUES (3, 'new', 42)")?)?
+        let (_, rscore) = t_rows(db.exec("SELECT body FROM docs WHERE id = 3")?)?
+        assert rscore.len() == 1 && t_is_text(rscore[0][0], "new")
+        let (_, rhello) = t_rows(db.exec("SELECT score FROM docs WHERE body = 'hello'")?)?
+        assert rhello.len() == 1 && t_is_null(rhello[0][0])
+        assert t_sql_fails(mut db, "ALTER TABLE docs ADD COLUMN score TEXT")?
+        assert t_sql_fails(mut db, "ALTER TABLE missing ADD COLUMN x INTEGER")?
+
+        // A second ADD COLUMN appends at the end and data updates still work.
+        t_changed(db.exec("ALTER TABLE docs ADD COLUMN tag TEXT")?)?
+        assert t_affected(db.exec("UPDATE docs SET tag = 't3' WHERE id = 3")?)? == 1
+        let (_, rtag) = t_rows(db.exec("SELECT id FROM docs WHERE tag = 't3'")?)?
+        assert rtag.len() == 1 && t_is_int(rtag[0][0], 3)
+
+        // RENAME TO updates table+index metadata; old name becomes unavailable.
+        t_changed(db.exec("ALTER TABLE docs RENAME TO articles")?)?
+        assert t_sql_fails(mut db, "SELECT id FROM docs")?
+        let (cols1, r1) = t_rows(db.exec("SELECT * FROM articles")?)?
+        assert cols1.len() == 4 && cols1[3] == "tag"
+        assert r1.len() == 3 && t_is_int(r1[0][0], 1)
+        let (_, rbig) = t_rows(db.exec("SELECT id FROM articles WHERE body = 'hello'")?)?
+        assert rbig.len() == 1 && t_is_int(rbig[0][0], 1)
+        // Index maintenance works under the new table name.
+        t_changed(db.exec("INSERT INTO articles VALUES (4, 'four', 4, 't4')")?)?
+        let (_, rf) = t_rows(db.exec("SELECT score FROM articles WHERE body = 'four'")?)?
+        assert rf.len() == 1 && t_is_int(rf[0][0], 4)
+        t_changed(db.exec("CREATE TABLE other (id INTEGER PRIMARY KEY)")?)?
+        assert t_sql_fails(mut db, "ALTER TABLE articles RENAME TO other")?
+        assert t_sql_fails(mut db, "ALTER TABLE missing RENAME TO x")?
+        let (_, rstill) = t_rows(db.exec("SELECT id FROM articles")?)?
+        assert rstill.len() == 4 && t_is_int(rstill[3][0], 4)
     }
 }

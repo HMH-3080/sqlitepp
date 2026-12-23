@@ -368,7 +368,11 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
             let catalog = load_catalog(e, mut tx)?
             match move other {
                 .Create { table, cols } => exec_create(e, mut tx, table, cols, catalog)?,
-                .CreateIndex { name, table, col } => exec_create_index(e, mut tx, name, table, col, catalog)?,
+                .CreateIndex { name, table, col, unique } => exec_create_index(e, mut tx, name, table, col, unique, catalog)?,
+                .DropTable { table } => exec_drop_table(e, mut tx, table, catalog)?,
+                .DropIndex { name } => exec_drop_index(e, mut tx, name, catalog)?,
+                .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
+                .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
                 .Insert { table, cols, rows } => exec_insert(e, mut tx, table, cols, rows, mut catalog)?,
                 .Update { table, sets, preds } => exec_update(e, mut tx, table, sets, preds, mut catalog)?,
                 .Delete { table, preds } => exec_delete(e, mut tx, table, preds, mut catalog)?,
@@ -382,6 +386,15 @@ priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResul
     }
 }
 
+priv fn index_name_taken(indexes: Vec<IndexInfo>, name: str) -> bool {
+    let i: u64 = 0
+    while i < indexes.len() {
+        if indexes[i].name == name { return true }
+        i += 1
+    }
+    false
+}
+
 priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let i: u64 = 0
     while i < catalog.tables.len() {
@@ -391,6 +404,11 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     let pk_col: u64 = NO_PK
     let ci: u64 = 0
     while ci < cols.len() {
+        let cj: u64 = 0
+        while cj < ci {
+            if cols[cj].name == cols[ci].name { fail Error.Sql { msg: "duplicate column name: ${cols[ci].name}" } }
+            cj += 1
+        }
         if cols[ci].primary {
             if pk_col != NO_PK { fail Error.Sql { msg: "only one PRIMARY KEY column is supported" } }
             if !(cols[ci].kind is .Int) { fail Error.Sql { msg: "only INTEGER PRIMARY KEY is supported" } }
@@ -401,14 +419,50 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     let root = btree_alloc_page(e, mut tx)?
     let root_page = btree_empty_leaf()
     tx.write(root, root_page.view_of())?
+    let auto_cols: Vec<u64> = []
+    let auto_roots: Vec<u64> = []
+    let auto_names: Vec<str> = []
+    let ai: u64 = 0
+    while ai < cols.len() {
+        if cols[ai].unique && !cols[ai].primary {
+            let ir = btree_alloc_page(e, mut tx)?
+            let emp = btree_empty_leaf()
+            tx.write(ir, emp.view_of())?
+            auto_cols.push(ai)
+            auto_roots.push(ir)
+            auto_names.push(cols[ai].name.clone())
+        }
+        ai += 1
+    }
     let tcols: Vec<Column> = []
     for c in cols {
-        tcols.push(Column { name: c.name.clone(), kind: c.kind })
+        tcols.push(Column { name: c.name.clone(), kind: c.kind, not_null: c.not_null, unique: c.unique })
     }
-    // Reload page 0: btree_alloc_page may have popped a freelist page and
-    // updated the free head, which must be preserved in the new catalog.
+    // Reload page 0: allocations may have popped freelist pages and updated the
+    // free head, which must be preserved in the new catalog.
     let fresh = load_catalog(e, mut tx)?
     fresh.tables.push(TableInfo { name: table.clone(), root, pk_col, cols: tcols })
+    let j: u64 = 0
+    while j < auto_cols.len() {
+        let ac = auto_cols[j]
+        let ar = auto_roots[j]
+        let base: str = "_auto_${table}_${auto_names[j]}"
+        let iname = base.clone()
+        let suffix: u64 = 1
+        while index_name_taken(fresh.indexes, iname) {
+            iname = "${base}_${suffix}"
+            suffix += 1
+        }
+        fresh.indexes.push(IndexInfo {
+            name: iname,
+            table: table.clone(),
+            col: ac,
+            root: ar,
+            unique: true,
+            auto: true,
+        })
+        j += 1
+    }
     write_catalog(mut tx, fresh)?
     .Changed { affected: 0 }
 }
@@ -483,11 +537,68 @@ priv fn index_remove(e: view Engine, mut tx: WriteTx, root: u64, key: u64, rowid
     }
 }
 
+priv fn value_is_null(v: Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn same_col_value(a: Value, b: Value) -> bool {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            _ => false,
+        },
+        .Text(x) => match b {
+            .Text(y) => x == y,
+            _ => false,
+        },
+        .Null => false,
+    }
+}
+
+/// Whether adding `new_value` to unique index `idx` would collide with a row
+/// whose rowid key is not in `old_ids` (rows being replaced by UPDATE). Int
+/// index keys are exact; Text indexes compare actual column values so FNV hash
+/// collisions between distinct strings do not reject valid rows.
+priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: IndexInfo, cols: Vec<Column>, new_value: Value, old_ids: Set<u64>) -> bool needs { std.sys.Fs } fails { Error } {
+    let ci = idx.col
+    let kind = cols[ci].kind
+    match index_key_for(new_value, kind) {
+        .None => false,
+        .Some(key) => {
+            match btree_get(e, mut tx, idx.root, key)? {
+                .None => false,
+                .Some(list) => {
+                    let ids = decode_rowid_list(list)?
+                    for rid in move ids {
+                        if !old_ids.contains(rid) {
+                            if kind is .Int { return true }
+                            match btree_get(e, mut tx, table_root, rid)? {
+                                .Some(rb) => {
+                                    let row = decode_row(std.bytes.Bytes.from_vec(move rb))?
+                                    if ci >= row.len() { fail Error.Corrupt }
+                                    if same_col_value(row[ci], new_value) { return true }
+                                },
+                                .None => fail Error.Corrupt,
+                            }
+                        }
+                    }
+                    false
+                },
+            }
+        },
+    }
+}
+
 /// Inserts index entries for `row` into every index of `table_name`, updating
 /// `catalog.indexes[*].root` when an index tree splits/grows; answers whether
 /// any root changed.
 priv fn add_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table_name: str, cols: Vec<Column>, rowid_key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs } fails { Error } {
     let changed = false
+    let ti = table_index(catalog.tables, table_name)?
+    let table_root = catalog.tables[ti].root
     let i: u64 = 0
     while i < catalog.indexes.len() {
         if catalog.indexes[i].table == table_name {
@@ -495,6 +606,12 @@ priv fn add_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, t
             let kind = cols[ci].kind
             match index_key_for(row[ci].clone(), kind) {
                 .Some(key) => {
+                    if catalog.indexes[i].unique {
+                        let no_old: Set<u64> = Set.new()
+                        if index_conflicts(e, mut tx, table_root, catalog.indexes[i], cols, row[ci].clone(), no_old)? {
+                            fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci].name}" }
+                        }
+                    }
                     let old_root = catalog.indexes[i].root
                     let new_root = index_add(e, mut tx, old_root, key, rowid_key)?
                     if new_root != old_root {
@@ -535,7 +652,7 @@ priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
     changed
 }
 
-priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str, col: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str, col: str, unique: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let i: u64 = 0
     while i < catalog.indexes.len() {
         if catalog.indexes[i].name == name { fail Error.Sql { msg: "index already exists: $name" } }
@@ -547,6 +664,27 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
     let kind = cols[ci].kind
     let table_root = catalog.tables[ti].root
     let rows = btree_collect(e, mut tx, table_root)?
+    if unique {
+        let seen: Vec<Value> = []
+        let ri: u64 = 0
+        while ri < rows.len() {
+            let cell = std.bytes.Bytes.from_vec(rows[ri].value.clone())
+            let row = decode_row(cell)?
+            if row.len() != cols.len() { fail Error.Corrupt }
+            let val = row[ci].clone()
+            if !value_is_null(val) {
+                let si: u64 = 0
+                while si < seen.len() {
+                    if same_col_value(seen[si], val) {
+                        fail Error.Sql { msg: "UNIQUE constraint failed: ${table}.${cols[ci].name}" }
+                    }
+                    si += 1
+                }
+                seen.push(val)
+            }
+            ri += 1
+        }
+    }
     let new_root = btree_alloc_page(e, mut tx)?
     let emp = btree_empty_leaf()
     tx.write(new_root, emp.view_of())?
@@ -563,7 +701,131 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
     }
     // Reload page 0 to keep the latest freelist head, then append metadata.
     let fresh = load_catalog(e, mut tx)?
-    fresh.indexes.push(IndexInfo { name: name.clone(), table: table.clone(), col: ci, root: idx_root })
+    fresh.indexes.push(IndexInfo {
+        name: name.clone(),
+        table: table.clone(),
+        col: ci,
+        root: idx_root,
+        unique,
+        auto: false,
+    })
+    write_catalog(mut tx, fresh)?
+    .Changed { affected: 0 }
+}
+
+priv fn exec_drop_index(e: view Engine, mut tx: WriteTx, name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let i: u64 = 0
+    while i < catalog.indexes.len() {
+        if catalog.indexes[i].name == name { break }
+        i += 1
+    }
+    if i >= catalog.indexes.len() { fail Error.Sql { msg: "no such index: $name" } }
+    if catalog.indexes[i].auto { fail Error.Sql { msg: "cannot drop auto index: $name" } }
+    btree_free_tree(e, mut tx, catalog.indexes[i].root)?
+    let fresh = load_catalog(e, mut tx)?
+    let j: u64 = 0
+    let removed = false
+    while j < fresh.indexes.len() {
+        if fresh.indexes[j].name == name {
+            let dropped = try { fresh.indexes.remove(j)? } catch { _ => fail Error.Corrupt }
+            let _ = dropped
+            removed = true
+            break
+        }
+        j += 1
+    }
+    if !removed { fail Error.Corrupt }
+    write_catalog(mut tx, fresh)?
+    .Changed { affected: 0 }
+}
+
+priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(catalog.tables, table)?
+    let k: u64 = 0
+    while k < catalog.indexes.len() {
+        if catalog.indexes[k].table == table {
+            btree_free_tree(e, mut tx, catalog.indexes[k].root)?
+        }
+        k += 1
+    }
+    btree_free_tree(e, mut tx, catalog.tables[ti].root)?
+    let fresh = load_catalog(e, mut tx)?
+    let ti2 = table_index(fresh.tables, table)?
+    let dropped_table = try { fresh.tables.remove(ti2)? } catch { _ => fail Error.Corrupt }
+    let _ = dropped_table
+    let j: u64 = 0
+    while j < fresh.indexes.len() {
+        if fresh.indexes[j].table == table {
+            let dropped_idx = try { fresh.indexes.remove(j)? } catch { _ => fail Error.Corrupt }
+            let _ = dropped_idx
+        } else {
+            j += 1
+        }
+    }
+    write_catalog(mut tx, fresh)?
+    .Changed { affected: 0 }
+}
+
+priv fn exec_alter_rename(e: view Engine, mut tx: WriteTx, table: str, new_name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let _ti = table_index(catalog.tables, table)?
+    if !(new_name == table) {
+        let k: u64 = 0
+        while k < catalog.tables.len() {
+            if catalog.tables[k].name == new_name { fail Error.Sql { msg: "table already exists: $new_name" } }
+            k += 1
+        }
+    }
+    let fresh = load_catalog(e, mut tx)?
+    let ti2 = table_index(fresh.tables, table)?
+    fresh.tables[ti2].name = new_name.clone()
+    let j: u64 = 0
+    while j < fresh.indexes.len() {
+        if fresh.indexes[j].table == table {
+            fresh.indexes[j].table = new_name.clone()
+        }
+        j += 1
+    }
+    write_catalog(mut tx, fresh)?
+    .Changed { affected: 0 }
+}
+
+priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: str, kind: ColKind, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    let ti = table_index(catalog.tables, table)?
+    let old_cols = catalog.tables[ti].cols.len()
+    let ci: u64 = 0
+    while ci < old_cols {
+        if catalog.tables[ti].cols[ci].name == col { fail Error.Sql { msg: "duplicate column name: $col" } }
+        ci += 1
+    }
+    let root = catalog.tables[ti].root
+    let old_entries = btree_collect(e, mut tx, root)?
+    let rewritten: Vec<LeafEntry> = []
+    for ent in move old_entries {
+        let key = ent.key
+        let cell = std.bytes.Bytes.from_vec(move ent.value)
+        let row = decode_row(cell)?
+        if row.len() != old_cols { fail Error.Corrupt }
+        row.push(Value.Null)
+        let enc = encode_row(row)
+        rewritten.push(LeafEntry { key, value: enc.into_vec() })
+    }
+    let cur_root = root
+    let i: u64 = 0
+    while i < rewritten.len() {
+        let del = btree_delete(e, mut tx, cur_root, rewritten[i].key)?
+        if !del.removed { fail Error.Corrupt }
+        cur_root = del.root
+        i += 1
+    }
+    let i2: u64 = 0
+    while i2 < rewritten.len() {
+        cur_root = btree_insert(e, mut tx, cur_root, rewritten[i2].key, rewritten[i2].value.view_of())?
+        i2 += 1
+    }
+    let fresh = load_catalog(e, mut tx)?
+    let ti2 = table_index(fresh.tables, table)?
+    fresh.tables[ti2].root = cur_root
+    fresh.tables[ti2].cols.push(Column { name: col.clone(), kind, not_null: false, unique: false })
     write_catalog(mut tx, fresh)?
     .Changed { affected: 0 }
 }
@@ -581,6 +843,49 @@ priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { st
 struct PreparedInsert {
     key: u64
     row: Vec<Value>
+}
+
+priv fn check_not_null_rows(table_name: str, cols: Vec<Column>, rows: Vec<PreparedInsert>) fails { Error } {
+    let r: u64 = 0
+    while r < rows.len() {
+        let ci: u64 = 0
+        while ci < cols.len() {
+            if cols[ci].not_null && value_is_null(rows[r].row[ci]) {
+                fail Error.Sql { msg: "NOT NULL constraint failed: ${table_name}.${cols[ci].name}" }
+            }
+            ci += 1
+        }
+        r += 1
+    }
+}
+
+priv fn check_unique_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, table_root: u64, table_name: str, cols: Vec<Column>, rows: Vec<PreparedInsert>, old_ids: Set<u64>) needs { std.sys.Fs } fails { Error } {
+    let ii: u64 = 0
+    while ii < catalog.indexes.len() {
+        if catalog.indexes[ii].table == table_name && catalog.indexes[ii].unique {
+            let ci = catalog.indexes[ii].col
+            let seen: Vec<Value> = []
+            let r: u64 = 0
+            while r < rows.len() {
+                let val = rows[r].row[ci].clone()
+                if !value_is_null(val) {
+                    let si: u64 = 0
+                    while si < seen.len() {
+                        if same_col_value(seen[si], val) {
+                            fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci].name}" }
+                        }
+                        si += 1
+                    }
+                    if index_conflicts(e, mut tx, table_root, catalog.indexes[ii], cols, val, old_ids)? {
+                        fail Error.Sql { msg: "UNIQUE constraint failed: ${table_name}.${cols[ci].name}" }
+                    }
+                    seen.push(val)
+                }
+                r += 1
+            }
+        }
+        ii += 1
+    }
 }
 
 priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Value>>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
@@ -663,6 +968,9 @@ priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Optio
         }
         prepared.push(PreparedInsert { key, row })
     }
+    check_not_null_rows(table_name, cols, prepared)?
+    let no_old: Set<u64> = Set.new()
+    check_unique_rows(e, mut tx, catalog, root, table_name, cols, prepared, no_old)?
     let affected = prepared.len()
     let roots_changed = false
     let cur_root = root
@@ -739,11 +1047,6 @@ priv fn resolve_pred_cols(cols: Vec<Column>, preds: Vec<Pred>) -> Vec<u64> fails
     pred_idx
 }
 
-struct MatchedRow {
-    key: u64
-    row: Vec<Value>
-}
-
 priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, preds: Vec<Pred>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let pk_col = catalog.tables[ti].pk_col
@@ -759,18 +1062,18 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     }
     let pred_idx = resolve_pred_cols(cols, preds)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
-    let old_rows: Vec<MatchedRow> = []
+    let old_rows: Vec<PreparedInsert> = []
     for ent in move candidates {
         let key = ent.key
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
         if row_matches(row, preds, pred_idx) {
-            old_rows.push(MatchedRow { key, row })
+            old_rows.push(PreparedInsert { key, row })
         }
     }
     let affected = old_rows.len()
-    let new_rows: Vec<MatchedRow> = []
+    let new_rows: Vec<PreparedInsert> = []
     let i: u64 = 0
     while i < old_rows.len() {
         let nr = old_rows[i].row.clone()
@@ -788,7 +1091,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
                 .Text(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
             }
         }
-        new_rows.push(MatchedRow { key: new_key, row: nr })
+        new_rows.push(PreparedInsert { key: new_key, row: nr })
         i += 1
     }
     // Preflight primary-key collisions before any mutation.
@@ -814,6 +1117,14 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
             ni += 1
         }
     }
+    check_not_null_rows(table_name, cols, new_rows)?
+    let old_ids: Set<u64> = Set.new()
+    let oi: u64 = 0
+    while oi < old_rows.len() {
+        old_ids.insert(old_rows[oi].key)
+        oi += 1
+    }
+    check_unique_rows(e, mut tx, catalog, catalog.tables[ti].root, table_name, cols, new_rows, old_ids)?
     let roots_changed = false
     let oi: u64 = 0
     while oi < old_rows.len() {
@@ -1121,6 +1432,8 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
             table: info.table.clone(),
             col: info.col,
             root: built.root,
+            unique: info.unique,
+            auto: info.auto,
         })
         next_id = built.next_page
         k += 1
