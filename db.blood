@@ -1444,6 +1444,18 @@ priv fn like_match_ci(text: str, pat: str) -> bool {
     pt == pat.len()
 }
 
+@derive(Copy)
+priv struct ResolvedCols {
+    left: u64
+    right: u64
+}
+
+priv enum SubEval {
+    None
+    Values { values: Vec<Value> }
+    Exists { yes: bool }
+}
+
 priv fn eval_in(cell: Value, values: Vec<Value>, not: bool) -> Tri {
     if value_is_null(cell) { return .U }
     let matched = false
@@ -1473,35 +1485,44 @@ priv fn eval_like(cell: Value, pattern: str, not: bool) -> Tri {
     if not { tri_not(res) } else { res }
 }
 
-priv fn eval_where(row: Vec<Value>, cond: Where, col_map: Vec<u64>, id: u64) -> Tri {
+priv fn eval_where(row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64) -> Tri {
     match cond.nodes[id] {
-        .And { left, right } => tri_and(eval_where(row, cond, col_map, left), eval_where(row, cond, col_map, right)),
-        .Or { left, right } => tri_or(eval_where(row, cond, col_map, left), eval_where(row, cond, col_map, right)),
-        .Not { child } => tri_not(eval_where(row, cond, col_map, child)),
-        .Pred { col: _, op, value } => pred_tri(row[col_map[id]], op, value),
+        .And { left, right } => tri_and(eval_where(row, cond, col_map, subs, left), eval_where(row, cond, col_map, subs, right)),
+        .Or { left, right } => tri_or(eval_where(row, cond, col_map, subs, left), eval_where(row, cond, col_map, subs, right)),
+        .Not { child } => tri_not(eval_where(row, cond, col_map, subs, child)),
+        .Pred { col: _, op, value } => pred_tri(row[col_map[id].left], op, value),
+        .ColCmp { left: _, op, right: _ } => pred_tri(row[col_map[id].left], op, row[col_map[id].right]),
         .AggCmp { call: _, op: _, value: _ } => .U,
         .IsNull { col: _, not } => {
-            let is = value_is_null(row[col_map[id]])
+            let is = value_is_null(row[col_map[id].left])
             if not {
                 if is { .F } else { .T }
             } else {
                 if is { .T } else { .F }
             }
         },
-        .In { col: _, values, not } => eval_in(row[col_map[id]], values, not),
+        .In { col: _, values, not } => eval_in(row[col_map[id].left], values, not),
         .Between { col: _, low, high, not } => {
-            let cell = row[col_map[id]]
+            let cell = row[col_map[id].left]
             let t = tri_and(pred_tri(cell, .Ge, low), pred_tri(cell, .Le, high))
             if not { tri_not(t) } else { t }
         },
-        .Like { col: _, pattern, not } => eval_like(row[col_map[id]], pattern, not),
+        .Like { col: _, pattern, not } => eval_like(row[col_map[id].left], pattern, not),
+        .InSub { col: _, sub: _, not } => match subs[id] {
+            .Values { values } => eval_in(row[col_map[id].left], values, not),
+            _ => .U,
+        },
+        .Exists { sub: _ } => match subs[id] {
+            .Exists { yes } => if yes { .T } else { .F },
+            _ => .F,
+        },
     }
 }
 
-priv fn row_matches_where(row: Vec<Value>, cond: Where, col_map: Vec<u64>) -> bool {
+priv fn row_matches_where(row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>) -> bool {
     match cond.root {
         .None => true,
-        .Some(id) => match eval_where(row, cond, col_map, id) {
+        .Some(id) => match eval_where(row, cond, col_map, subs, id) {
             .T => true,
             _ => false,
         },
@@ -1517,24 +1538,27 @@ priv fn resolve_pred_cols(cols: Vec<Column>, preds: Vec<Pred>) -> Vec<u64> fails
     pred_idx
 }
 
-priv fn resolve_where_cols(cols: Vec<Column>, cond: Where) -> Vec<u64> fails { Error } {
-    let col_map: Vec<u64> = []
+priv fn resolve_where_cols(cols: Vec<Column>, cond: Where) -> Vec<ResolvedCols> fails { Error } {
+    let col_map: Vec<ResolvedCols> = []
     let i: u64 = 0
     while i < cond.nodes.len() {
         match cond.nodes[i] {
-            .Pred { col, op: _, value: _ } => col_map.push(column_index(cols, col)?),
+            .Pred { col, op: _, value: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
+            .ColCmp { left, op: _, right } => col_map.push(ResolvedCols { left: column_index(cols, left)?, right: column_index(cols, right)? }),
             .AggCmp { call, op: _, value: _ } => {
                 if call.star {
-                    col_map.push(0)
+                    col_map.push(ResolvedCols { left: 0, right: 0 })
                 } else {
-                    col_map.push(column_index(cols, call.col)?)
+                    col_map.push(ResolvedCols { left: column_index(cols, call.col)?, right: 0 })
                 }
             },
-            .IsNull { col, not: _ } => col_map.push(column_index(cols, col)?),
-            .In { col, values: _, not: _ } => col_map.push(column_index(cols, col)?),
-            .Between { col, low: _, high: _, not: _ } => col_map.push(column_index(cols, col)?),
-            .Like { col, pattern: _, not: _ } => col_map.push(column_index(cols, col)?),
-            _ => col_map.push(0),
+            .IsNull { col, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
+            .In { col, values: _, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
+            .Between { col, low: _, high: _, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
+            .Like { col, pattern: _, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
+            .InSub { col, sub: _, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
+            .Exists { sub: _ } => col_map.push(ResolvedCols { left: 0, right: 0 }),
+            _ => col_map.push(ResolvedCols { left: 0, right: 0 }),
         }
         i += 1
     }
@@ -1559,6 +1583,52 @@ priv fn conjunct_preds(cond: Where) -> Vec<Pred> {
     match cond.root {
         .Some(id) => collect_conjuncts(cond.nodes, id, mut out),
         .None => {},
+    }
+    out
+}
+
+priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, move sub: Stmt) -> ExecResult needs { std.sys.Fs } fails { Error } {
+    match move sub {
+        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
+        _ => fail Error.Sql { msg: "only SELECT statements are allowed as subqueries" },
+    }
+}
+
+priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Where) -> Vec<SubEval> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<SubEval> = []
+    let i: u64 = 0
+    while i < cond.nodes.len() {
+        match cond.nodes[i] {
+            .InSub { col: _, sub, not: _ } => {
+                let sub_stmt = sub.clone()
+                let res = run_subquery(e, mut tx, catalog, move sub_stmt)?
+                match res {
+                    .Rows { columns, rows } => {
+                        if columns.len() != 1 {
+                            fail Error.Sql { msg: "IN subquery must return exactly one column" }
+                        }
+                        let vals: Vec<Value> = []
+                        for row in move rows {
+                            if row.len() != 1 { fail Error.Corrupt }
+                            vals.push(row[0].clone())
+                        }
+                        out.push(SubEval.Values { values: vals })
+                    },
+                    .Changed { .. } => fail Error.Sql { msg: "subquery must be SELECT" },
+                }
+            },
+            .Exists { sub } => {
+                let sub_stmt = sub.clone()
+                let res = run_subquery(e, mut tx, catalog, move sub_stmt)?
+                let yes = match res {
+                    .Rows { columns: _, rows } => rows.len() > 0,
+                    .Changed { .. } => false,
+                }
+                out.push(SubEval.Exists { yes })
+            },
+            _ => out.push(SubEval.None),
+        }
+        i += 1
     }
     out
 }
@@ -1780,24 +1850,28 @@ priv fn eval_aggregate(matched: Vec<Vec<Value>>, group: Vec<u64>, func: AggFunc,
     }
 }
 
-priv fn eval_having(matched: Vec<Vec<Value>>, group: Vec<u64>, cond: Where, col_map: Vec<u64>, id: u64) -> Tri fails { Error } {
+priv fn eval_having(matched: Vec<Vec<Value>>, group: Vec<u64>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64) -> Tri fails { Error } {
     match cond.nodes[id] {
-        .And { left, right } => tri_and(eval_having(matched, group, cond, col_map, left)?, eval_having(matched, group, cond, col_map, right)?),
-        .Or { left, right } => tri_or(eval_having(matched, group, cond, col_map, left)?, eval_having(matched, group, cond, col_map, right)?),
-        .Not { child } => tri_not(eval_having(matched, group, cond, col_map, child)?),
+        .And { left, right } => tri_and(eval_having(matched, group, cond, col_map, subs, left)?, eval_having(matched, group, cond, col_map, subs, right)?),
+        .Or { left, right } => tri_or(eval_having(matched, group, cond, col_map, subs, left)?, eval_having(matched, group, cond, col_map, subs, right)?),
+        .Not { child } => tri_not(eval_having(matched, group, cond, col_map, subs, child)?),
         .AggCmp { call, op, value } => {
             let ci: u64 = 0
-            if !call.star { ci = col_map[id] }
+            if !call.star { ci = col_map[id].left }
             let v = eval_aggregate(matched, group, call.func, call.star, call.distinct, ci)?
             pred_tri(v, op, value)
         },
         .Pred { col: _, op, value } => {
             if group.len() == 0 { return .U }
-            pred_tri(matched[group[0]][col_map[id]], op, value)
+            pred_tri(matched[group[0]][col_map[id].left], op, value)
+        },
+        .ColCmp { left: _, op, right: _ } => {
+            if group.len() == 0 { return .U }
+            pred_tri(matched[group[0]][col_map[id].left], op, matched[group[0]][col_map[id].right])
         },
         .IsNull { col: _, not } => {
             if group.len() == 0 { return .U }
-            let is = value_is_null(matched[group[0]][col_map[id]])
+            let is = value_is_null(matched[group[0]][col_map[id].left])
             if not {
                 if is { .F } else { .T }
             } else {
@@ -1806,17 +1880,28 @@ priv fn eval_having(matched: Vec<Vec<Value>>, group: Vec<u64>, cond: Where, col_
         },
         .In { col: _, values, not } => {
             if group.len() == 0 { return .U }
-            eval_in(matched[group[0]][col_map[id]], values, not)
+            eval_in(matched[group[0]][col_map[id].left], values, not)
         },
         .Between { col: _, low, high, not } => {
             if group.len() == 0 { return .U }
-            let cell = matched[group[0]][col_map[id]]
+            let cell = matched[group[0]][col_map[id].left]
             let t = tri_and(pred_tri(cell, .Ge, low), pred_tri(cell, .Le, high))
             if not { tri_not(t) } else { t }
         },
         .Like { col: _, pattern, not } => {
             if group.len() == 0 { return .U }
-            eval_like(matched[group[0]][col_map[id]], pattern, not)
+            eval_like(matched[group[0]][col_map[id].left], pattern, not)
+        },
+        .InSub { col: _, sub: _, not } => {
+            if group.len() == 0 { return .U }
+            match subs[id] {
+                .Values { values } => eval_in(matched[group[0]][col_map[id].left], values, not),
+                _ => .U,
+            }
+        },
+        .Exists { sub: _ } => match subs[id] {
+            .Exists { yes } => if yes { .T } else { .F },
+            _ => .F,
         },
     }
 }
@@ -1876,6 +1961,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(cols, preds)?
     let col_map = resolve_where_cols(cols, cond)?
+    let sub_map = prepare_subs(e, mut tx, catalog, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
     let old_rows: Vec<PreparedInsert> = []
     for ent in move candidates {
@@ -1883,7 +1969,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        if row_matches_where(row, cond, col_map) {
+        if row_matches_where(row, cond, col_map, sub_map) {
             old_rows.push(PreparedInsert { key, row })
         }
     }
@@ -2170,6 +2256,7 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
     let preds = conjunct_preds(cond)
     let pred_idx = resolve_pred_cols(cols, preds)?
     let col_map = resolve_where_cols(cols, cond)?
+    let sub_map = prepare_subs(e, mut tx, catalog, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
     let affected: u64 = 0
     let roots_changed = false
@@ -2178,7 +2265,7 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        if row_matches_where(row, cond, col_map) {
+        if row_matches_where(row, cond, col_map, sub_map) {
             if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, row)? {
                 roots_changed = true
             }
@@ -2276,6 +2363,11 @@ priv struct JoinSource {
     ncols: u64
 }
 
+priv enum SourceData {
+    Table { ti: u64 }
+    Derived { rows: Vec<Vec<Value>> }
+}
+
 priv struct ColumnScope {
     cols: Vec<Column>
     joined: bool
@@ -2284,43 +2376,100 @@ priv struct ColumnScope {
 
 priv struct ScopeBuild {
     scope: ColumnScope
-    base_ti: u64
+    base_data: SourceData
+    join_data: Vec<SourceData>
 }
 
-priv fn build_scope(catalog: Catalog, table: TableRef, joins: Vec<JoinClause>) -> ScopeBuild fails { Error } {
-    let base_ti = table_index(catalog.tables, table.name)?
+priv fn infer_col_kind(rows: Vec<Vec<Value>>, j: u64) -> ColKind {
+    let i: u64 = 0
+    while i < rows.len() {
+        match rows[i][j] {
+            .Text(_) => return .Text,
+            .Int(_) => return .Int,
+            .Null => {},
+        }
+        i += 1
+    }
+    .Int
+}
+
+priv struct LoadedRef {
+    qualifier: str
+    cols: Vec<Column>
+    data: SourceData
+}
+
+priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: TableRef) -> LoadedRef needs { std.sys.Fs } fails { Error } {
+    if tr.subs.len() > 0 {
+        let sub_stmt = tr.subs[0].clone()
+        let res = run_subquery(e, mut tx, catalog, move sub_stmt)?
+        match res {
+            .Rows { columns, rows } => {
+                let cols: Vec<Column> = []
+                let j: u64 = 0
+                while j < columns.len() {
+                    let kind = infer_col_kind(rows, j)
+                    cols.push(Column {
+                        name: columns[j].clone(),
+                        kind,
+                        not_null: false,
+                        unique: false,
+                    })
+                    j += 1
+                }
+                return LoadedRef { qualifier: tr.alias.clone(), cols, data: SourceData.Derived { rows } }
+            },
+            .Changed { .. } => fail Error.Sql { msg: "subquery in FROM must be SELECT" },
+        }
+    }
+    let ti = table_index(catalog.tables, tr.name)?
+    let tcols = catalog.tables[ti].cols
+    let cols: Vec<Column> = []
+    let ci: u64 = 0
+    while ci < tcols.len() {
+        cols.push(tcols[ci].clone())
+        ci += 1
+    }
+    let qual: str = if tr.alias.len() > 0 { tr.alias.clone() } else { catalog.tables[ti].name.clone() }
+    LoadedRef { qualifier: qual, cols, data: SourceData.Table { ti } }
+}
+
+priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>) -> ScopeBuild needs { std.sys.Fs } fails { Error } {
     let cols: Vec<Column> = []
     let sources: Vec<JoinSource> = []
-    let base_cols = catalog.tables[base_ti].cols
-    let base_n = base_cols.len()
+    let join_data: Vec<SourceData> = []
+    let base_loaded = load_table_ref(e, mut tx, catalog, table)?
+    let base_qual = base_loaded.qualifier
+    let base_n = base_loaded.cols.len()
     let bi: u64 = 0
     while bi < base_n {
-        cols.push(base_cols[bi].clone())
+        cols.push(base_loaded.cols[bi].clone())
         bi += 1
     }
-    let base_q: str = if table.alias.len() > 0 { table.alias.clone() } else { catalog.tables[base_ti].name.clone() }
-    sources.push(JoinSource { qualifier: base_q, start: 0, ncols: base_n })
+    let base_data = base_loaded.data
+    sources.push(JoinSource { qualifier: base_qual, start: 0, ncols: base_n })
     let ji: u64 = 0
     while ji < joins.len() {
-        let jti = table_index(catalog.tables, joins[ji].table.name)?
-        let jcols = catalog.tables[jti].cols
-        let jn = jcols.len()
+        let loaded = load_table_ref(e, mut tx, catalog, joins[ji].table)?
+        let jq = loaded.qualifier
+        let jn = loaded.cols.len()
         let start = cols.len()
         let jc: u64 = 0
         while jc < jn {
-            cols.push(jcols[jc].clone())
+            cols.push(loaded.cols[jc].clone())
             jc += 1
         }
-        let jq: str = if joins[ji].table.alias.len() > 0 { joins[ji].table.alias.clone() } else { catalog.tables[jti].name.clone() }
         let si: u64 = 0
         while si < sources.len() {
             if sources[si].qualifier == jq { fail Error.Sql { msg: "duplicate table alias/name: $jq" } }
             si += 1
         }
+        let jd = loaded.data
         sources.push(JoinSource { qualifier: jq, start, ncols: jn })
+        join_data.push(jd)
         ji += 1
     }
-    ScopeBuild { scope: ColumnScope { cols, joined: joins.len() > 0, sources }, base_ti }
+    ScopeBuild { scope: ColumnScope { cols, joined: joins.len() > 0, sources }, base_data, join_data }
 }
 
 priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
@@ -2415,24 +2564,27 @@ priv fn base_col_name(name: str) -> str {
     if parts.len() == 2 { parts[1].clone() } else { name.clone() }
 }
 
-priv fn resolve_where_cols_scope(scope: ColumnScope, cond: Where) -> Vec<u64> fails { Error } {
-    let col_map: Vec<u64> = []
+priv fn resolve_where_cols_scope(scope: ColumnScope, cond: Where) -> Vec<ResolvedCols> fails { Error } {
+    let col_map: Vec<ResolvedCols> = []
     let i: u64 = 0
     while i < cond.nodes.len() {
         match cond.nodes[i] {
-            .Pred { col, op: _, value: _ } => col_map.push(scope_col_index(scope, col)?),
+            .Pred { col, op: _, value: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
+            .ColCmp { left, op: _, right } => col_map.push(ResolvedCols { left: scope_col_index(scope, left)?, right: scope_col_index(scope, right)? }),
             .AggCmp { call, op: _, value: _ } => {
                 if call.star {
-                    col_map.push(0)
+                    col_map.push(ResolvedCols { left: 0, right: 0 })
                 } else {
-                    col_map.push(scope_col_index(scope, call.col)?)
+                    col_map.push(ResolvedCols { left: scope_col_index(scope, call.col)?, right: 0 })
                 }
             },
-            .IsNull { col, not: _ } => col_map.push(scope_col_index(scope, col)?),
-            .In { col, values: _, not: _ } => col_map.push(scope_col_index(scope, col)?),
-            .Between { col, low: _, high: _, not: _ } => col_map.push(scope_col_index(scope, col)?),
-            .Like { col, pattern: _, not: _ } => col_map.push(scope_col_index(scope, col)?),
-            _ => col_map.push(0),
+            .IsNull { col, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
+            .In { col, values: _, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
+            .Between { col, low: _, high: _, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
+            .Like { col, pattern: _, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
+            .InSub { col, sub: _, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
+            .Exists { sub: _ } => col_map.push(ResolvedCols { left: 0, right: 0 }),
+            _ => col_map.push(ResolvedCols { left: 0, right: 0 }),
         }
         i += 1
     }
@@ -2465,9 +2617,8 @@ priv fn join_cells_equal(row: Vec<Value>, jrow: Vec<Value>, li: u64, ri: u64) ->
 }
 
 priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<str>, having: Where, order_by: Vec<OrderTerm>, limit: Option<u64>, offset: Option<u64>, catalog: Catalog) -> ExecResult needs { std.sys.Fs } fails { Error } {
-    let built = build_scope(catalog, table, joins)?
-    let base_ti = built.base_ti
-    let scope = built.scope
+    let built = build_scope(e, mut tx, catalog, table, joins)?
+    let ScopeBuild { scope, base_data, join_data } = built
     let all_cols: Vec<Column> = scope.cols.clone()
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let star_select = false
@@ -2559,12 +2710,13 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
     }
 
     let having_col_map = resolve_where_cols_scope(scope, having)?
+    let having_subs = prepare_subs(e, mut tx, catalog, having)?
     let hi: u64 = 0
     while hi < having.nodes.len() {
         match having.nodes[hi] {
             .AggCmp { call, op: _, value: _ } => {
                 if !call.star {
-                    let c = having_col_map[hi]
+                    let c = having_col_map[hi].left
                     match call.func {
                         .Sum => {
                             if !(all_cols[c].kind is .Int) {
@@ -2580,9 +2732,15 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
                     }
                 }
             },
+            .ColCmp { left: _, op: _, right: _ } => {
+                let rc = having_col_map[hi]
+                if group_idx.len() == 0 || !group_idx.contains(rc.left) || !group_idx.contains(rc.right) {
+                    fail Error.Sql { msg: "column in HAVING must appear in GROUP BY or be used in an aggregate" }
+                }
+            },
             .Pred { col: _, op: _, value: _ } | .IsNull { col: _, not: _ } | .In { col: _, values: _, not: _ } | .Between { col: _, low: _, high: _, not: _ } | .Like { col: _, pattern: _, not: _ } => {
-                if group_idx.len() == 0 || !group_idx.contains(having_col_map[hi]) {
-                    fail Error.Sql { msg: "column ${all_cols[having_col_map[hi]].name} must appear in GROUP BY or be used in an aggregate" }
+                if group_idx.len() == 0 || !group_idx.contains(having_col_map[hi].left) {
+                    fail Error.Sql { msg: "column ${all_cols[having_col_map[hi].left].name} must appear in GROUP BY or be used in an aggregate" }
                 }
             },
             _ => {},
@@ -2591,8 +2749,17 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
     }
 
     let col_map = resolve_where_cols_scope(scope, cond)?
+    let cond_subs = prepare_subs(e, mut tx, catalog, cond)?
     let matched: Vec<Vec<Value>> = []
-    if !scope.joined {
+    let base_is_table = match base_data {
+        .Table { ti: _ } => true,
+        .Derived { rows: _ } => false,
+    }
+    if !scope.joined && base_is_table {
+        let base_ti = match base_data {
+            .Table { ti } => ti,
+            .Derived { rows: _ } => fail Error.Corrupt,
+        }
         let preds = conjunct_preds(cond)
         let pred_idx = resolve_pred_cols_scope(scope, preds)?
         let candidates = candidate_entries(e, mut tx, catalog, base_ti, preds, pred_idx)?
@@ -2600,61 +2767,104 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             let cell = std.bytes.Bytes.from_vec(move ent.value)
             let row = decode_row(cell)?
             if row.len() != all_cols.len() { fail Error.Corrupt }
-            if row_matches_where(row, cond, col_map) {
+            if row_matches_where(row, cond, col_map, cond_subs) {
                 matched.push(row)
             }
         }
     } else {
-        let base_root = catalog.tables[base_ti].root
-        let base_ncols = catalog.tables[base_ti].cols.len()
-        let base_entries = btree_collect(e, mut tx, base_root)?
+        let base_ncols = scope.sources[0].ncols
         let cur_rows: Vec<Vec<Value>> = []
-        for ent in move base_entries {
-            let cell = std.bytes.Bytes.from_vec(move ent.value)
-            let row = decode_row(cell)?
-            if row.len() != base_ncols { fail Error.Corrupt }
-            cur_rows.push(row)
+        match base_data {
+            .Derived { rows } => {
+                for row in move rows {
+                    if row.len() != base_ncols { fail Error.Corrupt }
+                    cur_rows.push(row)
+                }
+            },
+            .Table { ti } => {
+                let base_root = catalog.tables[ti].root
+                let base_entries = btree_collect(e, mut tx, base_root)?
+                for ent in move base_entries {
+                    let cell = std.bytes.Bytes.from_vec(move ent.value)
+                    let row = decode_row(cell)?
+                    if row.len() != base_ncols { fail Error.Corrupt }
+                    cur_rows.push(row)
+                }
+            },
         }
         let ji: u64 = 0
-        while ji < joins.len() {
-            let jti = table_index(catalog.tables, joins[ji].table.name)?
-            let jroot = catalog.tables[jti].root
-            let jncols = catalog.tables[jti].cols.len()
-            let jentries = btree_collect(e, mut tx, jroot)?
+        for jd in move join_data {
+            let jncols = scope.sources[ji + 1].ncols
             let jrows: Vec<Vec<Value>> = []
-            for ent in move jentries {
-                let cell = std.bytes.Bytes.from_vec(move ent.value)
-                let row = decode_row(cell)?
-                if row.len() != jncols { fail Error.Corrupt }
-                jrows.push(row)
+            match jd {
+                .Derived { rows } => {
+                    for row in move rows {
+                        if row.len() != jncols { fail Error.Corrupt }
+                        jrows.push(row)
+                    }
+                },
+                .Table { ti } => {
+                    let jroot = catalog.tables[ti].root
+                    let jentries = btree_collect(e, mut tx, jroot)?
+                    for ent in move jentries {
+                        let cell = std.bytes.Bytes.from_vec(move ent.value)
+                        let row = decode_row(cell)?
+                        if row.len() != jncols { fail Error.Corrupt }
+                        jrows.push(row)
+                    }
+                },
             }
-            let left_idx = scope_col_index(scope, joins[ji].left)?
-            let right_idx = scope_col_index(scope, joins[ji].right)?
+            let kind = joins[ji].kind
+            let join_cond = joins[ji].cond
+            if where_has_agg(join_cond) { fail Error.Sql { msg: "aggregate functions are not allowed in ON" } }
+            let join_col_map = resolve_where_cols_scope(scope, join_cond)?
+            let join_subs = prepare_subs(e, mut tx, catalog, join_cond)?
             let next_rows: Vec<Vec<Value>> = []
             let old_rows = cur_rows
             for row in move old_rows {
+                let any_match = false
                 for jr in jrows {
-                    if join_cells_equal(row, jr, left_idx, right_idx) {
-                        let ext: Vec<Value> = []
-                        let a: u64 = 0
-                        while a < row.len() {
-                            ext.push(row[a].clone())
-                            a += 1
-                        }
-                        let b: u64 = 0
-                        while b < jr.len() {
-                            ext.push(jr[b].clone())
-                            b += 1
-                        }
+                    let ext: Vec<Value> = []
+                    let a: u64 = 0
+                    while a < row.len() {
+                        ext.push(row[a].clone())
+                        a += 1
+                    }
+                    let b: u64 = 0
+                    while b < jr.len() {
+                        ext.push(jr[b].clone())
+                        b += 1
+                    }
+                    let ok = if kind is .Cross {
+                        true
+                    } else {
+                        row_matches_where(ext, join_cond, join_col_map, join_subs)
+                    }
+                    if ok {
+                        any_match = true
                         next_rows.push(ext)
                     }
+                }
+                if kind is .Left && !any_match {
+                    let ext: Vec<Value> = []
+                    let a: u64 = 0
+                    while a < row.len() {
+                        ext.push(row[a].clone())
+                        a += 1
+                    }
+                    let b: u64 = 0
+                    while b < jncols {
+                        ext.push(Value.Null)
+                        b += 1
+                    }
+                    next_rows.push(ext)
                 }
             }
             cur_rows = next_rows
             ji += 1
         }
         for row in move cur_rows {
-            if row_matches_where(row, cond, col_map) {
+            if row_matches_where(row, cond, col_map, cond_subs) {
                 matched.push(row)
             }
         }
@@ -2768,7 +2978,7 @@ priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec
             let keep = true
             match having.root {
                 .Some(hid) => {
-                    match eval_having(matched, grp, having, having_col_map, hid)? {
+                    match eval_having(matched, grp, having, having_col_map, having_subs, hid)? {
                         .T => {},
                         _ => { keep = false },
                     }

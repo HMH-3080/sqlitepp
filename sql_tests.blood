@@ -1853,7 +1853,151 @@ test "SQL INNER JOIN with aliases, qualified columns, multi-join and aggregates"
         assert t_sql_fails(mut db, "SELECT u.name FROM users u JOIN missing m ON u.id = m.id")?
         assert t_sql_fails(mut db, "SELECT * FROM users JOIN depts ON users.dept_id = depts.nope")?
         assert t_sql_fails(mut db, "SELECT * FROM users u JOIN depts u ON u.id = u.id")?
-        assert t_sql_fails(mut db, "SELECT * FROM users LEFT JOIN depts ON users.dept_id = depts.id")?
-        assert t_sql_fails(mut db, "SELECT * FROM users JOIN depts ON users.dept_id = 10")?
+        assert t_sql_fails(mut db, "SELECT * FROM users RIGHT JOIN depts ON users.dept_id = depts.id")?
+        assert t_sql_fails(mut db, "SELECT * FROM users JOIN depts ON users.dept_id = depts.id AND depts.nope = 1")?
+    }
+}
+
+test "SQL LEFT OUTER JOIN, CROSS JOIN and multi-condition ON" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-outer-join")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT, grp INTEGER)")?)?
+        t_changed(db.exec("CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, flag TEXT, val INTEGER)")?)?
+        t_changed(db.exec("CREATE TABLE e (id INTEGER PRIMARY KEY)")?)?
+        t_changed(db.exec("INSERT INTO a VALUES (1, 'one', 1), (2, 'two', 1), (3, 'three', 2), (4, 'four', NULL)")?)?
+        t_changed(db.exec("INSERT INTO b VALUES (10, 1, 'x', 5), (11, 2, 'x', 7), (12, 2, 'y', 9), (13, 3, 'x', 11), (14, 99, 'x', 15)")?)?
+
+        // ON with AND conditions.
+        let (_, r_on) = t_rows(db.exec("SELECT a.id, b.id FROM a JOIN b ON a.id = b.a_id AND b.flag = 'x' ORDER BY a.id, b.id")?)?
+        assert r_on.len() == 3
+        assert t_is_int(r_on[0][0], 1) && t_is_int(r_on[0][1], 10)
+        assert t_is_int(r_on[1][0], 2) && t_is_int(r_on[1][1], 11)
+        assert t_is_int(r_on[2][0], 3) && t_is_int(r_on[2][1], 13)
+
+        // LEFT JOIN keeps unmatched left rows with NULL right columns.
+        let (_, r_left) = t_rows(db.exec("SELECT a.id AS aid, b.id AS bid FROM a LEFT JOIN b ON a.id = b.a_id ORDER BY a.id, b.id")?)?
+        assert r_left.len() == 5
+        assert t_is_int(r_left[0][0], 1) && t_is_int(r_left[0][1], 10)
+        assert t_is_int(r_left[1][0], 2) && t_is_int(r_left[1][1], 11)
+        assert t_is_int(r_left[2][0], 2) && t_is_int(r_left[2][1], 12)
+        assert t_is_int(r_left[3][0], 3) && t_is_int(r_left[3][1], 13)
+        assert t_is_int(r_left[4][0], 4) && t_is_null(r_left[4][1])
+        let (_, r_louter) = t_rows(db.exec("SELECT a.id AS aid, b.id AS bid FROM a LEFT OUTER JOIN b ON a.id = b.a_id AND b.flag = 'y' ORDER BY a.id")?)?
+        assert r_louter.len() == 4
+        assert t_is_int(r_louter[0][0], 1) && t_is_null(r_louter[0][1])
+        assert t_is_int(r_louter[1][0], 2) && t_is_int(r_louter[1][1], 12)
+        assert t_is_int(r_louter[2][0], 3) && t_is_null(r_louter[2][1])
+        assert t_is_int(r_louter[3][0], 4) && t_is_null(r_louter[3][1])
+
+        // LEFT JOIN with an empty right table and CROSS JOIN cardinality.
+        let (_, r_empty_left) = t_rows(db.exec("SELECT a.id AS aid, e.id AS eid FROM a LEFT JOIN e ON a.id = e.id ORDER BY a.id")?)?
+        assert r_empty_left.len() == 4
+        assert t_is_int(r_empty_left[3][0], 4) && t_is_null(r_empty_left[3][1])
+        let (_, r_count) = t_rows(db.exec("SELECT COUNT(*) FROM a CROSS JOIN b")?)?
+        assert r_count.len() == 1 && t_is_int(r_count[0][0], 20)
+        let (_, r_cross) = t_rows(db.exec("SELECT a.id, b.id FROM a CROSS JOIN b ORDER BY a.id, b.id LIMIT 2 OFFSET 1")?)?
+        assert r_cross.len() == 2
+        assert t_is_int(r_cross[0][0], 1) && t_is_int(r_cross[0][1], 11)
+        assert t_is_int(r_cross[1][0], 1) && t_is_int(r_cross[1][1], 12)
+        let (_, r_cross_empty) = t_rows(db.exec("SELECT COUNT(*) FROM a CROSS JOIN e")?)?
+        assert r_cross_empty.len() == 1 && t_is_int(r_cross_empty[0][0], 0)
+
+        // Aggregates over a LEFT JOIN.
+        let (_, r_agg) = t_rows(db.exec("SELECT a.id, COUNT(b.id) AS n FROM a LEFT JOIN b ON a.id = b.a_id GROUP BY a.id ORDER BY a.id")?)?
+        assert r_agg.len() == 4
+        assert t_is_int(r_agg[0][0], 1) && t_is_int(r_agg[0][1], 1)
+        assert t_is_int(r_agg[1][0], 2) && t_is_int(r_agg[1][1], 2)
+        assert t_is_int(r_agg[2][0], 3) && t_is_int(r_agg[2][1], 1)
+        assert t_is_int(r_agg[3][0], 4) && t_is_int(r_agg[3][1], 0)
+
+        // Validation errors for unsupported/malformed joins.
+        assert t_sql_fails(mut db, "SELECT * FROM a CROSS JOIN b ON a.id = b.id")?
+        assert t_sql_fails(mut db, "SELECT * FROM a LEFT JOIN b")?
+        assert t_sql_fails(mut db, "SELECT * FROM a RIGHT JOIN b ON a.id = b.a_id")?
+        assert t_sql_fails(mut db, "SELECT * FROM a FULL JOIN b ON a.id = b.a_id")?
+        assert t_sql_fails(mut db, "SELECT * FROM a JOIN b ON a.id = b.nope")?
+        assert t_sql_fails(mut db, "SELECT * FROM a JOIN b ON a.id = b.id AND b.nope = 1")?
+    }
+}
+
+test "SQL subqueries in WHERE and derived tables in FROM" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-subquery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, tier TEXT)")?)?
+        t_changed(db.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, amount INTEGER)")?)?
+        t_changed(db.exec("CREATE TABLE empty_tbl (id INTEGER PRIMARY KEY)")?)?
+        t_changed(db.exec("INSERT INTO customers VALUES (1, 'Alice', 'gold'), (2, 'Bob', 'silver'), (3, 'Cara', 'gold'), (4, 'Dan', NULL)")?)?
+        t_changed(db.exec("INSERT INTO orders VALUES (10, 1, 100), (11, 1, 50), (12, 2, 70), (13, 4, 20), (14, 99, 5), (15, NULL, 999)")?)?
+
+        // IN / NOT IN subqueries, duplicate values and three-valued NULL.
+        let (_, rin) = t_rows(db.exec("SELECT name FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE amount >= 50) ORDER BY id")?)?
+        assert rin.len() == 2 && t_is_text(rin[0][0], "Alice") && t_is_text(rin[1][0], "Bob")
+        let (_, rnot) = t_rows(db.exec("SELECT name FROM customers WHERE id NOT IN (SELECT customer_id FROM orders WHERE amount < 900)")?)?
+        assert rnot.len() == 1 && t_is_text(rnot[0][0], "Cara")
+        let (_, rnot_null) = t_rows(db.exec("SELECT name FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)")?)?
+        assert rnot_null.len() == 0
+        let (_, rin_null) = t_rows(db.exec("SELECT name FROM customers WHERE id IN (SELECT customer_id FROM orders) ORDER BY id")?)?
+        assert rin_null.len() == 3
+        assert t_is_text(rin_null[0][0], "Alice") && t_is_text(rin_null[2][0], "Dan")
+        // Subquery with ORDER BY/LIMIT and GROUP BY/HAVING.
+        let (_, rlim) = t_rows(db.exec("SELECT name FROM customers WHERE id IN (SELECT customer_id FROM orders ORDER BY amount DESC LIMIT 2)")?)?
+        assert rlim.len() == 1 && t_is_text(rlim[0][0], "Alice")
+        let (_, rhv) = t_rows(db.exec("SELECT name FROM customers WHERE id IN (SELECT customer_id FROM orders GROUP BY customer_id HAVING SUM(amount) > 100)")?)?
+        assert rhv.len() == 1 && t_is_text(rhv[0][0], "Alice")
+
+        // EXISTS / NOT EXISTS uncorrelated subqueries.
+        let (_, rex) = t_rows(db.exec("SELECT name FROM customers WHERE EXISTS (SELECT * FROM orders WHERE customer_id = 2) ORDER BY id")?)?
+        assert rex.len() == 4 && t_is_text(rex[0][0], "Alice") && t_is_text(rex[3][0], "Dan")
+        let (_, rnex) = t_rows(db.exec("SELECT name FROM customers WHERE NOT EXISTS (SELECT id FROM orders WHERE customer_id = 77) ORDER BY id")?)?
+        assert rnex.len() == 4
+        let (_, rnex2) = t_rows(db.exec("SELECT name FROM customers WHERE NOT EXISTS (SELECT id FROM orders WHERE customer_id = 2)")?)?
+        assert rnex2.len() == 0
+        let (_, rex_empty) = t_rows(db.exec("SELECT name FROM customers WHERE EXISTS (SELECT id FROM empty_tbl)")?)?
+        assert rex_empty.len() == 0
+        let (_, rnex_empty) = t_rows(db.exec("SELECT name FROM customers WHERE NOT EXISTS (SELECT id FROM empty_tbl) ORDER BY id")?)?
+        assert rnex_empty.len() == 4
+
+        // Subqueries in UPDATE/DELETE WHERE.
+        assert t_affected(db.exec("UPDATE customers SET tier = 'vip' WHERE id IN (SELECT customer_id FROM orders WHERE amount = 100)")?)? == 1
+        let (_, rtier) = t_rows(db.exec("SELECT tier FROM customers WHERE id = 1")?)?
+        assert rtier.len() == 1 && t_is_text(rtier[0][0], "vip")
+        assert t_affected(db.exec("DELETE FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE amount = 70)")?)? == 1
+        let (_, rleft) = t_rows(db.exec("SELECT id FROM customers ORDER BY id")?)?
+        assert rleft.len() == 3 && t_is_int(rleft[0][0], 1) && t_is_int(rleft[2][0], 4)
+
+        // Derived tables in FROM (alone, aggregated, joined and LEFT JOINed).
+        let (_, rd1) = t_rows(db.exec("SELECT s.id, s.name FROM (SELECT id, name FROM customers WHERE id <= 3) AS s ORDER BY s.id")?)?
+        assert rd1.len() == 2
+        assert t_is_int(rd1[0][0], 1) && t_is_int(rd1[1][0], 3)
+        let (_, rd2) = t_rows(db.exec("SELECT s.cnt FROM (SELECT COUNT(*) AS cnt FROM orders) AS s")?)?
+        assert rd2.len() == 1 && t_is_int(rd2[0][0], 6)
+        let (_, rd3) = t_rows(db.exec("SELECT s.x FROM (SELECT id AS x FROM customers WHERE id = 1) AS s")?)?
+        assert rd3.len() == 1 && t_is_int(rd3[0][0], 1)
+        let (_, rd4) = t_rows(db.exec("SELECT c.name, o.total FROM customers c JOIN (SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id) AS o ON c.id = o.customer_id ORDER BY c.name")?)?
+        assert rd4.len() == 2
+        assert t_is_text(rd4[0][0], "Alice") && t_is_int(rd4[0][1], 150)
+        assert t_is_text(rd4[1][0], "Dan") && t_is_int(rd4[1][1], 20)
+        let (_, rd5) = t_rows(db.exec("SELECT c.name, o.total FROM customers c LEFT JOIN (SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id) AS o ON c.id = o.customer_id ORDER BY c.id")?)?
+        assert rd5.len() == 3
+        assert t_is_text(rd5[0][0], "Alice") && t_is_int(rd5[0][1], 150)
+        assert t_is_text(rd5[1][0], "Cara") && t_is_null(rd5[1][1])
+        assert t_is_text(rd5[2][0], "Dan") && t_is_int(rd5[2][1], 20)
+
+        // Validation errors.
+        assert t_sql_fails(mut db, "SELECT name FROM customers WHERE id IN (SELECT customer_id, amount FROM orders)")?
+        assert t_sql_fails(mut db, "SELECT name FROM customers WHERE id IN (SELECT customer_id FROM missing)")?
+        assert t_sql_fails(mut db, "SELECT name FROM customers WHERE EXISTS (SELECT nope FROM customers)")?
+        assert t_sql_fails(mut db, "SELECT * FROM (SELECT id FROM customers)")?
+        assert t_sql_fails(mut db, "SELECT name FROM customers c WHERE EXISTS (SELECT id FROM orders o WHERE o.customer_id = c.id)")?
     }
 }

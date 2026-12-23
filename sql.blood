@@ -72,11 +72,14 @@ pub struct OrderTerm {
 /// Flat expression tree node: children are indices into `Where.nodes`.
 pub enum ExprNode {
     Pred { col: str, op: CmpOp, value: Value }
+    ColCmp { left: str, op: CmpOp, right: str }
     AggCmp { call: AggCall, op: CmpOp, value: Value }
     IsNull { col: str, not: bool }
     In { col: str, values: Vec<Value>, not: bool }
     Between { col: str, low: Value, high: Value, not: bool }
     Like { col: str, pattern: str, not: bool }
+    InSub { col: str, sub: Stmt, not: bool }
+    Exists { sub: Stmt }
     And { left: u64, right: u64 }
     Or { left: u64, right: u64 }
     Not { child: u64 }
@@ -91,12 +94,21 @@ pub struct Where {
 pub struct TableRef {
     pub name: str
     pub alias: str
+    /// Empty for a base table; one SELECT statement for a derived table.
+    pub subs: Vec<Stmt>
+}
+
+@derive(Copy, Eq)
+pub enum JoinKind {
+    Inner
+    Left
+    Cross
 }
 
 pub struct JoinClause {
+    pub kind: JoinKind
     pub table: TableRef
-    pub left: str
-    pub right: str
+    pub cond: Where
 }
 
 pub enum Stmt {
@@ -615,6 +627,13 @@ priv fn parse_not(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails { Error 
 }
 
 priv fn parse_primary_expr(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails { Error } {
+    if tok_is_word(p, "EXISTS") {
+        p.pos += 1
+        expect_sym(mut p, "(")?
+        let sub = parse_select(mut p)?
+        expect_sym(mut p, ")")?
+        return push_expr(mut nodes, ExprNode.Exists { sub })
+    }
     if tok_is_sym(p, "(") {
         p.pos += 1
         let id = parse_or(mut p, mut nodes)?
@@ -646,6 +665,11 @@ priv fn parse_primary_expr(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails
     if tok_is_word(p, "IN") {
         p.pos += 1
         expect_sym(mut p, "(")?
+        if tok_is_word(p, "SELECT") {
+            let sub = parse_select(mut p)?
+            expect_sym(mut p, ")")?
+            return push_expr(mut nodes, ExprNode.InSub { col, sub, not: negated })
+        }
         let values: Vec<Value> = []
         let more = true
         while more {
@@ -677,6 +701,10 @@ priv fn parse_primary_expr(mut p: Parser, mut nodes: Vec<ExprNode>) -> u64 fails
     }
     if negated { fail Error.Sql { msg: "expected IN, BETWEEN or LIKE after NOT" } }
     let op = parse_cmp_op(mut p)?
+    if p.toks[p.pos].kind is .Word && !tok_is_word(p, "NULL") {
+        let right = take_col_ref(mut p)?
+        return push_expr(mut nodes, ExprNode.ColCmp { left: col, op, right })
+    }
     let value = parse_literal(mut p)?
     push_expr(mut nodes, ExprNode.Pred { col, op, value })
 }
@@ -754,10 +782,25 @@ priv fn parse_select_item(mut p: Parser) -> SelectItem fails { Error } {
 }
 
 priv fn table_clause_word(word: str) -> bool {
-    ci_eq(word, "JOIN") || ci_eq(word, "INNER") || ci_eq(word, "LEFT") || ci_eq(word, "RIGHT") || ci_eq(word, "CROSS") || ci_eq(word, "WHERE") || ci_eq(word, "GROUP") || ci_eq(word, "HAVING") || ci_eq(word, "ORDER") || ci_eq(word, "LIMIT") || ci_eq(word, "OFFSET") || ci_eq(word, "ON")
+    ci_eq(word, "JOIN") || ci_eq(word, "INNER") || ci_eq(word, "LEFT") || ci_eq(word, "RIGHT") || ci_eq(word, "CROSS") || ci_eq(word, "OUTER") || ci_eq(word, "WHERE") || ci_eq(word, "GROUP") || ci_eq(word, "HAVING") || ci_eq(word, "ORDER") || ci_eq(word, "LIMIT") || ci_eq(word, "OFFSET") || ci_eq(word, "ON")
 }
 
 priv fn parse_table_ref(mut p: Parser) -> TableRef fails { Error } {
+    if tok_is_sym(p, "(") {
+        p.pos += 1
+        let sub = parse_select(mut p)?
+        expect_sym(mut p, ")")?
+        let alias: str = ""
+        if tok_is_word(p, "AS") {
+            p.pos += 1
+            alias = take_name(mut p)?
+        } else if p.toks[p.pos].kind is .Word && !table_clause_word(p.toks[p.pos].text) {
+            alias = take_name(mut p)?
+        }
+        if alias.len() == 0 { fail Error.Sql { msg: "subquery in FROM requires an alias" } }
+        let subs: Vec<Stmt> = [sub]
+        return TableRef { name: "", alias, subs }
+    }
     let name = take_name(mut p)?
     let alias: str = ""
     if tok_is_word(p, "AS") {
@@ -766,7 +809,7 @@ priv fn parse_table_ref(mut p: Parser) -> TableRef fails { Error } {
     } else if p.toks[p.pos].kind is .Word && !table_clause_word(p.toks[p.pos].text) {
         alias = take_name(mut p)?
     }
-    TableRef { name, alias }
+    TableRef { name, alias, subs: [] }
 }
 
 priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
@@ -795,15 +838,31 @@ priv fn parse_select(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "FROM")?
     let table = parse_table_ref(mut p)?
     let joins: Vec<JoinClause> = []
-    while tok_is_word(p, "INNER") || tok_is_word(p, "JOIN") {
-        if tok_is_word(p, "INNER") { p.pos += 1 }
-        expect_word(mut p, "JOIN")?
+    while tok_is_word(p, "INNER") || tok_is_word(p, "JOIN") || tok_is_word(p, "LEFT") || tok_is_word(p, "CROSS") {
+        let kind: JoinKind = if tok_is_word(p, "CROSS") {
+            p.pos += 1
+            expect_word(mut p, "JOIN")?
+            JoinKind.Cross
+        } else if tok_is_word(p, "LEFT") {
+            p.pos += 1
+            if tok_is_word(p, "OUTER") { p.pos += 1 }
+            expect_word(mut p, "JOIN")?
+            JoinKind.Left
+        } else {
+            if tok_is_word(p, "INNER") { p.pos += 1 }
+            expect_word(mut p, "JOIN")?
+            JoinKind.Inner
+        }
         let jt = parse_table_ref(mut p)?
-        expect_word(mut p, "ON")?
-        let left = take_col_ref(mut p)?
-        expect_sym(mut p, "=")?
-        let right = take_col_ref(mut p)?
-        joins.push(JoinClause { table: jt, left, right })
+        let cond: Where = if kind is .Cross {
+            Where { nodes: [], root: .None }
+        } else {
+            expect_word(mut p, "ON")?
+            let nodes: Vec<ExprNode> = []
+            let root = parse_or(mut p, mut nodes)?
+            Where { nodes, root: .Some(root) }
+        }
+        joins.push(JoinClause { kind, table: jt, cond })
     }
     let cond = parse_where(mut p)?
     let group_by: Vec<str> = []
