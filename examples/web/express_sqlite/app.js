@@ -193,7 +193,7 @@ function startServer() {
 if (WORKERS > 1 && cluster.isPrimary) {
   const setup = openDb();
   try { ensureSchemaAndSeed(setup); } finally { setup.close(); }
-  const n = Math.min(WORKERS, os.cpus().length);
+  const n = Math.max(1, Math.min(WORKERS, 32));
   for (let i = 0; i < n; i++) cluster.fork();
   const stopAll = () => {
     for (const w of Object.values(cluster.workers || {})) {

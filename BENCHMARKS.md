@@ -680,6 +680,30 @@ soak ok: workers=4 seconds=3.0 committed=87 conflicts=18 kills=5 checkpoints_don
 Cross-process short benchmark after group commit (16 workers × 500 tx, tmpfs):
 38,527 / 44,147 / 31,632 tx/s disjoint/ranges/hot, 0 conflicts.
 
+### Strong web stress: 16 Express workers × 3,000 k6 VUs (local NVMe)
+
+Same Express schema/endpoints, pre-seeded 3,000 users/accounts, 16 cluster
+workers, 3,000 VUs × 5 s `mixed` traffic (reads/orders/transfers), temp DB under
+encrypted btrfs NVMe (`--dir`); SQLite3 uses WAL/FULL/busy_timeout=5000/
+BEGIN IMMEDIATE. Both conserve balance (3,000,000,000), checkpoint during load
+and pass binary backup/restore.
+
+| metric | Sqlite++ | SQLite3 | ratio |
+|---|---:|---:|---:|
+| HTTP requests | **13,199** | 5,225 | 2.53× |
+| req/s | **2,028** | 601 | **3.38×** |
+| failed HTTP checks | **0 (0%)** | 12 (0.22%) | — |
+| avg latency | **1.15 s** | 3.33 s | 2.90× lower |
+| p95 latency | 5.16 s | 5.97 s | 1.16× lower |
+| max latency | **6.13 s** | 8.34 s | — |
+| orders created | **2,637** | 1,042 | 2.53× |
+
+Both stacks crossed k6's p95<1.5 s threshold due 3,000 VUs overwhelming the
+local 12-core host; this is a high-contention stress/soak example, not a
+latency-SLO result. `loadtest.py` now pre-seeds once before app workers start
+and sets `NODE_PATH` for `express_sqlite`; Express cluster worker cap raised to
+32 (16 workers run on 12 cores).
+
 ### Differential and portability checks
 
 `examples/differential_test.py` generates random data/WHERE expressions (including

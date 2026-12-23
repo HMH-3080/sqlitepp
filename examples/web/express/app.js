@@ -201,7 +201,7 @@ if (WORKERS > 1 && cluster.isPrimary) {
   // Initialize schema once before forking so workers do not race DDL.
   const setup = sqlpp.connect(DB_PATH, { shared: true });
   try { ensureSchemaAndSeed(setup); } finally { setup.close(); }
-  const n = Math.min(WORKERS, os.cpus().length);
+  const n = Math.max(1, Math.min(WORKERS, 32));
   for (let i = 0; i < n; i++) cluster.fork();
   const stopAll = () => {
     for (const w of Object.values(cluster.workers || {})) {

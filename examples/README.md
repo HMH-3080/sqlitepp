@@ -150,6 +150,26 @@ checkpoint Done, backup/restore PASS. At 2 workers SQLite wins simple CRUD
 (FastAPI 2,296 vs 1,907; Express 6,373 vs 2,674) due native driver/library maturity.
 Full tables and caveats: [examples/web/README.md](web/README.md).
 
+### Strong stress test: 16 writers × 3,000 virtual clients (Express + k6, local NVMe)
+
+Pre-seeds 3,000 users/accounts once, runs 16 Express cluster workers and k6
+with 3,000 VUs for 5 s mixed read/order/transfer traffic on local NVMe
+(`--dir /path/on/NVMe`), same app for SQLite3:
+
+```sh
+SQLPP_LIBRARY=/tmp/libsqlpp.so SQLPP_LANE_QUOTA=8388608 \
+python3 examples/web/loadtest.py --app express --workers 16 --vus 3000 --duration 5s \
+  --accounts 3000 --mix mixed --dir /path/on/NVMe
+python3 examples/web/loadtest.py --app express-sqlite --workers 16 --vus 3000 --duration 5s \
+  --accounts 3000 --mix mixed --dir /path/on/NVMe
+```
+
+Recorded NVMe run: Sqlite++ **13,199 requests / 2,028 req/s**, 0 failed checks,
+avg 1.15 s, p95 5.16 s, 2,637 orders, balance/checkpoint/backup PASS; SQLite3
+5,225 requests / 601 req/s, 12 failed checks (0.22%), avg 3.33 s, p95 5.97 s,
+1,042 orders, PASS. Both exceed k6's p95<1.5s threshold because 3,000 VUs
+saturate the 12-core host (stress/contention example, not latency SLO).
+
 ## 8) Differential SQL check
 
 ```sh

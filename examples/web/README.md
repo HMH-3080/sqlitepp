@@ -78,8 +78,7 @@ python3 examples/web/loadtest.py --app fastapi-sqlite \
 python3 examples/web/loadtest.py --app express-sqlite --vus 16 --duration 5s --workers 2
 ```
 
-`express_sqlite` reuses `express` from `examples/web/express/node_modules` (install
-there) or you can `npm install` inside `express_sqlite`. `node:sqlite` requires a
+`express_sqlite` reuses `express` from `examples/web/express/node_modules` via `NODE_PATH` set by `loadtest.py` (install there) or you can `npm install` inside `express_sqlite`. `node:sqlite` requires a
 recent Node (tested on Node 26).
 
 ### Recorded comparison (16 VUs × 5s, 2 workers, tmpfs)
@@ -116,6 +115,39 @@ python3 examples/web/loadtest.py --app fastapi-sqlite --python /tmp/sqlpp-web-ve
 
 All 8 goes: 0 HTTP failures, balance conserved, checkpoint during traffic Done,
 backup/restore PASS. See `BENCHMARKS.md` for full caveats.
+
+### Strong stress test: 16 app workers × 3,000 virtual clients (local NVMe)
+
+Same Express schema/API, pre-seeded once by `loadtest.py` (3,000 users +
+3,000 accounts), 16 cluster workers (`WORKERS` cap raised to 32), k6 3,000 VUs
+for 5 s, `--mix mixed` (reads + orders + transfers), temp DB under an encrypted
+btrfs NVMe directory (`--dir`). SQLite3 app uses WAL/FULL/`busy_timeout=5000`/
+`BEGIN IMMEDIATE`. Both runs verified balance conservation (`3,000,000,000`),
+checkpoint during traffic, binary backup + restore.
+
+| stack (16 workers × 3,000 VUs × 5 s, mixed, NVMe) | Sqlite++ | SQLite3 | ratio |
+|---|---:|---:|---:|
+| k6 HTTP requests | **13,199** | 5,225 | **2.53×** |
+| request rate | **2,028 req/s** | 601 req/s | **3.38×** |
+| failed HTTP checks | **0** (0.00%) | 12 (0.22%) | — |
+| avg HTTP latency | **1.15 s** | 3.33 s | 2.90× lower |
+| p95 latency | 5.16 s | 5.97 s | 1.16× lower |
+| max latency | **6.13 s** | 8.34 s | — |
+| orders created | **2,637** | 1,042 | 2.53× |
+| consistency/checkpoint/backup | PASS | PASS | — |
+
+Both stacks crossed the k6 p95<1.5s threshold because 3,000 VUs saturate the
+local 12-core host and the single-host server becomes the bottleneck; this is a
+contention/soak stress example, not a latency SLO benchmark. Reproduce:
+
+```sh
+mkdir -p /path/on/SSD/sqlpp-web
+SQLPP_LIBRARY=/tmp/libsqlpp.so SQLPP_LANE_QUOTA=8388608 \
+python3 examples/web/loadtest.py --app express --workers 16 --vus 3000 --duration 5s \
+  --accounts 3000 --mix mixed --dir /path/on/SSD/sqlpp-web
+python3 examples/web/loadtest.py --app express-sqlite --workers 16 --vus 3000 --duration 5s \
+  --accounts 3000 --mix mixed --dir /path/on/SSD/sqlpp-web
+```
 
 ### k6 scripts
 

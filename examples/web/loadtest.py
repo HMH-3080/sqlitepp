@@ -40,6 +40,47 @@ def cleanup_db(path: str) -> None:
             pass
 
 
+def preseed_db(backend: str, db_path: str, accounts: int) -> None:
+    """Create schema + seed accounts/users once before app workers start (avoids N-worker seed races)."""
+    schema = [
+        "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+        "CREATE TABLE IF NOT EXISTS accounts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, balance INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, item TEXT NOT NULL, qty INTEGER NOT NULL)",
+    ]
+    if backend == "sqlite":
+        import sqlite3
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            for stmt in schema:
+                conn.execute(stmt)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executemany("INSERT OR IGNORE INTO users VALUES (?, ?)", [(i, f"user{i}") for i in range(1, accounts + 1)])
+            conn.executemany("INSERT OR IGNORE INTO accounts VALUES (?, ?, ?)", [(i, i, 1_000_000) for i in range(1, accounts + 1)])
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+    else:
+        sys.path.insert(0, str(ROOT / "python"))
+        os.environ.setdefault("SQLPP_LIBRARY", "/tmp/libsqlpp.so")
+        import sqlpp
+        conn = sqlpp.connect(db_path, shared=True)
+        try:
+            for stmt in schema:
+                try:
+                    conn.execute(stmt)
+                except sqlpp.Error:
+                    pass
+            conn.begin()
+            conn.executemany("INSERT INTO users VALUES (?, ?)", [(i, f"user{i}") for i in range(1, accounts + 1)])
+            conn.executemany("INSERT INTO accounts VALUES (?, ?, ?)", [(i, i, 1_000_000) for i in range(1, accounts + 1)])
+            conn.commit()
+        finally:
+            conn.close()
+
+
 def http_json(method: str, url: str, body: dict | None = None, timeout: float = 15.0):
     data = None
     headers = {}
@@ -162,6 +203,7 @@ def main() -> int:
     backup_path = db_path + ".bak"
     restored_path = db_path + ".restored.db"
     cleanup_db(db_path)
+    preseed_db(backend, db_path, args.accounts)
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "python") + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -169,6 +211,8 @@ def main() -> int:
     env["SQLPP_LIBRARY"] = lib
     libdir = str(Path(lib).resolve().parent)
     env["LD_LIBRARY_PATH"] = libdir + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    if base_app == "express":
+        env["NODE_PATH"] = str(WEB / "express" / "node_modules") + (":" + env["NODE_PATH"] if env.get("NODE_PATH") else "")
     if backend == "sqlite":
         env["SQLITE_DB_PATH"] = db_path
         env["SQLITE_BACKUP_PATH"] = backup_path
