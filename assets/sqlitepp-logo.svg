@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect width="1024" height="1024" fill="#ffffff"/>
+  <!-- Red droplet / database cylinder -->
+  <path d="M512 112 C 438 216 338 326 338 432 L338 594 C338 660 412 704 512 704 C612 704 686 660 686 594 L686 432 C686 326 586 216 512 112 Z" fill="#c8102e"/>
+  <!-- Highlight -->
+  <path d="M478 250 C428 310 382 384 384 438 C386 468 424 466 430 432 C436 392 450 332 480 286 C486 272 484 258 478 250 Z" fill="#ffffff"/>
+  <!-- Database white bands -->
+  <path d="M338 448 Q512 490 686 448 L686 476 Q512 518 338 476 Z" fill="#ffffff"/>
+  <path d="M338 516 Q512 558 686 516 L686 548 Q512 590 338 548 Z" fill="#ffffff"/>
+  <path d="M338 586 Q512 628 686 586 L686 620 Q512 662 338 620 Z" fill="#ffffff"/>
+  <!-- Plus signs: orange extrusion/shadow behind white foreground -->
+  <g>
+    <!-- both orange shadows first -->
+    <path d="M642 340 H694 V386 H738 V438 H694 V486 H642 V438 H598 V386 H642 Z" fill="#e2381d"/>
+    <path d="M510 392 H562 V438 H606 V490 H562 V538 H510 V490 H466 V438 H510 Z" fill="#e2381d"/>
+    <!-- both white pluses -->
+    <path d="M624 324 H676 V370 H720 V422 H676 V470 H624 V422 H580 V370 H624 Z" fill="#ffffff"/>
+    <path d="M492 376 H544 V422 H588 V474 H544 V522 H492 V474 H448 V422 H492 Z" fill="#ffffff"/>
+  </g>
+  <!-- Wordmark -->
+  <g font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-weight="700" font-size="136" text-anchor="middle">
+    <text x="512" y="902">
+      <tspan fill="#b00020">Sqlite</tspan><tspan fill="#e2381d">++</tspan>
+    </text>
+  </g>
+</svg>
