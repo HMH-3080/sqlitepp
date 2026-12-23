@@ -552,6 +552,22 @@ engine, cleans target WAL/idx/alloc, reopens shared/non-shared mode), so an
 invalid restore script leaves the live database untouched; shared reopen also
 rejects checkpointed main-page checksum corruption.
 
+### M5c: group-commit-friendly WAL sync + merged-leaf WAL pages (re-benchmark)
+
+Shared WAL durability fsync moved outside the publish lock (after snap release/unlock) so concurrent writers' fsyncs can coalesce/group; Snapshot leaf-merge commits now write final merged leaf pages directly as full WAL `KIND_PAGE` records (covered by one WAL sync) instead of restaging+fsyncing the lane under the lock. Invalidates CRC-verified across WAL/lane versions; merged-leaf SQL test reopens a fresh engine from WAL. Suite 99 tests.
+
+Real disk (btrfs `/home`, 93% full, `SQLPP_BENCH_DIR`/`TMPDIR`, `compare_sqlite3.py --workers 8 --txns 50`):
+
+| phase | Sqlite++ pre-M5c | Sqlite++ now | SQLite3 now | ratio | conflicts/busy |
+|---|---:|---:|---:|---:|---:|
+| disjoint | 436 | **1,243** | 451 | 2.76× | 0 / 644,575 |
+| ranges | 238 | **1,034** | 41 | 25.2× | 0 / 8,400,300 |
+| hot | 152 | **1,025** | 219 | 4.68× | 0 / 1,342,265 |
+
+Caveats: btrfs near full/CoW, tiny 400-tx sample, SQLite busy-retry variance extreme on ranges; both sides use real fsync (`synchronous=FULL`), no checkpoints mid-phase. Still two durability writes per tx (lane + WAL), but both fsyncs now happen outside the global publish lock; explicit batched leader/follower group commit is future work.
+
+Tmpfs re-benchmark after M5c: scaling 16w **41,322** tx/s (1w 47,072; 4w 61,070; 8w 47,991); paired 16×1000 disjoint/ranges/hot **40,681/46,839/35,792** vs SQLite3 28,359/25,763/25,052 (**1.43×/1.82×/1.43×**, 0 conflicts); heavy **38,232/36,103/11,820** vs 29,578/23,959/9,986 (**1.29×/1.51×/1.18×**, 0 conflicts).
+
 ### M5a/M5b: lane CRC + SimFs incremental fault matrix + dead-owner lock + real-disk harness (re-benchmark)
 
 M5a adds CRC-32 to lane payloads (WAL kind-3 refs, idx entries, Version; verified on open/recovery/runtime read), a `<path>-meta` fallback so SimFs shared engines exercise online incremental checkpoint/GC/quota, a SimFs `eio_at` 1..100 fault sweep for incremental checkpoint with active old reader + `Disk.crash` recovery, a shm dead-owner PID recovery test, and an updated model check for horizon-based online checkpoint. Suite: **99 tests**. M5b adds `SQLPP_BENCH_DIR` for real-disk runs.

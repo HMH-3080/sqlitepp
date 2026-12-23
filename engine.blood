@@ -565,7 +565,13 @@ priv fn read_version_page(e: view Engine, v: Version) -> Vec<u8> needs { std.sys
         }
         return data
     }
-    read_wal_page(e, v.offset)?
+    let data = read_wal_page(e, v.offset)?
+    if v.crc != 0 {
+        let b = std.bytes.Bytes.from_vec(data.clone())
+        let got: u32 = std.hash.crc32(b.view_of())
+        if got != v.crc { fail Error.Corrupt }
+    }
+    data
 }
 
 priv fn verify_lane_version(mut e: Engine, v: Version) needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -1984,26 +1990,16 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     let resolved = resolve_conflicts(e, mut tx)?
     if resolved is .Conflict { return .Conflict }
     let final_crcs: Vec<u32> = []
-    if resolved is .Merged && dirty_pages.len() > 0 {
-        // Some leaf pages changed during row-level merge; restage final bytes.
-        let stage = std.bytes.Bytes.with_capacity(dirty_pages.len() * PAGE_SIZE)
+    let use_wal_pages = resolved is .Merged && dirty_pages.len() > 0
+    if use_wal_pages {
+        // Merged leaf pages changed after lane staging. Write their final bytes
+        // directly into the WAL as full page records (covered by the single WAL
+        // sync) instead of doing a serialized lane restage+fsync under the lock.
         for i in 0..dirty_pages.len() {
             match tx.dirty.get_view(dirty_pages[i]) {
-                .Some(data) => {
-                    stage.push_bytes(data.view_of())
-                    final_crcs.push(std.hash.crc32(data.view_of()))
-                },
-                .None => {},
+                .Some(data) => final_crcs.push(std.hash.crc32(data.view_of())),
+                .None => final_crcs.push(0u32),
             }
-        }
-        let restage: Option<Error> = try {
-            write_at_raw(e.lanes_raw, offsets[0], stage.view_of())?
-            sync_raw(e.lanes_raw)?
-            .None
-        } catch { err => .Some(err) }
-        match restage {
-            .Some(err) => { e.poisoned = true; fail err },
-            .None => {},
         }
     } else {
         for i in 0..dirty_pages.len() {
@@ -2012,15 +2008,31 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     }
     let txid: u64 = e.last_txid + 1
     let start: u64 = e.wal_end
-    let per_page: u64 = RECORD_HEADER_SIZE + 24
+    let per_page: u64 = if use_wal_pages { RECORD_HEADER_SIZE + PAGE_SIZE } else { RECORD_HEADER_SIZE + 24 }
     let batch = std.bytes.Bytes.with_capacity(dirty_pages.len() * per_page + RECORD_HEADER_SIZE)
-    for i in 0..dirty_pages.len() {
-        append_lane_record(mut batch, txid, dirty_pages[i], lane_id, offsets[i], final_crcs[i])
+    let used_offsets: Vec<u64> = []
+    if use_wal_pages {
+        for i in 0..dirty_pages.len() {
+            let payload_at: u64 = start + batch.len() + RECORD_HEADER_SIZE
+            used_offsets.push(payload_at)
+            match tx.dirty.get_view(dirty_pages[i]) {
+                .Some(data) => append_page_record(mut batch, txid, dirty_pages[i], data.view_of()),
+                .None => {},
+            }
+        }
+    } else {
+        for i in 0..dirty_pages.len() {
+            used_offsets.push(offsets[i])
+            append_lane_record(mut batch, txid, dirty_pages[i], lane_id, offsets[i], final_crcs[i])
+        }
     }
+    let used_lane_id: u64 = if use_wal_pages { 0u64 } else { lane_id }
     append_commit_record(mut batch, txid, new_pages)
+    // WAL bytes are written under the lock, but the durability fsync is done
+    // by Engine.commit after releasing the lock so concurrent writers' fsyncs
+    // can batch/coalesce (group-commit friendly).
     let publish: Option<Error> = try {
         write_at_raw(e.wal_raw, start, batch.view_of())?
-        sync_raw(e.wal_raw)?
         .None
     } catch { err => .Some(err) }
     match publish {
@@ -2032,7 +2044,7 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         .None => {},
     }
     let idx_res: Result<(), Error> = try {
-        idx_append_lane_tx(e, txid, dirty_pages, offsets, lane_id, final_crcs, new_pages)?
+        idx_append_lane_tx(e, txid, dirty_pages, used_offsets, used_lane_id, final_crcs, new_pages)?
         .Ok(())
     } catch { err => .Err(err) }
     match idx_res {
@@ -2043,7 +2055,7 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         },
     }
     for i in 0..dirty_pages.len() {
-        add_version(mut e.versions, dirty_pages[i], Version { txid, offset: offsets[i], lane_id, crc: final_crcs[i] })
+        add_version(mut e.versions, dirty_pages[i], Version { txid, offset: used_offsets[i], lane_id: used_lane_id, crc: final_crcs[i] })
     }
     e.sizes.push(SizeMark { txid, pages: new_pages })
     e.last_txid = txid
@@ -2161,7 +2173,6 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             offsets.push(lane_start + i * PAGE_SIZE)
         }
         shared_lock(e)?
-        defer { shared_unlock(e) }
         let slot = tx.snap_slot
         let token = tx.snap_token
         let refresh_failed: Option<Error> = try {
@@ -2172,6 +2183,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             .Some(err) => {
                 e.poisoned = true
                 let _ = snap_release(e, slot, token)
+                shared_unlock(e)
                 fail err
             },
             .None => {},
@@ -2180,19 +2192,42 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             .Some(n) => n,
             .None => if tx.max_page > e.page_count { tx.max_page } else { e.page_count },
         }
-        let outcome: CommitOutcome = try {
-            publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, crcs, new_pages)?
+        let outcome_res: Result<CommitOutcome, Error> = try {
+            .Ok(publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, crcs, new_pages)?)
         } catch { err => {
             let _ = snap_release(e, slot, token)
+            shared_unlock(e)
             fail err
         } }
+        let outcome: CommitOutcome = match outcome_res { .Ok(o) => o, .Err(err) => fail err }
         match outcome {
             .Committed { .. } => { e.lane_cursor = lane_start + page_bytes },
             .Conflict => {},
         }
         let _ = snap_release(e, slot, token)
         maybe_gc_lanes(e)
-        return outcome
+        shared_unlock(e)
+        // Durability barrier outside the publish lock: writers that appended to
+        // the WAL while this caller releases the lock can share the same disk
+        // flush in kernel/CoW group commit, and every caller still waits for
+        // its own WAL bytes to reach stable storage before returning.
+        match outcome {
+            .Committed { txid } => {
+                let synced: Option<Error> = try {
+                    sync_raw(e.wal_raw)?
+                    .None
+                } catch { err => .Some(err) }
+                match synced {
+                    .Some(err) => {
+                        e.poisoned = true
+                        fail err
+                    },
+                    .None => {},
+                }
+                return .Committed { txid }
+            },
+            .Conflict => return .Conflict,
+        }
     }
     let handle = tx.handle
     let _ = e.active.remove(handle)

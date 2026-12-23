@@ -2270,6 +2270,15 @@ test "Snapshot leaf merge commits disjoint row updates on one leaf and conflicts
         assert t_is_text(rows[0][1], "one")
         assert t_is_text(rows[1][1], "two")
         assert t_is_text(rows[2][1], "x")
+        // The merged commit wrote its final leaf as a full WAL page record;
+        // a fresh engine reopening the WAL must see both merged rows.
+        let db3 = Db.open_shared(path)?
+        defer Db.close(move db3)
+        let (_, rows3) = t_rows(db3.exec("SELECT id, v FROM lm ORDER BY id")?)?
+        assert rows3.len() == 3
+        assert t_is_text(rows3[0][1], "one")
+        assert t_is_text(rows3[1][1], "two")
+        assert t_is_text(rows3[2][1], "x")
 
         // Updating the same key concurrently must still conflict.
         let tx3 = db1.begin_tx(.Snapshot)?
