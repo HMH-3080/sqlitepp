@@ -36,6 +36,16 @@ pub shareable extern service ShmLockSys {
     fn snap_epoch_set(ptr: u64, slot: u64, epoch: u64) -> i32 = "sqlpp_shm_snap_epoch_set";
     fn snap_epoch_clear(ptr: u64, slot: u64) -> i32 = "sqlpp_shm_snap_epoch_clear";
     fn min_snap_epoch(ptr: u64) -> u64 = "sqlpp_shm_min_snap_epoch";
+    fn sync_register(ptr: u64, epoch: u64, prev_end: u64, end: u64) -> i32 = "sqlpp_shm_sync_register";
+    fn sync_seq(ptr: u64) -> u32 = "sqlpp_shm_sync_seq";
+    fn sync_status(ptr: u64, epoch: u64, end: u64) -> i32 = "sqlpp_shm_sync_status";
+    fn sync_claim(ptr: u64) -> i32 = "sqlpp_shm_sync_claim";
+    fn sync_target(ptr: u64, epoch: u64) -> u64 = "sqlpp_shm_sync_target";
+    fn sync_done(ptr: u64, epoch: u64, end: u64) -> i32 = "sqlpp_shm_sync_done";
+    fn sync_fail(ptr: u64, epoch: u64) -> i32 = "sqlpp_shm_sync_fail";
+    fn sync_complete_all(ptr: u64, epoch: u64, end: u64) -> i32 = "sqlpp_shm_sync_complete_all";
+    fn sync_wait(ptr: u64, seq: u32, ms: i32) -> i32 = "sqlpp_shm_sync_wait";
+    fn pid_alive(pid: u32) -> i32 = "sqlpp_pid_alive";
 }
 
 /// File-backed snapshot registry geometry (slots of 24 bytes: active u32,
@@ -676,13 +686,10 @@ priv fn validate_main_checksum(e: view Engine, require_wal_base: bool) needs { s
 
 /// Whether process `pid` is still alive on this host (`/proc/<pid>` on Linux).
 /// Used to discard snapshot slots left behind by crashed processes.
-priv fn pid_alive(pid: u32) -> bool needs { std.sys.Fs, ShmLockSys } {
+priv fn pid_alive(pid: u32) -> bool needs { ShmLockSys } {
     if pid == 0 { return false }
     if pid == std.os.current_pid() { return true }
-    let path: str = "/proc/${pid}"
-    try {
-        std.sys.Fs.exists(path)?
-    } catch { std.sys.IoError { .. } => false }
+    ShmLockSys.pid_alive(pid) != 0
 }
 
 /// Takes a free slot in the shared snapshot registry for `txid`, writes it
@@ -1986,6 +1993,83 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
 /// synced to this engine's lane slot. The WAL gets compact kind-3 references
 /// and the commit record only, shrinking the globally serialized critical
 /// section to metadata. Caller holds `<path>-lock` and refreshed `e`.
+/// Explicit leader/follower group commit for shared WAL durability: writers
+/// register their appended WAL end while holding the publish lock, then after
+/// unlock one elected process fsyncs the WAL for all pending writers and wakes
+/// waiters through the shm futex. Leader failure is published to waiters.
+priv fn group_sync_wal(mut e: Engine, epoch: u64, end: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if e.shm_ptr == 0 {
+        sync_raw(e.wal_raw)?
+        return
+    }
+    loop {
+        let st = ShmLockSys.sync_status(e.shm_ptr, epoch, end)
+        if st == 0 { return }
+        if st == 2 {
+            e.poisoned = true
+            fail Error.Io
+        }
+        let claimed = ShmLockSys.sync_claim(e.shm_ptr)
+        if claimed == 1 {
+            // Leader stays until all registered WAL ends for this epoch are
+            // durable (new writers may append while the fsync is in flight).
+            loop {
+                let target = ShmLockSys.sync_target(e.shm_ptr, epoch)
+                if target == 0 { return }
+                let st_target = ShmLockSys.sync_status(e.shm_ptr, epoch, target)
+                if st_target == 2 {
+                    e.poisoned = true
+                    fail Error.Io
+                }
+                if st_target != 0 {
+                    let synced: Option<Error> = try {
+                        sync_raw(e.wal_raw)?
+                        .None
+                    } catch { err => .Some(err) }
+                    match synced {
+                        .Some(err) => {
+                            let _ = ShmLockSys.sync_fail(e.shm_ptr, epoch)
+                            e.poisoned = true
+                            fail err
+                        },
+                        .None => {},
+                    }
+                }
+                let finished = ShmLockSys.sync_done(e.shm_ptr, epoch, target)
+                if finished == 1 { return }
+            }
+        } else {
+            let seq = ShmLockSys.sync_seq(e.shm_ptr)
+            let st2 = ShmLockSys.sync_status(e.shm_ptr, epoch, end)
+            if st2 == 0 { return }
+            if st2 == 2 {
+                e.poisoned = true
+                fail Error.Io
+            }
+            let _ = ShmLockSys.sync_wait(e.shm_ptr, seq, 10)
+        }
+    }
+}
+
+/// Called under the shared publish lock immediately before a checkpoint
+/// rewrites/resets the WAL: flush any pending WAL end so no commit is left
+/// waiting on an old WAL inode after the swap.
+priv fn flush_pending_wal_sync(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if !e.shared || e.shm_ptr == 0 { return }
+    let synced: Option<Error> = try {
+        sync_raw(e.wal_raw)?
+        .None
+    } catch { err => .Some(err) }
+    match synced {
+        .Some(err) => {
+            e.poisoned = true
+            fail err
+        },
+        .None => {},
+    }
+    let _ = ShmLockSys.sync_complete_all(e.shm_ptr, e.epoch, e.wal_end)
+}
+
 priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64, force_wal_pages: bool) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
     if resolved is .Conflict { return .Conflict }
@@ -2197,6 +2281,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             .None => if tx.max_page > e.page_count { tx.max_page } else { e.page_count },
         }
         let force_wal_pages = e.epoch != epoch_before
+        let prev_end = e.wal_end
         let outcome_res: Result<CommitOutcome, Error> = try {
             .Ok(publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, crcs, new_pages, force_wal_pages)?)
         } catch { err => {
@@ -2205,25 +2290,29 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             fail err
         } }
         let outcome: CommitOutcome = match outcome_res { .Ok(o) => o, .Err(err) => fail err }
+        let commit_epoch = e.epoch
+        let commit_end = e.wal_end
+        if outcome is .Committed { let _ = ShmLockSys.sync_register(e.shm_ptr, commit_epoch, prev_end, commit_end) }
         let _ = snap_release(e, slot, token)
         maybe_gc_lanes(e)
         shared_unlock(e)
-        // Durability barrier outside the publish lock: writers that appended to
-        // the WAL while this caller releases the lock can share the same disk
-        // flush in kernel/CoW group commit, and every caller still waits for
-        // its own WAL bytes to reach stable storage before returning.
+        // Explicit leader/follower group commit outside the publish lock.
         match outcome {
             .Committed { txid } => {
-                let synced: Option<Error> = try {
-                    sync_raw(e.wal_raw)?
-                    .None
-                } catch { err => .Some(err) }
-                match synced {
-                    .Some(err) => {
-                        e.poisoned = true
-                        fail err
-                    },
-                    .None => {},
+                if e.shm_ptr != 0 {
+                    group_sync_wal(mut e, commit_epoch, commit_end)?
+                } else {
+                    let synced: Option<Error> = try {
+                        sync_raw(e.wal_raw)?
+                        .None
+                    } catch { err => .Some(err) }
+                    match synced {
+                        .Some(err) => {
+                            e.poisoned = true
+                            fail err
+                        },
+                        .None => {},
+                    }
                 }
                 return .Committed { txid }
             },
@@ -2306,6 +2395,7 @@ priv fn reset_all_lanes(e: view Engine) needs { std.sys.Fs, ShmLockSys } fails {
 /// Materializes the latest committed state into the main file and resets the
 /// WAL. Caller has already verified that no snapshot needs the current WAL.
 priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    flush_pending_wal_sync(mut e)?
     let target: u64 = e.last_txid
     let target_pages: u64 = e.page_count
     for page in 0..target_pages {
@@ -2364,6 +2454,7 @@ priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs
 /// from older epochs finish (then `try_gc_lanes` truncates them). Caller holds
 /// the shared lock and refreshed `e`.
 priv fn checkpoint_incremental_locked(mut e: Engine, horizon: u64) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    flush_pending_wal_sync(mut e)?
     let horizon_pages = pages_at(e, horizon)
     let page: u64 = 0
     while page < horizon_pages {

@@ -7,6 +7,9 @@
 #include <time.h>
 #include <linux/futex.h>
 #include <sys/syscall.h>
+#include <stdio.h>
+#include <string.h>
+#include <fcntl.h>
 typedef struct {
     uint64_t magic;
     uint32_t locked;
@@ -16,6 +19,14 @@ typedef struct {
     uint64_t epoch;
     uint64_t gc_limit;
     uint64_t snap_epochs[64];
+    /* Explicit cross-process WAL group commit state. */
+    uint64_t sync_epoch;
+    uint64_t sync_pending_end;
+    uint64_t sync_synced_end;
+    uint32_t sync_leader;
+    uint32_t sync_seq;
+    uint32_t sync_failed;
+    uint32_t sync_pad;
 } SqlppShmLock;
 #define SQLPP_SHM_MAGIC 0x32504c505053484dULL
 #define SQLPP_SHM_LEN 4096ULL
@@ -79,8 +90,28 @@ static inline void cpu_relax(void) {
     __sync_synchronize();
 #endif
 }
+static int sqlpp_pid_dead(uint32_t pid) {
+    if (pid == 0) return 1;
+    if (kill((pid_t)pid, 0) != 0) return errno == ESRCH;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%u/stat", (unsigned)pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return errno == ENOENT;
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char *rp = strrchr(buf, ')');
+    if (rp == NULL || rp + 2 >= buf + n) return 0;
+    char state = rp[2];
+    return state == 'Z' || state == 'X' || state == 'x';
+}
+int32_t sqlpp_pid_alive(uint32_t pid) { return sqlpp_pid_dead(pid) ? 0 : 1; }
+
 static inline int32_t futex_wait_ms(uint32_t *p, uint32_t val, int ms) { struct timespec ts; ts.tv_sec = ms/1000; ts.tv_nsec = (long)(ms%1000)*1000000L; return (int32_t)syscall(SYS_futex, p, FUTEX_WAIT, val, &ts, NULL, 0); }
 static inline void futex_wake_one(uint32_t *p) { syscall(SYS_futex, p, FUTEX_WAKE, 1, NULL, NULL, 0); }
+static inline void futex_wake_all(uint32_t *p) { syscall(SYS_futex, p, FUTEX_WAKE, 0x7fffffff, NULL, NULL, 0); }
 static int32_t try_lock(SqlppShmLock *s, uint32_t pid) { uint32_t expected=0; if (__atomic_compare_exchange_n(&s->locked, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { __atomic_store_n(&s->owner, pid, __ATOMIC_RELEASE); return 1; } return 0; }
 int32_t sqlpp_shm_lock(uint64_t ptr) {
     if (ptr == 0) return -1;
@@ -97,7 +128,7 @@ int32_t sqlpp_shm_lock(uint64_t ptr) {
         if (rc == -1 && errno == ETIMEDOUT) {
             uint32_t owner = __atomic_load_n(&s->owner, __ATOMIC_ACQUIRE);
             int dead = 0;
-            if (owner != 0 && owner != pid) { if (kill((pid_t)owner, 0) != 0 && errno == ESRCH) dead = 1; }
+            if (owner != 0 && owner != pid) { if (sqlpp_pid_dead(owner)) dead = 1; }
             else if (owner == 0) { stalled++; if (stalled > 1) dead = 1; }
             else stalled = 0;
             if (dead) {
@@ -118,4 +149,119 @@ int32_t sqlpp_shm_unlock(uint64_t ptr) {
     __atomic_store_n(&s->locked, 0u, __ATOMIC_RELEASE);
     futex_wake_one(&s->locked);
     return 0;
+}
+
+static uint64_t sync_max_u64(uint64_t *p, uint64_t v) {
+    uint64_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (cur >= v) return cur;
+        if (__atomic_compare_exchange_n(p, &cur, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return v;
+    }
+}
+int32_t sqlpp_shm_sync_register(uint64_t ptr, uint64_t epoch, uint64_t prev_end, uint64_t end) {
+    if (ptr == 0) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    uint64_t cur = __atomic_load_n(&s->sync_epoch, __ATOMIC_ACQUIRE);
+    if (cur != epoch) {
+        __atomic_store_n(&s->sync_pending_end, end, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->sync_synced_end, prev_end, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->sync_failed, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->sync_leader, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->sync_epoch, epoch, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&s->sync_seq, 1u, __ATOMIC_RELEASE);
+        futex_wake_all(&s->sync_seq);
+    } else {
+        sync_max_u64(&s->sync_pending_end, end);
+    }
+    return 0;
+}
+uint64_t sqlpp_shm_sync_seq(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->sync_seq, __ATOMIC_ACQUIRE);
+}
+int32_t sqlpp_shm_sync_status(uint64_t ptr, uint64_t epoch, uint64_t end) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    if (__atomic_load_n(&s->sync_epoch, __ATOMIC_ACQUIRE) != epoch) return 0;
+    if (__atomic_load_n(&s->sync_failed, __ATOMIC_ACQUIRE) != 0) return 2;
+    if (__atomic_load_n(&s->sync_synced_end, __ATOMIC_ACQUIRE) >= end) return 0;
+    return 1;
+}
+int32_t sqlpp_shm_sync_claim(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    uint32_t pid = (uint32_t)getpid();
+    for (;;) {
+        uint32_t old = __atomic_load_n(&s->sync_leader, __ATOMIC_ACQUIRE);
+        if (old == 0u) {
+            uint32_t exp = 0u;
+            if (__atomic_compare_exchange_n(&s->sync_leader, &exp, pid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+            continue;
+        }
+        if (old == pid) return 0;
+        if (sqlpp_pid_dead(old)) {
+            uint32_t exp = old;
+            if (__atomic_compare_exchange_n(&s->sync_leader, &exp, pid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+            continue;
+        }
+        return 0;
+    }
+}
+uint64_t sqlpp_shm_sync_target(uint64_t ptr, uint64_t epoch) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    if (__atomic_load_n(&s->sync_epoch, __ATOMIC_ACQUIRE) != epoch) return 0;
+    return __atomic_load_n(&s->sync_pending_end, __ATOMIC_ACQUIRE);
+}
+int32_t sqlpp_shm_sync_done(uint64_t ptr, uint64_t epoch, uint64_t end) {
+    if (ptr == 0) return 1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    if (__atomic_load_n(&s->sync_epoch, __ATOMIC_ACQUIRE) != epoch) return 1;
+    sync_max_u64(&s->sync_synced_end, end);
+    uint64_t pend = __atomic_load_n(&s->sync_pending_end, __ATOMIC_ACQUIRE);
+    uint64_t done = __atomic_load_n(&s->sync_synced_end, __ATOMIC_ACQUIRE);
+    if (pend <= done) {
+        uint32_t pid = (uint32_t)getpid();
+        uint32_t exp = pid;
+        __atomic_compare_exchange_n(&s->sync_leader, &exp, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s->sync_seq, 1u, __ATOMIC_RELEASE);
+        futex_wake_all(&s->sync_seq);
+        return 1;
+    }
+    __atomic_add_fetch(&s->sync_seq, 1u, __ATOMIC_RELEASE);
+    futex_wake_all(&s->sync_seq);
+    return 0;
+}
+int32_t sqlpp_shm_sync_fail(uint64_t ptr, uint64_t epoch) {
+    if (ptr == 0) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    if (__atomic_load_n(&s->sync_epoch, __ATOMIC_ACQUIRE) == epoch) {
+        __atomic_store_n(&s->sync_failed, 1u, __ATOMIC_RELEASE);
+        uint32_t pid = (uint32_t)getpid();
+        uint32_t exp = pid;
+        __atomic_compare_exchange_n(&s->sync_leader, &exp, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s->sync_seq, 1u, __ATOMIC_RELEASE);
+        futex_wake_all(&s->sync_seq);
+    }
+    return 0;
+}
+int32_t sqlpp_shm_sync_complete_all(uint64_t ptr, uint64_t epoch, uint64_t end) {
+    if (ptr == 0) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    if (__atomic_load_n(&s->sync_epoch, __ATOMIC_ACQUIRE) == epoch) {
+        sync_max_u64(&s->sync_pending_end, end);
+        sync_max_u64(&s->sync_synced_end, end);
+        __atomic_store_n(&s->sync_failed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->sync_leader, 0u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&s->sync_seq, 1u, __ATOMIC_RELEASE);
+        futex_wake_all(&s->sync_seq);
+    }
+    return 0;
+}
+int32_t sqlpp_shm_sync_wait(uint64_t ptr, uint32_t seq, int ms) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    int32_t rc = futex_wait_ms(&s->sync_seq, seq, ms);
+    if (rc == -1 && (errno == ETIMEDOUT || errno == EAGAIN)) return 0;
+    return rc == 0 ? 0 : -1;
 }

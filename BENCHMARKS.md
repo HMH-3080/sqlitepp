@@ -538,6 +538,32 @@ leads `disjoint`/`ranges` by ~5–6%.
 - Not measured: RSS/memory, WAL/main-file size, disk I/O bytes, concurrent
   reads, SQL feature coverage, crash safety during benchmark.
 
+### M5d: explicit WAL group commit + kill/respawn soak
+
+Shared commits now use explicit cross-process leader/follower WAL group commit
+(one elected writer fsyncs the WAL for all writers that registered pending WAL
+ends; followers wait through the shm futex; checkpoints flush pending WAL sync
+before rotating). `examples/soak_test.py` exercises concurrent explicit
+transactions with periodic checkpoints and SIGKILL/respawn while verifying
+`COUNT(*)`, exact balance sum and non-negative balances on reopen.
+
+tmfs (`/tmp`), 8 workers × 5 s, 32 accounts, kill every 0.4 s, checkpoint every
+0.1 s, lane quota 256 KiB:
+
+```text
+soak ok: workers=8 seconds=5.0 committed=26139 conflicts=8544 kills=12 checkpoints_done=50 checkpoints_busy=0 rows=32 sum=32000 min=884
+```
+
+Real disk (host btrfs, space-constrained), 4 workers × 3 s, 16 accounts, kill
+every 0.5 s:
+
+```text
+soak ok: workers=4 seconds=3.0 committed=87 conflicts=18 kills=5 checkpoints_done=28 checkpoints_busy=0 rows=16 sum=16000 min=993
+```
+
+Cross-process short benchmark after group commit (16 workers × 500 tx, tmpfs):
+38,527 / 44,147 / 31,632 tx/s disjoint/ranges/hot, 0 conflicts.
+
 ### Differential and portability checks
 
 `examples/differential_test.py` generates random data/WHERE expressions (including

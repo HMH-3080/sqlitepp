@@ -134,6 +134,17 @@ python3 examples/differential_test.py --seed 42 --sqlpp /tmp/sqlpp
 
 Random deterministic rows/WHERE expressions (including scalar arithmetic/function/CASE predicates and GROUP BY/HAVING/ORDER expressions) plus CTE, set operations, views, correlated scalar subqueries, DEFAULT and UPSERT statements compared against SQLite3 (seeds 1/7/42/99 matched 61 statements; intentional AVG integer-division difference documented).
 
+## 8b) Multi-process durability soak (kill/respawn workers)
+
+```sh
+SQLPP_LIBRARY=/tmp/libsqlpp.so python3 examples/soak_test.py --workers 8 --seconds 5 --accounts 32 --kill-every 0.4
+```
+
+Spawns shared-connection workers doing explicit atomic balance transfers with
+conflict retries, checkpoints concurrently from the parent, SIGKILLs/respawns
+random workers, then reopens and verifies exact balance sum and row count.
+For a real-disk run set `TMPDIR=/path/with/space` before the command.
+
 ## 9) C API examples
 
 ```sh

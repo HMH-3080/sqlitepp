@@ -164,7 +164,7 @@ node --test node/test/sqlpp.test.mjs
 - Main-file checksum sidecar (`-sum`, per-page CRC), poisoned-handle state on IO failures, directory fsync on open.
 - Online/incremental checkpoint at the oldest active snapshot horizon, compact WAL tail + consolidated lane file, snapshot-epoch lane GC, lane quota with automatic checkpoint (default 64 MiB).
 - Per-writer append-only lane files (`-lane-<id>`) with CRC-32 page payloads verified on open/recovery/runtime reads; process-shared hybrid spin/futex lock (`-shm`) with flock fallback on virtual FS; file-backed `-meta` epoch state fallback for SimFs tests.
-- Group-commit-friendly durability: WAL fsync outside the publish lock; merged-leaf commits write final pages as full WAL page records instead of a latency lane restage.
+- **Explicit cross-process leader/follower WAL group commit**: writers register WAL ends under the publish lock; one elected process fsyncs for all pending writers and wakes followers via a shm futex; sync failures poison callers; checkpoints flush pending WAL durability before rotating the WAL inode. Dead-owner recovery treats zombie PIDs as dead (`/proc/<pid>/stat` state `Z`), and merged-leaf commits write final pages as full WAL page records.
 
 ### SQL layer
 - B+tree tables keyed by hidden rowid / `INTEGER PRIMARY KEY`; per-table/per-index `TMET` root metadata pages; overflow chains; leaf merges; freelist reuse; `VACUUM`.
@@ -181,7 +181,7 @@ node --test node/test/sqlpp.test.mjs
 - **Node** N-API addon + synchronous wrapper (`node/sqlpp.js`): `connect`, prepared statements, transactions, backup/checkpoint, error classes.
 - **Go** cgo package (`go/sqlpp`): `Open/Run/Query/Prepare`, transactions, materialized `Rows`/`Scan`, typed errors.
 - Interactive CLI/REPL with `.tables`, `.schema`, `.dump`, `.backup`, `.restore`, `.checkpoint`.
-- Benchmark harnesses + differential SQL test + web samples with k6.
+- Benchmark harnesses + differential SQL test + web samples with k6 + multi-process kill/respawn soak harness (`examples/soak_test.py`).
 
 <details>
 <summary><b>Detailed limits & roadmap gaps</b></summary>
