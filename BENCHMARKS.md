@@ -557,6 +557,14 @@ warmup/affinity/multiple repeats).
 | 8 workers × 150 tx (1,200/phase) | disjoint | 453 | 229 | 1.98× | 0 / 4,325,250 |
 | 8 workers × 150 tx | ranges | 405 | 233 | 1.74× | 0 / 3,876,935 |
 | 8 workers × 150 tx | hot | 472 | 253 | 1.87× | 0 / 3,822,601 |
+| 8 writers × 300 tx (2,400 concurrent requests/phase) | disjoint | 460 | 227 | 2.03× | 0 / 8,240,999 |
+| 8 writers × 300 tx | ranges | 410 | 227 | 1.81× | 0 / 8,088,225 |
+| 8 writers × 300 tx | hot | 475 | 240 | 1.98× | 0 / 8,178,262 |
+
+Realistic RMW app (`8 writers × 100 tx`, 1,000 µs think held inside the
+transaction, 16 shared accounts): Sqlite++ **442 tx/s** vs SQLite3
+`BEGIN IMMEDIATE` **172 tx/s** (**2.57×**), avg latency 17.53 ms vs 26.63 ms
+(1.52×), max latency **62.2 ms** vs **4.138 s**, 0 conflicts/retries.
 
 Realistic RMW app (`compare_real_app.py`, 4 workers × 100 tx, 2,000 µs think
 held inside the transaction): Sqlite++ **230 tx/s** vs SQLite3 `BEGIN
