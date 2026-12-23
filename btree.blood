@@ -1,0 +1,400 @@
+/// Ordered B+tree index over the Sqlite++ page engine.
+///
+/// Leaf pages (`NODE_LEAF`) store sorted entries: `u64 key`, `u32 value_len`,
+/// value bytes, starting at offset 16 after a 16-byte header (`type`, `u16
+/// count` at offset 2, reserved at 8). Internal pages (`NODE_INTERNAL`) store
+/// up to `MAX_INTERNAL_KEYS` separators as fixed 16-byte entries at offset 16:
+/// `(u64 sep, u64 left_child)`, plus the rightmost child at offset 8. Invariant:
+/// keys in `left_child` are `< sep`, and the next child's keys are `>= sep`.
+///
+/// Mutations rebuild the touched page bytes. A page that outgrows 4096 bytes
+/// splits into two pages and returns `SplitInfo { sep, right }` to its parent;
+/// the root may be replaced by a new internal page. Insertions only add keys;
+/// SQL UPDATE/DELETE rewrite leaf entries in place through the exposed leaf
+/// helpers without rebalancing empty leaves yet.
+namespace sqlpp
+
+pub const NODE_LEAF: u8 = 1
+pub const NODE_INTERNAL: u8 = 2
+pub const NODE_HEADER: u64 = 16
+/// Prototype fanout: a valid B+tree order with 17 children per internal page.
+pub const MAX_INTERNAL_KEYS: u64 = 16
+
+pub struct LeafEntry {
+    pub key: u64
+    pub value: Vec<u8>
+}
+
+@derive(Copy)
+priv struct SplitInfo {
+    sep: u64
+    right: u64
+}
+
+@derive(Copy)
+priv struct InternalEntry {
+    sep: u64
+    child: u64
+}
+
+struct InternalNode {
+    entries: Vec<InternalEntry>
+    rightmost: u64
+}
+
+/// Maps a signed SQLite-style rowid to an unsigned key whose unsigned order
+/// equals the signed order (flips the sign bit).
+pub fn btree_key_of_rowid(n: i64) -> u64 {
+    n.to_u64() ^ 0x8000_0000_0000_0000
+}
+
+pub fn btree_rowid_of_key(k: u64) -> i64 {
+    (k ^ 0x8000_0000_0000_0000).to_i64()
+}
+
+pub fn btree_page_kind(p: std.bytes.Bytes) -> u8 {
+    p.byte(0)
+}
+
+pub fn btree_empty_leaf() -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    p.set(0, NODE_LEAF)
+    p
+}
+
+fn leaf_size(entries: Vec<LeafEntry>) -> u64 {
+    let total: u64 = NODE_HEADER
+    for e in entries {
+        total += 12 + e.value.len()
+    }
+    total
+}
+
+/// Encodes sorted leaf entries into a fresh page; fails `Error.Sql` on overflow.
+pub fn btree_encode_leaf(entries: Vec<LeafEntry>) -> std.bytes.Bytes fails { Error } {
+    if leaf_size(entries) > PAGE_SIZE { fail Error.Sql { msg: "btree leaf page is full" } }
+    let p = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    p.set(0, NODE_LEAF)
+    p.put_u16_le(2, entries.len().to_u16())
+    let at: u64 = NODE_HEADER
+    for e in entries {
+        let need = at + 12 + e.value.len()
+        p.put_u64_le(at, e.key)
+        p.put_u32_le(at + 8, e.value.len().to_u32())
+        let i: u64 = 0
+        while i < e.value.len() {
+            p.set(at + 12 + i, e.value[i])
+            i += 1
+        }
+        at = need
+    }
+    p
+}
+
+pub fn btree_decode_leaf(p: std.bytes.Bytes) -> Vec<LeafEntry> fails { Error } {
+    if btree_page_kind(p) != NODE_LEAF { fail Error.Corrupt }
+    let count = b_u16(p, 2).to_u64()
+    let out: Vec<LeafEntry> = []
+    let at: u64 = NODE_HEADER
+    let i: u64 = 0
+    while i < count {
+        if at + 12 > PAGE_SIZE { fail Error.Corrupt }
+        let key = b_u64(p, at)
+        let len = b_u32(p, at + 8).to_u64()
+        if at + 12 + len > PAGE_SIZE { fail Error.Corrupt }
+        let value: Vec<u8> = []
+        let j: u64 = 0
+        while j < len {
+            value.push(p.byte(at + 12 + j))
+            j += 1
+        }
+        out.push(LeafEntry { key, value })
+        at += 12 + len
+        i += 1
+    }
+    out
+}
+
+priv fn encode_internal(entries: Vec<InternalEntry>, rightmost: u64) -> std.bytes.Bytes fails { Error } {
+    if entries.len() > MAX_INTERNAL_KEYS { fail Error.Sql { msg: "btree internal page is full" } }
+    let p = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    p.set(0, NODE_INTERNAL)
+    p.put_u16_le(2, entries.len().to_u16())
+    p.put_u64_le(8, rightmost)
+    let i: u64 = 0
+    while i < entries.len() {
+        let at = NODE_HEADER + i * 16
+        p.put_u64_le(at, entries[i].sep)
+        p.put_u64_le(at + 8, entries[i].child)
+        i += 1
+    }
+    p
+}
+
+priv fn decode_internal(p: std.bytes.Bytes) -> InternalNode fails { Error } {
+    if btree_page_kind(p) != NODE_INTERNAL { fail Error.Corrupt }
+    let count = b_u16(p, 2).to_u64()
+    if count > MAX_INTERNAL_KEYS { fail Error.Corrupt }
+    let entries: Vec<InternalEntry> = []
+    let i: u64 = 0
+    while i < count {
+        let at = NODE_HEADER + i * 16
+        entries.push(InternalEntry { sep: b_u64(p, at), child: b_u64(p, at + 8) })
+        i += 1
+    }
+    InternalNode { entries, rightmost: b_u64(p, 8) }
+}
+
+/// Ordered page ids of an internal node (all entries' left children, then the
+/// rightmost child). Fails `.Corrupt` on a leaf page.
+pub fn btree_children(p: std.bytes.Bytes) -> Vec<u64> fails { Error } {
+    let node = decode_internal(p)?
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < node.entries.len() {
+        out.push(node.entries[i].child)
+        i += 1
+    }
+    out.push(node.rightmost)
+    out
+}
+
+priv fn child_for(node: InternalNode, key: u64) -> u64 {
+    let i: u64 = 0
+    while i < node.entries.len() {
+        if key < node.entries[i].sep { return node.entries[i].child }
+        i += 1
+    }
+    node.rightmost
+}
+
+/// Next page id in the transaction, reserving page 1 first when page 0 is the
+/// catalog of a fresh database.
+priv fn alloc_btree_page(e: view Engine, tx: WriteTx) -> u64 {
+    let np = WriteTx.next_page(tx, e)
+    if np == 0 { 1 } else { np }
+}
+
+/// Inserts `key -> value` into the tree rooted at `root` and answers the
+/// (possibly new) root page id. Fails `Error.Sql` on a duplicate key or a value
+/// too large for a leaf page.
+pub fn btree_insert(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let split = insert_rec(e, mut tx, root, key, value)?
+    match split {
+        .None => root,
+        .Some(sp) => {
+            let new_root = alloc_btree_page(e, tx)
+            let entries: Vec<InternalEntry> = [InternalEntry { sep: sp.sep, child: root }]
+            let page = encode_internal(entries, sp.right)?
+            tx.write(new_root, page.view_of())?
+            new_root
+        },
+    }
+}
+
+priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, value: [u8]) -> Option<SplitInfo> needs { std.sys.Fs } fails { Error } {
+    let pv = tx.read(e, page_id)?
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kind = btree_page_kind(page)
+    if kind == NODE_LEAF {
+        let entries = btree_decode_leaf(page)?
+        let pos: u64 = entries.len()
+        let i: u64 = 0
+        while i < entries.len() {
+            if entries[i].key == key { fail Error.Sql { msg: "duplicate key in index" } }
+            if entries[i].key > key {
+                pos = i
+                break
+            }
+            i += 1
+        }
+        let copy: Vec<u8> = []
+        copy.push_bytes(value)
+        let merged: Vec<LeafEntry> = []
+        let idx: u64 = 0
+        let placed = false
+        for ent in move entries {
+            if !placed && idx == pos {
+                merged.push(LeafEntry { key, value: copy.clone() })
+                placed = true
+            }
+            merged.push(ent)
+            idx += 1
+        }
+        if !placed {
+            merged.push(LeafEntry { key, value: copy })
+        }
+        if leaf_size(merged) <= PAGE_SIZE {
+            let out = btree_encode_leaf(merged)?
+            tx.write(page_id, out.view_of())?
+            return .None
+        }
+        // Split: left leaf keeps the same page id, right gets a fresh page.
+        let mid = merged.len() / 2
+        let left: Vec<LeafEntry> = []
+        let right: Vec<LeafEntry> = []
+        let k: u64 = 0
+        for ent in move merged {
+            if k < mid { left.push(ent) } else { right.push(ent) }
+            k += 1
+        }
+        if leaf_size(left) > PAGE_SIZE || leaf_size(right) > PAGE_SIZE {
+            fail Error.Sql { msg: "row too large for a page" }
+        }
+        let sep = right[0].key
+        let right_id = alloc_btree_page(e, tx)
+        let right_page = btree_encode_leaf(right)?
+        tx.write(right_id, right_page.view_of())?
+        let left_page = btree_encode_leaf(left)?
+        tx.write(page_id, left_page.view_of())?
+        return .Some(SplitInfo { sep, right: right_id })
+    }
+    if kind == NODE_INTERNAL {
+        let node = decode_internal(page)?
+        let child_id = child_for(node, key)
+        let child_split = insert_rec(e, mut tx, child_id, key, value)?
+        match child_split {
+            .None => return .None,
+            .Some(sp) => {
+                let at: u64 = node.entries.len()
+                let i: u64 = 0
+                while i < node.entries.len() {
+                    if node.entries[i].child == child_id {
+                        at = i
+                        break
+                    }
+                    i += 1
+                }
+                let new_entries: Vec<InternalEntry> = []
+                let j: u64 = 0
+                while j < node.entries.len() {
+                    if j == at && at < node.entries.len() {
+                        new_entries.push(InternalEntry { sep: sp.sep, child: child_id })
+                        new_entries.push(InternalEntry { sep: node.entries[j].sep, child: sp.right })
+                    } else {
+                        new_entries.push(node.entries[j])
+                    }
+                    j += 1
+                }
+                let new_rightmost: u64 = if at == node.entries.len() {
+                    new_entries.push(InternalEntry { sep: sp.sep, child: child_id })
+                    sp.right
+                } else {
+                    node.rightmost
+                }
+                if new_entries.len() <= MAX_INTERNAL_KEYS {
+                    let out = encode_internal(new_entries, new_rightmost)?
+                    tx.write(page_id, out.view_of())?
+                    return .None
+                }
+                let n = new_entries.len()
+                let m = n / 2
+                let promoted = new_entries[m].sep
+                let left_entries: Vec<InternalEntry> = []
+                let left_right: u64 = new_entries[m].child
+                let right_entries: Vec<InternalEntry> = []
+                let q: u64 = 0
+                while q < n {
+                    if q < m {
+                        left_entries.push(new_entries[q])
+                    } else if q > m {
+                        right_entries.push(new_entries[q])
+                    }
+                    q += 1
+                }
+                let right_id = alloc_btree_page(e, tx)
+                let right_page = encode_internal(right_entries, new_rightmost)?
+                tx.write(right_id, right_page.view_of())?
+                let left_page = encode_internal(left_entries, left_right)?
+                tx.write(page_id, left_page.view_of())?
+                return .Some(SplitInfo { sep: promoted, right: right_id })
+            },
+        }
+    }
+    fail Error.Corrupt
+}
+
+/// Point lookup: the value for `key`, or `.None`.
+pub fn btree_get(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let cur: u64 = root
+    let done = false
+    let found: Option<Vec<u8>> = .None
+    while !done {
+        let pv = tx.read(e, cur)?
+        let page = std.bytes.Bytes.from_vec(move pv)
+        let kind = btree_page_kind(page)
+        if kind == NODE_LEAF {
+            let entries = btree_decode_leaf(page)?
+            let i: u64 = 0
+            while i < entries.len() {
+                if entries[i].key == key {
+                    found = .Some(entries[i].value.clone())
+                    break
+                }
+                if entries[i].key > key { break }
+                i += 1
+            }
+            done = true
+        } else if kind == NODE_INTERNAL {
+            let node = decode_internal(page)?
+            cur = child_for(node, key)
+        } else {
+            fail Error.Corrupt
+        }
+    }
+    found
+}
+
+/// Collects every leaf entry in ascending key order.
+pub fn btree_collect(e: view Engine, mut tx: WriteTx, root: u64) -> Vec<LeafEntry> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<LeafEntry> = []
+    collect_rec(e, mut tx, root, mut out)?
+    out
+}
+
+priv fn collect_rec(e: view Engine, mut tx: WriteTx, page_id: u64, mut out: Vec<LeafEntry>) -> () needs { std.sys.Fs } fails { Error } {
+    let pv = tx.read(e, page_id)?
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kind = btree_page_kind(page)
+    if kind == NODE_LEAF {
+        let entries = btree_decode_leaf(page)?
+        for ent in move entries {
+            out.push(ent)
+        }
+        return
+    }
+    if kind != NODE_INTERNAL { fail Error.Corrupt }
+    let kids = btree_children(page)?
+    let i: u64 = 0
+    while i < kids.len() {
+        collect_rec(e, mut tx, kids[i], mut out)?
+        i += 1
+    }
+}
+
+/// The highest key in the tree, or `.None` when every leaf is empty.
+pub fn btree_max_key(e: view Engine, mut tx: WriteTx, root: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    max_rec(e, mut tx, root)?
+}
+
+priv fn max_rec(e: view Engine, mut tx: WriteTx, page_id: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let pv = tx.read(e, page_id)?
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kind = btree_page_kind(page)
+    if kind == NODE_LEAF {
+        let entries = btree_decode_leaf(page)?
+        if entries.len() == 0 { return .None }
+        return .Some(entries[entries.len() - 1].key)
+    }
+    if kind != NODE_INTERNAL { fail Error.Corrupt }
+    let kids = btree_children(page)?
+    let i: u64 = kids.len()
+    while i > 0 {
+        i -= 1
+        match max_rec(e, mut tx, kids[i])? {
+            .Some(k) => return .Some(k),
+            .None => {},
+        }
+    }
+    .None
+}
