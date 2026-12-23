@@ -1,0 +1,224 @@
+/// Cross-process coordination tests: two shared engines (separate descriptors,
+/// flock locks, WAL and snapshot registry) behave like two processes.
+namespace sqlpp
+
+test "shared engines: disjoint page commits refresh each other" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        defer Engine.close(move e1)
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+
+        let seed = t_page(1)
+        let p2 = t_page(22)
+        let p3 = t_page(33)
+        let t0 = e1.begin_write(.Snapshot)?
+        t0.write(1, seed.view_of())?
+        match e1.commit(move t0)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+
+        let a = e1.begin_write(.Snapshot)?
+        let b = e2.begin_write(.Snapshot)?
+        assert e1.latest_txid() == 1
+        assert e2.latest_txid() == 1
+        a.write(2, p2.view_of())?
+        b.write(3, p3.view_of())?
+        match e1.commit(move a)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        match e2.commit(move b)? {
+            .Committed { txid } => assert txid == 3,
+            .Conflict => assert false,
+        }
+        assert e2.latest_txid() == 3
+        let r = e2.begin_read()?
+        let got2 = r.read(e2, 2)?
+        let got3 = r.read(e2, 3)?
+        assert got2 == p2
+        assert got3 == p3
+        e2.end_read(move r)
+
+        let r1 = e1.begin_read()?
+        let got3b = r1.read(e1, 3)?
+        assert got3b == p3
+        e1.end_read(move r1)
+    }
+}
+
+test "shared engines: same-page commit conflicts after refreshing the WAL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        defer Engine.close(move e1)
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+
+        let p_a = t_page(1)
+        let p_b = t_page(2)
+        let p_c = t_page(3)
+        let t0 = e1.begin_write(.Snapshot)?
+        t0.write(1, p_a.view_of())?
+        match e1.commit(move t0)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+
+        let a = e1.begin_write(.Snapshot)?
+        let b = e2.begin_write(.Snapshot)?
+        a.write(1, p_b.view_of())?
+        b.write(1, p_c.view_of())?
+        match e1.commit(move a)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        match e2.commit(move b)? {
+            .Committed { .. } => assert false,
+            .Conflict => {},
+        }
+        // The conflict refresh caught e2's index up to txid 2 and published nothing.
+        assert e2.latest_txid() == 2
+        let r0 = e2.begin_read()?
+        let kept = r0.read(e2, 1)?
+        assert kept == p_b
+        e2.end_read(move r0)
+
+        let b2 = e2.begin_write(.Snapshot)?
+        b2.write(1, p_c.view_of())?
+        match e2.commit(move b2)? {
+            .Committed { txid } => assert txid == 3,
+            .Conflict => assert false,
+        }
+        let r1 = e1.begin_read()?
+        let retried = r1.read(e1, 1)?
+        assert retried == p_c
+        e1.end_read(move r1)
+    }
+}
+
+test "shared engines: snapshots and conservative checkpoint coordination" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        defer Engine.close(move e1)
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+
+        let p_a = t_page(10)
+        let p_b = t_page(20)
+        let p_2 = t_page(30)
+        let t0 = e1.begin_write(.Snapshot)?
+        t0.write(1, p_a.view_of())?
+        match e1.commit(move t0)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+
+        let old_reader = e1.begin_read()?
+        let w = e2.begin_write(.Snapshot)?
+        w.write(1, p_b.view_of())?
+        match e2.commit(move w)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        // e1's old snapshot still reads the pre-commit page from the WAL.
+        let old_view = old_reader.read(e1, 1)?
+        assert old_view == p_a
+
+        match e2.checkpoint()? {
+            .Busy => {},
+            .Done { .. } => assert false,
+        }
+        e1.end_read(move old_reader)
+
+        let fresh = e1.begin_read()?
+        let fresh_view = fresh.read(e1, 1)?
+        assert fresh_view == p_b
+        // Shared-mode checkpoint waits for ANY active transaction, even at latest.
+        match e2.checkpoint()? {
+            .Busy => {},
+            .Done { .. } => assert false,
+        }
+        e1.end_read(move fresh)
+
+        match e2.checkpoint()? {
+            .Done { txid, pages } => {
+                assert txid == 2
+                assert pages == 2
+            },
+            .Busy => assert false,
+        }
+
+        // e1 has a stale index (old salt): its next transaction rebuilds from
+        // the new WAL header and the checkpointed main file.
+        let r = e1.begin_read()?
+        assert e1.base_txid() == 2
+        let after_ckpt = r.read(e1, 1)?
+        assert after_ckpt == p_b
+        e1.end_read(move r)
+
+        let w2 = e1.begin_write(.Snapshot)?
+        w2.write(2, p_2.view_of())?
+        match e1.commit(move w2)? {
+            .Committed { txid } => assert txid == 3,
+            .Conflict => assert false,
+        }
+        let r2 = e2.begin_read()?
+        let got2 = r2.read(e2, 2)?
+        assert got2 == p_2
+        e2.end_read(move r2)
+    }
+}
+
+test "shared Db handles run SQL transactions across engines" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared4")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db2)
+
+        t_changed(db1.exec("CREATE TABLE a (id INTEGER, v TEXT)")?)?
+        t_changed(db1.exec("CREATE TABLE b (id INTEGER, v TEXT)")?)?
+        t_changed(db1.exec("INSERT INTO a VALUES (1, 'a1')")?)?
+        t_changed(db1.exec("INSERT INTO b VALUES (1, 'b1')")?)?
+
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        t_changed(tx1.exec(db1, "INSERT INTO a VALUES (2, 'a2')")?)?
+        t_changed(tx2.exec(db2, "INSERT INTO b VALUES (2, 'b2')")?)?
+        let id1 = t_committed(db1.commit_tx(move tx1)?)?
+        let id2 = t_committed(db2.commit_tx(move tx2)?)?
+        assert id2 == id1 + 1
+
+        let (_, rows_a) = t_rows(db1.exec("SELECT v FROM a")?)?
+        assert rows_a.len() == 2
+        assert t_is_text(rows_a[0][0], "a1") && t_is_text(rows_a[1][0], "a2")
+        let (_, rows_b) = t_rows(db2.exec("SELECT v FROM b")?)?
+        assert rows_b.len() == 2
+        assert t_is_text(rows_b[0][0], "b1") && t_is_text(rows_b[1][0], "b2")
+
+        // Two engines inserting into the same table conflict on its page.
+        let tx3 = db1.begin_tx(.Snapshot)?
+        let tx4 = db2.begin_tx(.Snapshot)?
+        t_changed(tx3.exec(db1, "INSERT INTO a VALUES (3, 'a3')")?)?
+        t_changed(tx4.exec(db2, "INSERT INTO a VALUES (4, 'a4')")?)?
+        let _ = t_committed(db1.commit_tx(move tx3)?)?
+        assert t_conflict(db2.commit_tx(move tx4)?)
+
+        let (_, rows_final) = t_rows(db1.exec("SELECT id FROM a")?)?
+        assert rows_final.len() == 3
+        assert t_is_int(rows_final[2][0], 3)
+    }
+}

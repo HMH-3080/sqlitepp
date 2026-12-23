@@ -125,8 +125,8 @@ test "SQL explicit transactions: disjoint tables both commit" {
         t_changed(db.exec("INSERT INTO a VALUES (1, 'a1')")?)?
         t_changed(db.exec("INSERT INTO b VALUES (1, 'b1')")?)?
 
-        let tx1 = db.begin_tx(.Snapshot)
-        let tx2 = db.begin_tx(.Snapshot)
+        let tx1 = db.begin_tx(.Snapshot)?
+        let tx2 = db.begin_tx(.Snapshot)?
         t_changed(tx1.exec(db, "INSERT INTO a VALUES (2, 'a2')")?)?
         t_changed(tx2.exec(db, "INSERT INTO b VALUES (2, 'b2')")?)?
         let id1 = t_committed(db.commit_tx(move tx1)?)?
@@ -153,8 +153,8 @@ test "SQL writers on the same table conflict, then auto-commit retries" {
         t_changed(db.exec("CREATE TABLE t (id INTEGER)")?)?
         t_changed(db.exec("INSERT INTO t VALUES (1)")?)?
 
-        let tx1 = db.begin_tx(.Snapshot)
-        let tx2 = db.begin_tx(.Snapshot)
+        let tx1 = db.begin_tx(.Snapshot)?
+        let tx2 = db.begin_tx(.Snapshot)?
         t_changed(tx1.exec(db, "INSERT INTO t VALUES (2)")?)?
         t_changed(tx2.exec(db, "INSERT INTO t VALUES (3)")?)?
         let _ = t_committed(db.commit_tx(move tx1)?)?
@@ -264,8 +264,8 @@ test "SQL concurrent UPDATE/DELETE on disjoint tables commit, same table conflic
         t_changed(db.exec("INSERT INTO p VALUES (1)")?)?
         t_changed(db.exec("INSERT INTO q VALUES (1)")?)?
 
-        let tx1 = db.begin_tx(.Snapshot)
-        let tx2 = db.begin_tx(.Snapshot)
+        let tx1 = db.begin_tx(.Snapshot)?
+        let tx2 = db.begin_tx(.Snapshot)?
         assert t_affected(tx1.exec(db, "UPDATE p SET id = 2 WHERE id = 1")?)? == 1
         assert t_affected(tx2.exec(db, "UPDATE q SET id = 5 WHERE id = 1")?)? == 1
         let _ = t_committed(db.commit_tx(move tx1)?)?
@@ -275,8 +275,8 @@ test "SQL concurrent UPDATE/DELETE on disjoint tables commit, same table conflic
         assert rp.len() == 1 && t_is_int(rp[0][0], 2)
         assert rq.len() == 1 && t_is_int(rq[0][0], 5)
 
-        let tx3 = db.begin_tx(.Snapshot)
-        let tx4 = db.begin_tx(.Snapshot)
+        let tx3 = db.begin_tx(.Snapshot)?
+        let tx4 = db.begin_tx(.Snapshot)?
         assert t_affected(tx3.exec(db, "DELETE FROM p WHERE id = 2")?)? == 1
         assert t_affected(tx4.exec(db, "UPDATE p SET id = 9 WHERE id = 2")?)? == 1
         let _ = t_committed(db.commit_tx(move tx3)?)?
@@ -295,7 +295,7 @@ test "SQL rollback hides buffered writes that were visible inside the tx" {
         defer Db.close(move db)
 
         t_changed(db.exec("CREATE TABLE r (id INTEGER, v TEXT)")?)?
-        let tx = db.begin_tx(.Snapshot)
+        let tx = db.begin_tx(.Snapshot)?
         t_changed(tx.exec(db, "INSERT INTO r VALUES (1, 'one')")?)?
         let (_, inside) = t_rows(tx.exec(db, "SELECT * FROM r")?)?
         assert inside.len() == 1

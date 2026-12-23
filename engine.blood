@@ -5,6 +5,9 @@
 /// - `<path>`: raw main database pages (page `p` lives at `p * PAGE_SIZE`). It
 ///   holds the state of the last checkpoint (`base_txid` / `base_pages`).
 /// - `<path>-wal`: the WAL v2 log described in `wal.blood`.
+/// - `<path>-lock`, `<path>-snaps`: sidecars used by `Engine.open_shared` for
+///   cross-process coordination (advisory flock around commits/checkpoint and a
+///   file-backed registry of active snapshots).
 ///
 /// Writers never touch the main file or the WAL while the transaction is open:
 /// they buffer dirty pages in memory. `Engine.commit` validates the write set
@@ -14,6 +17,12 @@
 /// `.Conflict` and retries. Readers resolve each page at their snapshot txid
 /// from the WAL version list or the main file.
 namespace sqlpp
+
+/// File-backed snapshot registry geometry (slots of 24 bytes: active u32,
+/// reserved u32, txid u64, token u64).
+priv const SNAP_SLOTS: u64 = 64
+priv const SNAP_SLOT_SIZE: u64 = 24
+priv const SNAP_FILE_SIZE: u64 = SNAP_SLOTS * SNAP_SLOT_SIZE
 
 @derive(Copy, Eq)
 pub enum Isolation {
@@ -38,6 +47,8 @@ pub enum CheckpointOutcome {
 pub struct ReadTx {
     priv snapshot: u64
     priv handle: u64
+    priv snap_slot: u64
+    priv snap_token: u64
 }
 
 /// A write transaction: a snapshot, a private set of dirty pages, and the pages
@@ -50,6 +61,8 @@ pub struct WriteTx {
     priv max_page: u64
     priv dirty: Map<u64, Vec<u8>>
     priv reads: Set<u64>
+    priv snap_slot: u64
+    priv snap_token: u64
 }
 
 /// An open database. Holds raw descriptors so the engine stays an ordinary
@@ -57,6 +70,9 @@ pub struct WriteTx {
 pub struct Engine {
     priv db_raw: i32
     priv wal_raw: i32
+    priv lock_raw: i32
+    priv snaps_raw: i32
+    priv shared: bool
     priv salt: u64
     priv base_txid: u64
     priv base_pages: u64
@@ -119,6 +135,23 @@ priv fn sync_raw(raw: i32) needs { std.sys.Fs } fails { Error } {
     try { std.sys.Fs.sync(fd, .Stable)? } catch { std.sys.IoError { .. } => fail Error.Io }
 }
 
+/// Blocks until the whole-file advisory lock `how` is taken on `raw`.
+priv fn lock_raw(raw: i32, how: std.os.FlockMode) -> () needs { std.sys.Fs } fails { Error } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.Fs.lock(fd, how)? } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+/// Best-effort unlock; answers whether the unlock call succeeded.
+priv fn unlock_quiet_raw(raw: i32) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        std.sys.Fs.lock(fd, .Unlock)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
 /// Best-effort cut of a failed WAL append; the next open also cuts any torn tail.
 /// Answers whether the tail was cut and synced.
 priv fn rollback_tail_raw(raw: i32, len: u64) -> bool needs { std.sys.Fs } {
@@ -134,6 +167,10 @@ priv fn rollback_tail_raw(raw: i32, len: u64) -> bool needs { std.sys.Fs } {
 priv fn close_raw(move e: Engine) needs { std.sys.Fs } {
     std.sys.close_quiet(std.os.from_raw(e.db_raw))
     std.sys.close_quiet(std.os.from_raw(e.wal_raw))
+    if e.shared {
+        std.sys.close_quiet(std.os.from_raw(e.lock_raw))
+        std.sys.close_quiet(std.os.from_raw(e.snaps_raw))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -199,44 +236,102 @@ priv fn read_main_page(e: view Engine, page: u64) -> Vec<u8> needs { std.sys.Fs 
 }
 
 // ---------------------------------------------------------------------------
-// Open, recover, close.
+// Shared-mode snapshot registry (`<path>-snaps`).
 // ---------------------------------------------------------------------------
 
-priv fn init_engine(mut e: Engine) needs { std.sys.Fs } fails { Error } {
-    let db_size = file_size_raw(e.db_raw)?
-    if db_size % PAGE_SIZE != 0 { fail Error.Corrupt }
-    let db_pages = db_size / PAGE_SIZE
-    let wal_size = file_size_raw(e.wal_raw)?
-    if wal_size == 0 {
-        // Fresh database: write the empty WAL header anchored at the main file.
-        e.salt = 1
-        e.base_txid = 0
-        e.base_pages = db_pages
-        e.last_txid = 0
-        e.page_count = db_pages
-        e.wal_end = WAL_HEADER_SIZE
-        let header = encode_wal_header(1, 0, db_pages)
-        write_at_raw(e.wal_raw, 0, header.view_of())?
-        sync_raw(e.wal_raw)?
-        return
+/// Takes a free slot in the shared snapshot registry for `txid`, writes it
+/// under the registry lock, and answers `(slot, token)`.
+priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    lock_raw(e.snaps_raw, .Exclusive)?
+    defer { let _ = unlock_quiet_raw(e.snaps_raw) }
+    let buf = std.bytes.Bytes.with_capacity(SNAP_FILE_SIZE)
+    let got = read_into_raw(e.snaps_raw, 0, SNAP_FILE_SIZE, mut buf)?
+    if got != SNAP_FILE_SIZE { fail Error.Corrupt }
+    let slot: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < SNAP_SLOTS {
+        let off = i * SNAP_SLOT_SIZE
+        if get_u32_le(buf.view_range(off, off + 4), 0) == 0 {
+            slot = i
+            found = true
+            break
+        }
+        i += 1
     }
-    if wal_size < WAL_HEADER_SIZE { fail Error.Corrupt }
-    let hb = read_exact_raw(e.wal_raw, 0, WAL_HEADER_SIZE)?
-    let header: WalHeader = match decode_wal_header(hb.view_of()) {
-        .Some(h) => h,
-        .None => fail Error.Corrupt,
-    }
-    if db_pages < header.base_pages { fail Error.Corrupt }
-    e.salt = header.salt
-    e.base_txid = header.base_txid
-    e.base_pages = header.base_pages
-    e.last_txid = header.base_txid
-    e.page_count = header.base_pages
+    if !found { fail Error.Sql { msg: "too many active transactions across processes" } }
+    let token = e.next_handle
+    e.next_handle += 1
+    let slot_bytes = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
+    slot_bytes.put_u32_le(0, 1)
+    slot_bytes.put_u64_le(8, txid)
+    slot_bytes.put_u64_le(16, token)
+    write_at_raw(e.snaps_raw, slot * SNAP_SLOT_SIZE, slot_bytes.view_of())?
+    (slot, token)
+}
 
+/// Clears a snapshot registry slot if it still carries `token`. Best effort:
+/// answers whether the slot was released.
+priv fn snap_release(e: view Engine, slot: u64, token: u64) -> bool needs { std.sys.Fs } {
+    if slot >= SNAP_SLOTS { return false }
+    let fd = std.os.from_raw(e.snaps_raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let locked: bool = try {
+        std.sys.Fs.lock(fd, .Exclusive)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !locked { return false }
+    defer { let _ = unlock_quiet_raw(e.snaps_raw) }
+    try {
+        let cur = std.bytes.Bytes.with_capacity(SNAP_SLOT_SIZE)
+        let got = std.sys.Fs.read_at(fd, slot * SNAP_SLOT_SIZE, SNAP_SLOT_SIZE, mut cur)?
+        if got != SNAP_SLOT_SIZE {
+            false
+        } else {
+            let stored_token = get_u64_le(cur.view_of(), 16)
+            if stored_token != token {
+                false
+            } else {
+                let zero = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
+                let _ = std.sys.Fs.write_at(fd, slot * SNAP_SLOT_SIZE, zero.view_of())?
+                true
+            }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether any process has an active transaction registered in `<path>-snaps`.
+priv fn snap_any_active(e: view Engine) -> bool needs { std.sys.Fs } fails { Error } {
+    lock_raw(e.snaps_raw, .Exclusive)?
+    defer { let _ = unlock_quiet_raw(e.snaps_raw) }
+    let buf = std.bytes.Bytes.with_capacity(SNAP_FILE_SIZE)
+    let got = read_into_raw(e.snaps_raw, 0, SNAP_FILE_SIZE, mut buf)?
+    if got != SNAP_FILE_SIZE { fail Error.Corrupt }
+    let any = false
+    let i: u64 = 0
+    while i < SNAP_SLOTS {
+        let off = i * SNAP_SLOT_SIZE
+        if get_u32_le(buf.view_range(off, off + 4), 0) != 0 {
+            any = true
+            break
+        }
+        i += 1
+    }
+    any
+}
+
+// ---------------------------------------------------------------------------
+// Open, recover, refresh, close.
+// ---------------------------------------------------------------------------
+
+/// Scans WAL records starting at `start_pos` (which must be a committed-record
+/// boundary) up to `wal_size`, applying committed transactions to the in-memory
+/// index and cutting any torn/uncommitted tail. Sets `wal_end`.
+priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64) needs { std.sys.Fs } fails { Error } {
     let pending: Vec<PendingPage> = []
     let pending_txid: u64 = 0
-    let pos: u64 = WAL_HEADER_SIZE
-    let committed_end: u64 = WAL_HEADER_SIZE
+    let pos: u64 = start_pos
+    let committed_end: u64 = start_pos
     while pos + RECORD_HEADER_SIZE <= wal_size {
         let hdr = std.bytes.Bytes.with_capacity(RECORD_HEADER_SIZE)
         let got_h = read_into_raw(e.wal_raw, pos, RECORD_HEADER_SIZE, mut hdr)?
@@ -287,8 +382,83 @@ priv fn init_engine(mut e: Engine) needs { std.sys.Fs } fails { Error } {
     e.wal_end = committed_end
 }
 
-/// Opens (or creates) the database at `path` and recovers its WAL.
-pub fn Engine.open(path: str) -> Engine needs { std.sys.Fs } fails { Error } {
+priv fn init_engine(mut e: Engine) needs { std.sys.Fs } fails { Error } {
+    let db_size = file_size_raw(e.db_raw)?
+    if db_size % PAGE_SIZE != 0 { fail Error.Corrupt }
+    let db_pages = db_size / PAGE_SIZE
+    let wal_size = file_size_raw(e.wal_raw)?
+    if wal_size == 0 {
+        // Fresh database: write the empty WAL header anchored at the main file.
+        e.salt = 1
+        e.base_txid = 0
+        e.base_pages = db_pages
+        e.last_txid = 0
+        e.page_count = db_pages
+        e.wal_end = WAL_HEADER_SIZE
+        let header = encode_wal_header(1, 0, db_pages)
+        write_at_raw(e.wal_raw, 0, header.view_of())?
+        sync_raw(e.wal_raw)?
+        return
+    }
+    if wal_size < WAL_HEADER_SIZE { fail Error.Corrupt }
+    let hb = read_exact_raw(e.wal_raw, 0, WAL_HEADER_SIZE)?
+    let header: WalHeader = match decode_wal_header(hb.view_of()) {
+        .Some(h) => h,
+        .None => fail Error.Corrupt,
+    }
+    if db_pages < header.base_pages { fail Error.Corrupt }
+    e.salt = header.salt
+    e.base_txid = header.base_txid
+    e.base_pages = header.base_pages
+    e.last_txid = header.base_txid
+    e.page_count = header.base_pages
+    e.wal_end = WAL_HEADER_SIZE
+    scan_wal_from(mut e, WAL_HEADER_SIZE, wal_size)?
+}
+
+/// Re-reads the WAL header and catches the in-memory index up to the file:
+/// a changed header salt (`base_*`) means another process checkpointed and reset
+/// the WAL, so the index is rebuilt from the new base; otherwise only newly
+/// appended records after `wal_end` are scanned. Caller must hold `<path>-lock`.
+priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs } fails { Error } {
+    let wal_size = file_size_raw(e.wal_raw)?
+    if wal_size < WAL_HEADER_SIZE { fail Error.Corrupt }
+    let hb = read_exact_raw(e.wal_raw, 0, WAL_HEADER_SIZE)?
+    let header: WalHeader = match decode_wal_header(hb.view_of()) {
+        .Some(h) => h,
+        .None => fail Error.Corrupt,
+    }
+    if header.salt != e.salt || header.base_txid != e.base_txid || header.base_pages != e.base_pages {
+        e.salt = header.salt
+        e.base_txid = header.base_txid
+        e.base_pages = header.base_pages
+        e.last_txid = header.base_txid
+        e.page_count = header.base_pages
+        e.versions.clear()
+        e.sizes.clear()
+        e.wal_end = WAL_HEADER_SIZE
+        scan_wal_from(mut e, WAL_HEADER_SIZE, wal_size)?
+    } else if wal_size > e.wal_end {
+        scan_wal_from(mut e, e.wal_end, wal_size)?
+    } else if wal_size < e.wal_end {
+        fail Error.Corrupt
+    }
+}
+
+priv fn init_shared(mut e: Engine) needs { std.sys.Fs } fails { Error } {
+    lock_raw(e.lock_raw, .Exclusive)?
+    defer { let _ = unlock_quiet_raw(e.lock_raw) }
+    let snaps_size = file_size_raw(e.snaps_raw)?
+    if snaps_size != SNAP_FILE_SIZE {
+        let zero = std.bytes.Bytes.zeroed(SNAP_FILE_SIZE)
+        write_at_raw(e.snaps_raw, 0, zero.view_of())?
+        truncate_raw(e.snaps_raw, SNAP_FILE_SIZE)?
+        sync_raw(e.snaps_raw)?
+    }
+    init_engine(mut e)?
+}
+
+priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs } fails { Error } {
     let db_raw = open_file_raw(path, .ReadWriteCreate)?
     let wal_raw = try {
         open_file_raw("$path-wal", .ReadWriteCreate)?
@@ -296,9 +466,35 @@ pub fn Engine.open(path: str) -> Engine needs { std.sys.Fs } fails { Error } {
         std.sys.close_quiet(std.os.from_raw(db_raw))
         fail err
     } }
+    let lock_raw: i32 = if shared {
+        try {
+            open_file_raw("$path-lock", .ReadWriteCreate)?
+        } catch { err => {
+            std.sys.close_quiet(std.os.from_raw(db_raw))
+            std.sys.close_quiet(std.os.from_raw(wal_raw))
+            fail err
+        } }
+    } else {
+        -1
+    }
+    let snaps_raw: i32 = if shared {
+        try {
+            open_file_raw("$path-snaps", .ReadWriteCreate)?
+        } catch { err => {
+            std.sys.close_quiet(std.os.from_raw(db_raw))
+            std.sys.close_quiet(std.os.from_raw(wal_raw))
+            std.sys.close_quiet(std.os.from_raw(lock_raw))
+            fail err
+        } }
+    } else {
+        -1
+    }
     let e = Engine {
         db_raw,
         wal_raw,
+        lock_raw,
+        snaps_raw,
+        shared,
         salt: 1,
         base_txid: 0,
         base_pages: 0,
@@ -311,7 +507,11 @@ pub fn Engine.open(path: str) -> Engine needs { std.sys.Fs } fails { Error } {
         wal_end: WAL_HEADER_SIZE,
     }
     let setup: Result<(), Error> = try {
-        init_engine(mut e)?
+        if shared {
+            init_shared(mut e)?
+        } else {
+            init_engine(mut e)?
+        }
         .Ok(())
     } catch { err => .Err(err) }
     match setup {
@@ -323,7 +523,23 @@ pub fn Engine.open(path: str) -> Engine needs { std.sys.Fs } fails { Error } {
     }
 }
 
-/// Closes both descriptors. Any open transactions must be finished first.
+/// Opens (or creates) the database at `path` and recovers its WAL. Snapshots
+/// and the checkpoint horizon are coordinated within this process only.
+pub fn Engine.open(path: str) -> Engine needs { std.sys.Fs } fails { Error } {
+    open_engine(path, false)?
+}
+
+/// Like `Engine.open`, but coordinates with other processes through
+/// `<path>-lock` (short exclusive flock around refresh/commit/checkpoint) and
+/// `<path>-snaps` (file registry of active snapshots). In shared mode a
+/// checkpoint is conservative: it returns `.Busy` while ANY transaction in ANY
+/// process is active. After another process checkpoints, an idle engine
+/// refreshes its index on its next transaction.
+pub fn Engine.open_shared(path: str) -> Engine needs { std.sys.Fs } fails { Error } {
+    open_engine(path, true)?
+}
+
+/// Closes all descriptors. Any open transactions must be finished first.
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     close_raw(move e)
 }
@@ -345,16 +561,27 @@ pub fn Engine.committed_pages(e: view Engine) -> u64 { e.page_count }
 pub fn Engine.snapshot_pages(e: view Engine, snapshot: u64) -> u64 { pages_at(e, snapshot) }
 
 /// Pins a read snapshot. Release it with `Engine.end_read` so checkpoints can
-/// advance past it.
-pub fn Engine.begin_read(mut e: Engine) -> ReadTx {
+/// advance past it. Shared engines refresh the index from the WAL first.
+pub fn Engine.begin_read(mut e: Engine) -> ReadTx needs { std.sys.Fs } fails { Error } {
+    if e.shared {
+        lock_raw(e.lock_raw, .Exclusive)?
+        defer { let _ = unlock_quiet_raw(e.lock_raw) }
+        refresh_locked(mut e)?
+        let (slot, token) = snap_register(mut e, e.last_txid)?
+        return ReadTx { snapshot: e.last_txid, handle: 0, snap_slot: slot, snap_token: token }
+    }
     let h = e.next_handle
     e.next_handle += 1
     e.active.insert(h, e.last_txid)
-    ReadTx { snapshot: e.last_txid, handle: h }
+    ReadTx { snapshot: e.last_txid, handle: h, snap_slot: 0, snap_token: 0 }
 }
 
 /// Releases a read snapshot.
-pub fn Engine.end_read(mut e: Engine, move r: ReadTx) {
+pub fn Engine.end_read(mut e: Engine, move r: ReadTx) needs { std.sys.Fs } {
+    if e.shared {
+        let _ = snap_release(e, r.snap_slot, r.snap_token)
+        return
+    }
     let _ = e.active.remove(r.handle)
 }
 
@@ -377,7 +604,23 @@ pub fn ReadTx.read(r: ReadTx, e: view Engine, page: u64) -> Vec<u8> needs { std.
 }
 
 /// Starts an optimistic write transaction at the current committed snapshot.
-pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx {
+pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std.sys.Fs } fails { Error } {
+    if e.shared {
+        lock_raw(e.lock_raw, .Exclusive)?
+        defer { let _ = unlock_quiet_raw(e.lock_raw) }
+        refresh_locked(mut e)?
+        let (slot, token) = snap_register(mut e, e.last_txid)?
+        return WriteTx {
+            snapshot: e.last_txid,
+            handle: 0,
+            mode,
+            max_page: 0,
+            dirty: Map.new(),
+            reads: Set.new(),
+            snap_slot: slot,
+            snap_token: token,
+        }
+    }
     let h = e.next_handle
     e.next_handle += 1
     e.active.insert(h, e.last_txid)
@@ -388,6 +631,8 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx {
         max_page: 0,
         dirty: Map.new(),
         reads: Set.new(),
+        snap_slot: 0,
+        snap_token: 0,
     }
 }
 
@@ -429,13 +674,14 @@ pub fn WriteTx.read(mut tx: WriteTx, e: view Engine, page: u64) -> Vec<u8> needs
     Engine.read_page(e, tx.snapshot, page)?
 }
 
-/// Validates and publishes a transaction. `.Conflict` means another writer
-/// committed a page after this transaction's snapshot; the transaction is
-/// discarded and its caller may retry. `.Serializable` transactions also abort
-/// when a page they read (but did not write) changed after the snapshot.
-pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
+// ---------------------------------------------------------------------------
+// Commit validation and publishing.
+// ---------------------------------------------------------------------------
+
+/// Whether `tx` conflicts with versions currently in `e` (write set always,
+/// read set too for `.Serializable`).
+priv fn validate_conflict(e: view Engine, tx: WriteTx) -> bool {
     let baseline: u64 = tx.snapshot
-    let handle: u64 = tx.handle
     let dirty_pages: Vec<u64> = tx.dirty.keys()
     let conflict = false
     for i in 0..dirty_pages.len() {
@@ -448,9 +694,15 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             if !tx.dirty.contains(p) && latest_tx(e, p) > baseline { conflict = true }
         }
     }
-    let _ = e.active.remove(handle)
-    if conflict { return .Conflict }
+    conflict
+}
 
+/// Validates `tx` against the current in-memory index and, if it does not
+/// conflict, appends its frames plus commit record to the WAL, syncs, and
+/// publishes the new versions. Caller holds the commit lock when shared.
+priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
+    if validate_conflict(e, tx) { return .Conflict }
+    let dirty_pages: Vec<u64> = tx.dirty.keys()
     let txid: u64 = e.last_txid + 1
     let new_pages: u64 = if tx.max_page > e.page_count { tx.max_page } else { e.page_count }
     let start: u64 = e.wal_end
@@ -491,9 +743,40 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
     .Committed { txid }
 }
 
+/// Validates and publishes a transaction. `.Conflict` means another writer
+/// committed a page after this transaction's snapshot; the transaction is
+/// discarded and its caller may retry. `.Serializable` transactions also abort
+/// when a page they read (but did not write) changed after the snapshot.
+/// Shared engines take `<path>-lock` and refresh the index from the WAL before
+/// validating, so commits from other processes are seen.
+pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
+    if e.shared {
+        lock_raw(e.lock_raw, .Exclusive)?
+        defer { let _ = unlock_quiet_raw(e.lock_raw) }
+        refresh_locked(mut e)?
+        let slot = tx.snap_slot
+        let token = tx.snap_token
+        let outcome: CommitOutcome = try {
+            publish_tx(mut e, move tx)?
+        } catch { err => {
+            let _ = snap_release(e, slot, token)
+            fail err
+        } }
+        let _ = snap_release(e, slot, token)
+        return outcome
+    }
+    let handle = tx.handle
+    let _ = e.active.remove(handle)
+    publish_tx(mut e, move tx)?
+}
+
 /// Discards a write transaction: nothing is published and its snapshot pin is
 /// released.
-pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) {
+pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) needs { std.sys.Fs } {
+    if e.shared {
+        let _ = snap_release(e, tx.snap_slot, tx.snap_token)
+        return
+    }
     let _ = e.active.remove(tx.handle)
 }
 
@@ -502,13 +785,8 @@ pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) {
 // ---------------------------------------------------------------------------
 
 /// Materializes the latest committed state into the main file and resets the
-/// WAL when no active snapshot predates the latest commit. Returns `.Busy`
-/// while a reader or writer still pins an older snapshot.
-pub fn Engine.checkpoint(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs } fails { Error } {
-    let snaps: Vec<u64> = e.active.values()
-    for i in 0..snaps.len() {
-        if snaps[i] < e.last_txid { return .Busy }
-    }
+/// WAL. Caller has already verified that no snapshot needs the current WAL.
+priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs } fails { Error } {
     let target: u64 = e.last_txid
     let target_pages: u64 = e.page_count
     for page in 0..target_pages {
@@ -539,4 +817,22 @@ pub fn Engine.checkpoint(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs 
     e.versions.clear()
     e.sizes.clear()
     .Done { txid: target, pages: target_pages }
+}
+
+/// In-process engines return `.Busy` while an active snapshot predates the
+/// latest commit. Shared engines (`open_shared`) return `.Busy` while any
+/// transaction in any process is active (conservative quiescent checkpoint).
+pub fn Engine.checkpoint(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs } fails { Error } {
+    if e.shared {
+        lock_raw(e.lock_raw, .Exclusive)?
+        defer { let _ = unlock_quiet_raw(e.lock_raw) }
+        refresh_locked(mut e)?
+        if snap_any_active(e)? { return .Busy }
+        return checkpoint_locked(mut e)?
+    }
+    let snaps: Vec<u64> = e.active.values()
+    for i in 0..snaps.len() {
+        if snaps[i] < e.last_txid { return .Busy }
+    }
+    checkpoint_locked(mut e)?
 }

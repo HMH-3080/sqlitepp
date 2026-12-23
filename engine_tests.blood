@@ -30,14 +30,14 @@ test "commit, page growth, checkpoint and recovery" {
         let p5 = t_page(55)
 
         let e = Engine.open(path)?
-        let tx = e.begin_write(.Snapshot)
+        let tx = e.begin_write(.Snapshot)?
         tx.write(1, p1.view_of())?
         tx.write(5, p5.view_of())?
         match e.commit(move tx)? {
             .Committed { txid } => assert txid == 1,
             .Conflict => assert false,
         }
-        let r = e.begin_read()
+        let r = e.begin_read()?
         let got1 = r.read(e, 1)?
         assert got1 == p1
         let got5 = r.read(e, 5)?
@@ -65,7 +65,7 @@ test "commit, page growth, checkpoint and recovery" {
         defer Engine.close(move e2)
         assert e2.latest_txid() == 1
         assert e2.committed_pages() == 6
-        let r2 = e2.begin_read()
+        let r2 = e2.begin_read()?
         let back = r2.read(e2, 1)?
         assert back == p1
         let back5 = r2.read(e2, 5)?
@@ -83,7 +83,7 @@ test "two writers on disjoint pages both commit" {
         defer Engine.close(move e)
 
         let seed = t_page(1)
-        let t0 = e.begin_write(.Snapshot)
+        let t0 = e.begin_write(.Snapshot)?
         t0.write(1, seed.view_of())?
         match e.commit(move t0)? {
             .Committed { txid } => assert txid == 1,
@@ -92,8 +92,8 @@ test "two writers on disjoint pages both commit" {
 
         let a = t_page(10)
         let b = t_page(20)
-        let t1 = e.begin_write(.Snapshot)
-        let t2 = e.begin_write(.Snapshot)
+        let t1 = e.begin_write(.Snapshot)?
+        let t2 = e.begin_write(.Snapshot)?
         t1.write(1, a.view_of())?
         t2.write(2, b.view_of())?
         // Both writers started at snapshot 1 and touched different pages.
@@ -105,7 +105,7 @@ test "two writers on disjoint pages both commit" {
             .Committed { txid } => assert txid == 3,
             .Conflict => assert false,
         }
-        let r = e.begin_read()
+        let r = e.begin_read()?
         let g1 = r.read(e, 1)?
         let g2 = r.read(e, 2)?
         assert g1 == a
@@ -125,15 +125,15 @@ test "two writers on the same page: first commits, second conflicts" {
         let p0 = t_page(1)
         let a = t_page(10)
         let b = t_page(20)
-        let t0 = e.begin_write(.Snapshot)
+        let t0 = e.begin_write(.Snapshot)?
         t0.write(1, p0.view_of())?
         match e.commit(move t0)? {
             .Committed { txid } => assert txid == 1,
             .Conflict => assert false,
         }
 
-        let t1 = e.begin_write(.Snapshot)
-        let t2 = e.begin_write(.Snapshot)
+        let t1 = e.begin_write(.Snapshot)?
+        let t2 = e.begin_write(.Snapshot)?
         t1.write(1, a.view_of())?
         t2.write(1, b.view_of())?
         match e.commit(move t1)? {
@@ -146,19 +146,19 @@ test "two writers on the same page: first commits, second conflicts" {
         }
         // A conflicted commit assigns no txid and changes nothing.
         assert e.latest_txid() == 2
-        let r = e.begin_read()
+        let r = e.begin_read()?
         let kept = r.read(e, 1)?
         assert kept == a
         e.end_read(move r)
 
         // Retry at a fresh snapshot succeeds.
-        let t3 = e.begin_write(.Snapshot)
+        let t3 = e.begin_write(.Snapshot)?
         t3.write(1, b.view_of())?
         match e.commit(move t3)? {
             .Committed { txid } => assert txid == 3,
             .Conflict => assert false,
         }
-        let r2 = e.begin_read()
+        let r2 = e.begin_read()?
         let updated = r2.read(e, 1)?
         assert updated == b
         e.end_read(move r2)
@@ -175,12 +175,12 @@ test "snapshots stay readable across commits and checkpoint waits for them" {
         let p0 = t_page(1)
         let p1 = t_page(2)
         let p2 = t_page(3)
-        let t0 = e.begin_write(.Snapshot)
+        let t0 = e.begin_write(.Snapshot)?
         t0.write(1, p0.view_of())?
         check_no_conflict(e.commit(move t0)?)
 
-        let old_reader = e.begin_read()
-        let w = e.begin_write(.Snapshot)
+        let old_reader = e.begin_read()?
+        let w = e.begin_write(.Snapshot)?
         w.write(1, p1.view_of())?
         match e.commit(move w)? {
             .Committed { txid } => assert txid == 2,
@@ -190,7 +190,7 @@ test "snapshots stay readable across commits and checkpoint waits for them" {
         let old_view = old_reader.read(e, 1)?
         assert old_view == p0
 
-        let fresh_reader = e.begin_read()
+        let fresh_reader = e.begin_read()?
         match e.checkpoint()? {
             .Busy => {},
             .Done { .. } => assert false,
@@ -209,7 +209,7 @@ test "snapshots stay readable across commits and checkpoint waits for them" {
         e.end_read(move fresh_reader)
 
         // Commit once more on top of the reset WAL, then reopen from disk.
-        let w2 = e.begin_write(.Snapshot)
+        let w2 = e.begin_write(.Snapshot)?
         w2.write(1, p2.view_of())?
         match e.commit(move w2)? {
             .Committed { txid } => assert txid == 3,
@@ -222,7 +222,7 @@ test "snapshots stay readable across commits and checkpoint waits for them" {
         defer Engine.close(move e2)
         assert e2.latest_txid() == 3
         assert e2.base_txid() == 2
-        let r = e2.begin_read()
+        let r = e2.begin_read()?
         let final_page = r.read(e2, 1)?
         assert final_page == p2
         e2.end_read(move r)
@@ -241,15 +241,15 @@ test "serializable mode aborts on read-write conflicts, snapshot mode does not" 
         let p1 = t_page(2)
         let p2 = t_page(3)
         let p3 = t_page(4)
-        let seed = e.begin_write(.Snapshot)
+        let seed = e.begin_write(.Snapshot)?
         seed.write(1, p0.view_of())?
         seed.write(2, p0.view_of())?
         seed.write(3, p0.view_of())?
         check_no_conflict(e.commit(move seed)?)
 
         // Snapshot isolation ignores read-write overlap.
-        let snap_writer = e.begin_write(.Snapshot)
-        let other = e.begin_write(.Snapshot)
+        let snap_writer = e.begin_write(.Snapshot)?
+        let other = e.begin_write(.Snapshot)?
         let seen = snap_writer.read(e, 1)?
         assert seen == p0
         let other = other
@@ -263,8 +263,8 @@ test "serializable mode aborts on read-write conflicts, snapshot mode does not" 
         }
 
         // Serializable mode validates the read set too.
-        let ser_writer = e.begin_write(.Serializable)
-        let rival = e.begin_write(.Snapshot)
+        let ser_writer = e.begin_write(.Serializable)?
+        let rival = e.begin_write(.Snapshot)?
         let seen2 = ser_writer.read(e, 2)?
         assert seen2 == p2
         rival.write(2, p3.view_of())?
@@ -287,7 +287,7 @@ test "recovery cuts uncommitted frames and garbage after the last commit" {
         let p_a = t_page(41)
 
         let e = Engine.open(path)?
-        let t0 = e.begin_write(.Snapshot)
+        let t0 = e.begin_write(.Snapshot)?
         t0.write(1, p_a.view_of())?
         check_no_conflict(e.commit(move t0)?)
         Engine.close(move e)
@@ -305,7 +305,7 @@ test "recovery cuts uncommitted frames and garbage after the last commit" {
         assert e2.latest_txid() == 1
         assert e2.committed_pages() == 2
         assert std.sys.Fs.stat(wal_path)?.len == wal_before
-        let r = e2.begin_read()
+        let r = e2.begin_read()?
         let kept = r.read(e2, 1)?
         assert kept == p_a
         e2.end_read(move r)
@@ -321,7 +321,7 @@ test "recovery cuts a torn record header or payload at the WAL tail" {
         let p_a = t_page(51)
 
         let e = Engine.open(path)?
-        let t0 = e.begin_write(.Snapshot)
+        let t0 = e.begin_write(.Snapshot)?
         t0.write(1, p_a.view_of())?
         check_no_conflict(e.commit(move t0)?)
         Engine.close(move e)
@@ -338,7 +338,7 @@ test "recovery cuts a torn record header or payload at the WAL tail" {
         assert e2.latest_txid() == 1
         assert e2.committed_pages() == 2
         assert std.sys.Fs.stat(wal_path)?.len == wal_before
-        let r = e2.begin_read()
+        let r = e2.begin_read()?
         let kept = r.read(e2, 1)?
         assert kept == p_a
         e2.end_read(move r)

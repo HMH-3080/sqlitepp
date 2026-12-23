@@ -11,6 +11,11 @@ Done in M1 (storage engine):
 - Validation at commit for the write set (always) and read set (`.Serializable`).
 - Recovery that cuts torn/uncommitted tails, and a safe full checkpoint gated on oldest active snapshot.
 
+Done in M3 (cross-process shared mode):
+
+- `Engine.open_shared` / `Db.open_shared` coordinate several processes through `<path>-lock` (whole-file `flock`) and `<path>-snaps` (64×24-byte snapshot registry): refresh/validate/append/checkpoint hold the exclusive lock briefly; active snapshots register in the sidecar instead of an in-process map.
+- `Engine.begin_read`/`begin_write` now refresh the WAL index and fail on I/O errors; in shared mode a checkpoint is conservative and returns `.Busy` while any transaction in any process is active.
+
 Done in M2 (minimal SQL layer):
 
 - Slotted heap pages (16-byte header, 4-byte slots, cells packed downward from the page end), row cell codec (NULL, i64, UTF-8 text), catalog on page 0.
@@ -145,6 +150,24 @@ Pages are opaque to the engine; the SQL layer gives them meaning:
   - `DELETE`: rebuilds each affected page keeping only non-matching rows, counted in `ExecResult.Changed { affected }`; empty pages stay in the chain for now.
 - **Transactions and retries.** `Db.exec` runs each statement in a fresh `WriteTx`; SELECT rolls the (empty) transaction back, writes commit and retry up to 16 times on `.Conflict`. Explicit transactions let callers keep a transaction open across statements and inspect the `.Conflict` outcome themselves.
 
+## M3 shared mode (cross-process)
+
+Sidecars beside `<path>` and `<path>-wal`:
+
+- `<path>-lock`: empty file used only for advisory whole-file `flock`. Shared engines take an exclusive lock for the short critical sections: refreshing the WAL index, validating/appending a commit, registering/releasing snapshots (nested `<path>-snaps` lock), and checkpointing. Tests show two engines with separate descriptors behave like two processes because `flock` locks belong to the open file description.
+- `<path>-snaps`: 1536 bytes = 64 slots × 24 bytes (`u32 active`, `u32 reserved`, `u64 txid`, `u64 token`). `snap_register` takes the first free slot under the registry's exclusive `flock`; `snap_release` clears it if the token still matches (best effort, so rollback/end_read do not fail a transaction); `snap_any_active` scans for any occupied slot.
+
+Engine changes:
+
+- `Engine` carries `shared`, `lock_raw`, `snaps_raw`; `ReadTx`/`WriteTx` carry `snap_slot`/`snap_token` in addition to the in-process handle.
+- `refresh_locked`: re-reads the 64-byte WAL header. If `salt`/`base_txid`/`base_pages` differ from the cached header, another process checkpointed: reset `last_txid`/`page_count`/versions/sizes to the new base and scan the WAL from offset 64. Otherwise if the WAL file grew past `wal_end`, scan only the new records from `wal_end` (appending their versions/sizes so the index catches up). If the file shrank without a header change, fail `.Corrupt`. Extracted `scan_wal_from` is shared with recovery.
+- `begin_read`/`begin_write` (shared): take `<path>-lock`, refresh, register a snapshot slot at the refreshed `last_txid`, release the lock.
+- `commit` (shared): take `<path>-lock`, refresh, validate and append via `publish_tx`, release the snapshot slot (also on failure), release the lock. Because validation runs against the refreshed index, commits by other processes are seen; disjoint write sets succeed, overlapping pages produce `.Conflict`.
+- `checkpoint` (shared): take `<path>-lock`, refresh, return `.Busy` if `snap_any_active` (any active transaction in any process, even at the latest snapshot), else materialize and reset the WAL as in M1. Idle engines with stale indexes detect the salt change on their next transaction and rebuild from the new header/main file.
+- `end_read`/`rollback` (shared): release the snapshot slot with `snap_release`.
+
+Limits of this mode: no stale-slot cleanup after a process crashes while holding a snapshot (a crashed holder can keep checkpoints `.Busy`), at most 64 concurrent transactions across processes, refresh cost is O(new WAL records) per transaction, no group commit yet, and one Engine handle is not safe for concurrent threads without external synchronization.
+
 ## Testing
 
 `engine_tests.blood` covers:
@@ -158,12 +181,14 @@ Pages are opaque to the engine; the SQL layer gives them meaning:
 
 `storage_tests.blood` covers row encode/decode (NULL, negative ints, text, truncated cells), slotted page insert/read/full behaviour, and catalog round-trips.
 
+`shared_tests.blood` covers two `Engine.open_shared`/`Db.open_shared` handles on one path: disjoint page commits refreshing each other, same-page conflict after WAL refresh with successful retry, snapshot isolation across handles, conservative checkpoint `.Busy` with active snapshots and recovery after another handle's checkpoint (salt change), and SQL transactions on two shared `Db` handles.
+
 `sql_tests.blood` covers CREATE/INSERT/SELECT/WHERE with NULL semantics, case-insensitive keywords, `''` escapes, named column lists, parser/type errors, explicit transactions committing disjoint tables concurrently, same-table conflicts and retries, own-write visibility and rollback; UPDATE/DELETE with predicates, multi-column sets, affected counts, type/column errors; concurrent UPDATE/DELETE on disjoint tables committing and same-table conflict; script splitting with semicolons inside strings and TSV formatting.
 
 ## Roadmap
 
 1. **M1 (done):** optimistic multi-writer page store + WAL v2 + recovery + checkpoint + tests.
 2. **M2 (done):** minimal SQL layer with slotted heap pages, catalog and `Db` transactions. `pkg/bsqlite`'s SQL engine is ~26k lines coupled to its own pager/schema, so this is a compact standalone subset; reusing its front-end/B-tree remains an option for later SQLite-format compatibility.
-3. **M3 — Multi-process writers:** shared-memory WAL index file (per-page latest version + per-snapshot marks) using `std.SharedReadWriteMap`/atomics, plus short byte-range commit locks via `std.os.FlockMode.RangeExclusive` (available in `std.os.FlockMode`); group commit to amortize sync.
+3. **M3 (done, coarse):** cross-process coordination with whole-file `flock` on `<path>-lock` and a file-backed snapshot registry `<path>-snaps`; each transaction refreshes from the WAL. A later refinement can replace the coarse lock + rescan with a shared-memory index (`std.SharedReadWriteMap`) and byte-range locks, plus group commit.
 4. **M4 — Less contention / richer SQL:** B-tree index and page free-space reclamation/merges; row-level conflict detection/merge for updates to different rows on the same hot page; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum.
 5. **M5 — Verification:** model-check the commit/checkpoint/recovery protocol with `pkg/verify`; crash-injection tests over `std.sys.MemFs`; differential checks against stock `sqlite3` through bsqlite's oracle once the SQL/file format is compatible.

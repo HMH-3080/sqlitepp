@@ -29,7 +29,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std
         std.text.from_utf8_lossy(buf.view_of())
     }
     let opened: Result<Db, Error> = try {
-        .Ok(Db.open(db_path)?)
+        .Ok(Db.open_shared(db_path)?)
     } catch { err => .Err(err) }
     let db = match opened {
         .Ok(d) => d,

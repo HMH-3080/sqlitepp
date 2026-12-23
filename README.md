@@ -2,7 +2,7 @@
 
 An optimistic multi-writer page storage engine prototype written in [Blood](https://github.com/anomalyco/blood), the first milestone toward a SQLite-like database that lets multiple writers commit to the same database.
 
-**Status:** storage engine (M1) plus a minimal SQL layer (M2): slotted heap pages, a catalog, and `Db.exec` / explicit transactions for `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and `SELECT ... WHERE`. No B-tree index, joins or pagination yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
+**Status:** storage engine (M1), minimal SQL layer (M2), and cross-process shared mode (M3): slotted heap pages, a catalog, `Db.exec` / explicit transactions for `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and `SELECT ... WHERE`, and flock/snapshot-registry coordination so multiple processes can write concurrently. No B-tree index, joins or pagination yet. See [DESIGN.md](DESIGN.md) for the format, protocol, limitations and roadmap.
 
 ## What works today
 
@@ -14,6 +14,13 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
   - Disjoint-page writers both commit; a writer touching a page committed after its snapshot gets `.Conflict` and retries. First committer wins per page.
 - Crash-safe WAL: per-record CRC-32, a commit record as the commit point, recovery cuts torn headers/payloads, uncommitted frames and trailing garbage.
 - `Engine.checkpoint` materializes the latest state into the main file and resets the WAL when no active snapshot is older than the latest commit (`.Busy` otherwise).
+
+### Cross-process shared mode (M3)
+
+- `Engine.open_shared(path)` / `Db.open_shared(path)` open the same database from several processes. Sidecars: `<path>-lock` (short exclusive `flock` around refresh/commit/checkpoint) and `<path>-snaps` (1536-byte file registry of active snapshot slots).
+- Every `begin_read`/`begin_write`/`commit` refreshes the in-memory index from the WAL under the lock: new records appended by other processes are scanned and applied; a changed WAL header (`salt`/`base_txid`) means another process checkpointed, so the index is rebuilt from the new base and the main file.
+- Commits validate against the refreshed index: writers in different processes on disjoint pages both commit; a conflicting writer gets `.Conflict`. If an active transaction in any process blocks a checkpoint, `Engine.checkpoint` returns `.Busy` (shared mode uses a conservative quiescent checkpoint).
+- The CLI uses `Db.open_shared`, so two `sqlpp` processes can write to the same file concurrently (auto-commit retries conflicts).
 
 ### SQL layer
 
@@ -37,6 +44,7 @@ An optimistic multi-writer page storage engine prototype written in [Blood](http
 | `engine_tests.blood` | Multi-writer, conflicts, snapshots, checkpoint, recovery |
 | `storage_tests.blood` | Row/page/catalog round-trips |
 | `sql_tests.blood` | SQL end-to-end, explicit transactions, conflicts, rollback |
+| `shared_tests.blood` | Cross-engine shared mode: disjoint commits, conflicts, snapshots, checkpoint, SQL |
 
 ## CLI
 
@@ -61,14 +69,14 @@ blood lint
 
 ```blood
 let e = sqlpp.Engine.open("app.db")?
-let tx = e.begin_write(.Snapshot)
+let tx = e.begin_write(.Snapshot)?
 tx.write(7, page_bytes.view_of())?
 match e.commit(move tx)? {
     .Committed { txid } => { /* published */ },
     .Conflict => { /* retry from a fresh snapshot */ },
 }
 
-let r = e.begin_read()
+let r = e.begin_read()?
 let page = r.read(e, 7)?
 e.end_read(move r)
 sqlpp.Engine.close(move e)

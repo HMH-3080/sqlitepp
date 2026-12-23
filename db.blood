@@ -25,13 +25,18 @@ pub fn Db.open(path: str) -> Db needs { std.sys.Fs } fails { Error } {
     Db { engine }
 }
 
+pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs } fails { Error } {
+    let engine = Engine.open_shared(path)?
+    Db { engine }
+}
+
 pub fn Db.close(move db: Db) needs { std.sys.Fs } {
     let Db { engine } = db
     Engine.close(move engine)
 }
 
-pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx {
-    let wt = Engine.begin_write(mut db.engine, mode)
+pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs } fails { Error } {
+    let wt = Engine.begin_write(mut db.engine, mode)?
     SqlTx { tx: wt }
 }
 
@@ -40,7 +45,7 @@ pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys
     Engine.commit(mut db.engine, move wt)?
 }
 
-pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) {
+pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs } {
     let wt = tx.tx
     Engine.rollback(mut db.engine, move wt)
 }
@@ -57,7 +62,7 @@ pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys
 pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { Error } {
     let stmt = parse_sql(sql)?
     if stmt_is_read(stmt) {
-        let tx = db.begin_tx(.Snapshot)
+        let tx = db.begin_tx(.Snapshot)?
         let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx.tx, stmt.clone())
         match res {
             .Ok(out) => {
@@ -73,7 +78,7 @@ pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs } fails { 
     let attempts: u64 = 0
     let result: Option<ExecResult> = .None
     while attempts < 16 {
-        let tx = db.begin_tx(.Snapshot)
+        let tx = db.begin_tx(.Snapshot)?
         let res: Result<ExecResult, Error> = run_in_tx(db.engine, mut tx.tx, stmt.clone())
         let out: ExecResult = match res {
             .Ok(r) => r,
