@@ -437,6 +437,47 @@ priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () nee
     tx.write(0, cat.view_of())?
 }
 
+/// Attempts to merge a snapshot transaction's leaf-page value updates onto a
+/// newer committed version of the same leaf. `base` is the leaf at the
+/// transaction snapshot, `dirty` is the transaction's rewritten leaf, and
+/// `latest` is the current committed leaf. Succeeds only when all three are
+/// inline-only leaves with identical keys in identical order and no changed key
+/// overlaps a key already changed in `latest` (row-level disjoint updates).
+/// Returns the merged page bytes, or `None` when a page-level conflict remains.
+pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
+    let bp = std.bytes.Bytes.from_vec(move base)
+    let dp = std.bytes.Bytes.from_vec(move dirty)
+    let lp = std.bytes.Bytes.from_vec(move latest)
+    if btree_page_kind(bp) != NODE_LEAF || btree_page_kind(dp) != NODE_LEAF || btree_page_kind(lp) != NODE_LEAF {
+        return .None
+    }
+    let bentries = decode_leaf_stored(bp)?
+    let dentries = decode_leaf_stored(dp)?
+    let lentries = decode_leaf_stored(lp)?
+    if bentries.len() != dentries.len() || bentries.len() != lentries.len() { return .None }
+    let merged: Vec<StoredEntry> = []
+    let i: u64 = 0
+    while i < bentries.len() {
+        let be = bentries[i].clone()
+        let de = dentries[i].clone()
+        let le = lentries[i].clone()
+        if be.key != de.key || be.key != le.key { return .None }
+        if (be.raw_len & OVERFLOW_BIT) != 0 || (de.raw_len & OVERFLOW_BIT) != 0 || (le.raw_len & OVERFLOW_BIT) != 0 {
+            return .None
+        }
+        if !(de.bytes == be.bytes) {
+            if !(le.bytes == be.bytes) { return .None }
+            merged.push(StoredEntry { key: be.key, raw_len: de.raw_len, bytes: de.bytes.clone() })
+        } else {
+            merged.push(StoredEntry { key: be.key, raw_len: le.raw_len, bytes: le.bytes.clone() })
+        }
+        i += 1
+    }
+    if stored_leaf_size(merged) > PAGE_SIZE { return .None }
+    let out = encode_leaf_stored(merged)?
+    .Some(out.into_vec())
+}
+
 /// Inserts `key -> value` into the tree rooted at `root` and answers the
 /// (possibly new) root page id. Fails `Error.Sql` on a duplicate key or a value
 /// too large for a leaf page.

@@ -2239,3 +2239,52 @@ test "prepared statements bind parameters across DML, WHERE, subqueries and reus
         db.rollback_tx(move tx3)
     }
 }
+
+test "Snapshot leaf merge commits disjoint row updates on one leaf and conflicts overlapping keys" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-leaf-merge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        defer Db.close(move db2)
+
+        t_changed(db1.exec("CREATE TABLE lm (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db1.exec("INSERT INTO lm VALUES (1, 'x'), (2, 'x'), (3, 'x')")?)?
+        match Db.checkpoint(mut db1)? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+
+        // Both snapshot the same single leaf page, then update different rows.
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        assert t_affected(tx1.exec(db1, "UPDATE lm SET v = 'one' WHERE id = 1")?)? == 1
+        assert t_affected(tx2.exec(db2, "UPDATE lm SET v = 'two' WHERE id = 2")?)? == 1
+        let _ = t_committed(db1.commit_tx(move tx1)?)?
+        // Row-level leaf merge keeps tx1's row 1 change and applies tx2's row 2.
+        let _ = t_committed(db2.commit_tx(move tx2)?)?
+        let (_, rows) = t_rows(db1.exec("SELECT id, v FROM lm ORDER BY id")?)?
+        assert rows.len() == 3
+        assert t_is_text(rows[0][1], "one")
+        assert t_is_text(rows[1][1], "two")
+        assert t_is_text(rows[2][1], "x")
+
+        // Updating the same key concurrently must still conflict.
+        let tx3 = db1.begin_tx(.Snapshot)?
+        let tx4 = db2.begin_tx(.Snapshot)?
+        assert t_affected(tx3.exec(db1, "UPDATE lm SET v = 'a' WHERE id = 1")?)? == 1
+        assert t_affected(tx4.exec(db2, "UPDATE lm SET v = 'b' WHERE id = 1")?)? == 1
+        let _ = t_committed(db1.commit_tx(move tx3)?)?
+        assert t_conflict(db2.commit_tx(move tx4)?)
+
+        // Serializable transactions stay page-level strict even for disjoint keys.
+        let tx5 = db1.begin_tx(.Serializable)?
+        let tx6 = db2.begin_tx(.Snapshot)?
+        assert t_affected(tx6.exec(db2, "UPDATE lm SET v = 'three' WHERE id = 3")?)? == 1
+        assert t_affected(tx5.exec(db1, "UPDATE lm SET v = 'two-b' WHERE id = 2")?)? == 1
+        let _ = t_committed(db2.commit_tx(move tx6)?)?
+        assert t_conflict(db1.commit_tx(move tx5)?)
+    }
+}

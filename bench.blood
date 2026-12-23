@@ -412,6 +412,59 @@ priv fn mw_line(mut out: str, mode: str, workers: u64, txns: u64, committed: u64
     out.push(" tx/s)\n")
 }
 
+/// Runs one multi-writer phase on `path` using `workers` worker processes and
+/// returns aggregated stats. Removes the phase database before/after.
+priv fn mw_run_phase(exe: str, path: str, mode: str, workers: u64, txns: u64) -> MwStats needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    mw_cleanup_db(path)?
+    mw_setup(path, mode, workers, txns)?
+    let cmds: Vec<std.sys.Command> = Vec.new()
+    let w: u64 = 0
+    while w < workers {
+        let cmd: std.sys.Command = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--bench-worker")
+        std.sys.arg(mut cmd, path)
+        std.sys.arg(mut cmd, mode)
+        std.sys.arg(mut cmd, "${w}")
+        std.sys.arg(mut cmd, "${txns}")
+        cmds.push(move cmd)
+        w += 1
+    }
+    let t0 = bench_now()
+    let outputs: Vec<std.sys.Output> = try {
+        std.sys.run_batch(cmds, workers)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    let t1 = bench_now()
+    let committed: u64 = 0
+    let conflicts: u64 = 0
+    let attempts: u64 = 0
+    let vi: u64 = 0
+    while vi < outputs.len() {
+        let outv = outputs[vi]
+        match outv.status {
+            std.sys.Exit.Code { code } => {
+                if code != 0 {
+                    if outv.stderr.len() > 0 {
+                        fail Error.Sql { msg: outv.stderr.clone() }
+                    }
+                    fail Error.Sql { msg: "multiwriter worker failed" }
+                }
+            },
+            _ => fail Error.Io,
+        }
+        match mw_parse_stats(outv.stdout) {
+            .Some(st) => {
+                committed += st.committed
+                conflicts += st.conflicts
+                attempts += st.attempts
+            },
+            .None => fail Error.Sql { msg: "invalid multiwriter worker stats" },
+        }
+        vi += 1
+    }
+    mw_cleanup_db(path)?
+    MwStats { committed, conflicts, attempts, elapsed_ns: t1 - t0 }
+}
+
 /// Multi-writer benchmark over three contention patterns:
 /// Workers prepare their `UPDATE` once per process and bind values with
 /// `Prepared.bind` on every attempt (no per-transaction SQL parsing).
@@ -432,54 +485,48 @@ pub fn multiwriter_report(base_path: str, workers_input: u64, txns_input: u64) -
     } catch { std.sys.IoError { .. } => fail Error.Io }
     for mode in modes {
         let path: str = "${base_path}.${mode}"
-        mw_cleanup_db(path)?
-        mw_setup(path, mode, workers, txns)?
-        let cmds: Vec<std.sys.Command> = Vec.new()
-        let w: u64 = 0
-        while w < workers {
-            let cmd: std.sys.Command = std.sys.command(exe)
-            std.sys.arg(mut cmd, "--bench-worker")
-            std.sys.arg(mut cmd, path)
-            std.sys.arg(mut cmd, mode)
-            std.sys.arg(mut cmd, "${w}")
-            std.sys.arg(mut cmd, "${txns}")
-            cmds.push(move cmd)
-            w += 1
-        }
-        let t0 = bench_now()
-        let outputs: Vec<std.sys.Output> = try {
-            std.sys.run_batch(cmds, workers)?
-        } catch { std.sys.IoError { .. } => fail Error.Io }
-        let t1 = bench_now()
-        let committed: u64 = 0
-        let conflicts: u64 = 0
-        let attempts: u64 = 0
-        let vi: u64 = 0
-        while vi < outputs.len() {
-            let outv = outputs[vi]
-            match outv.status {
-                std.sys.Exit.Code { code } => {
-                    if code != 0 {
-                        if outv.stderr.len() > 0 {
-                            fail Error.Sql { msg: outv.stderr.clone() }
-                        }
-                        fail Error.Sql { msg: "multiwriter worker failed" }
-                    }
-                },
-                _ => fail Error.Io,
-            }
-            match mw_parse_stats(outv.stdout) {
-                .Some(st) => {
-                    committed += st.committed
-                    conflicts += st.conflicts
-                    attempts += st.attempts
-                },
-                .None => fail Error.Sql { msg: "invalid multiwriter worker stats" },
-            }
-            vi += 1
-        }
-        mw_line(mut out, mode, workers, txns, committed, conflicts, attempts, t1 - t0)
-        mw_cleanup_db(path)?
+        let st = mw_run_phase(exe, path, mode, workers, txns)?
+        mw_line(mut out, mode, workers, txns, st.committed, st.conflicts, st.attempts, st.elapsed_ns)
+    }
+    out
+}
+
+/// Runs the `disjoint` phase at 1/2/4/8/16 workers (same `txns` per worker)
+/// and prints throughput plus speedup relative to one worker.
+pub fn scaling_report(base_path: str, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let txns: u64 = if txns_input < 1 { 1 } else { txns_input }
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    let path: str = "${base_path}.scaling"
+    let out: str = ""
+    let counts: Vec<u64> = [1, 2, 4, 8, 16]
+    let base_rate: u64 = 0
+    let ci: u64 = 0
+    while ci < counts.len() {
+        let workers = counts[ci]
+        let st = mw_run_phase(exe, path, "disjoint", workers, txns)?
+        let rate = if st.elapsed_ns == 0 { 0 } else { st.committed * 1_000_000_000 / st.elapsed_ns }
+        if ci == 0 { base_rate = rate }
+        let pct = if base_rate == 0 { 0 } else { rate * 100 / base_rate }
+        out.push("scaling_disjoint: workers=")
+        std.text.push_u64(mut out, workers)
+        out.push(" txns=")
+        std.text.push_u64(mut out, txns)
+        out.push(" committed=")
+        std.text.push_u64(mut out, st.committed)
+        out.push(" conflicts=")
+        std.text.push_u64(mut out, st.conflicts)
+        out.push(" attempts=")
+        std.text.push_u64(mut out, st.attempts)
+        out.push(" in ")
+        std.text.push_u64(mut out, st.elapsed_ns / 1000)
+        out.push(" us (")
+        std.text.push_u64(mut out, rate)
+        out.push(" tx/s, speedup=")
+        std.text.push_u64(mut out, pct)
+        out.push("% vs 1 worker)\n")
+        ci += 1
     }
     out
 }

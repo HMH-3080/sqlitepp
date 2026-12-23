@@ -511,7 +511,7 @@ priv fn snap_any_active(e: view Engine) -> bool needs { std.sys.Fs } fails { Err
 /// Scans WAL records starting at `start_pos` (which must be a committed-record
 /// boundary) up to `wal_size`, applying committed transactions to the in-memory
 /// index and cutting any torn/uncommitted tail. Sets `wal_end`.
-priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64) needs { std.sys.Fs } fails { Error } {
+priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64, verify_pages: bool) needs { std.sys.Fs } fails { Error } {
     let pending: Vec<PendingPage> = []
     let pending_txid: u64 = 0
     let pos: u64 = start_pos
@@ -528,14 +528,16 @@ priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64) needs { std.
             if head.len != PAGE_SIZE.to_u32() { break }
             let payload_at: u64 = pos + RECORD_HEADER_SIZE
             if payload_at + PAGE_SIZE > wal_size { break }
-            let payload = std.bytes.Bytes.with_capacity(PAGE_SIZE)
-            let got_p = read_into_raw(e.wal_raw, payload_at, PAGE_SIZE, mut payload)?
-            if got_p != PAGE_SIZE { break }
-            if !record_crc_ok(hdr.view_of(), head, payload.view_of()) { break }
             // txid <= last_txid is a stale record left after a checkpoint
             // header rewrite (crash before WAL truncation): treat as torn tail.
             if head.txid <= e.last_txid { break }
             if pending.len() > 0 && pending_txid != head.txid { break }
+            if verify_pages {
+                let payload = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+                let got_p = read_into_raw(e.wal_raw, payload_at, PAGE_SIZE, mut payload)?
+                if got_p != PAGE_SIZE { break }
+                if !record_crc_ok(hdr.view_of(), head, payload.view_of()) { break }
+            }
             pending_txid = head.txid
             pending.push(PendingPage { page: head.page_no, offset: payload_at })
             pos = payload_at + PAGE_SIZE
@@ -624,7 +626,7 @@ priv fn init_engine(mut e: Engine) needs { std.sys.Fs } fails { Error } {
     e.last_txid = header.base_txid
     e.page_count = header.base_pages
     e.wal_end = WAL_HEADER_SIZE
-    scan_wal_from(mut e, WAL_HEADER_SIZE, wal_size)?
+    scan_wal_from(mut e, WAL_HEADER_SIZE, wal_size, true)?
     validate_main_checksum(e)?
 }
 
@@ -649,9 +651,9 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs } fails { Error } {
         e.versions.clear()
         e.sizes.clear()
         e.wal_end = WAL_HEADER_SIZE
-        scan_wal_from(mut e, WAL_HEADER_SIZE, wal_size)?
+        scan_wal_from(mut e, WAL_HEADER_SIZE, wal_size, false)?
     } else if wal_size > e.wal_end {
-        scan_wal_from(mut e, e.wal_end, wal_size)?
+        scan_wal_from(mut e, e.wal_end, wal_size, false)?
     } else if wal_size < e.wal_end {
         fail Error.Corrupt
     }
@@ -993,28 +995,75 @@ pub fn WriteTx.cache_len(tx: WriteTx) -> u64 { tx.cache.len() }
 
 /// Whether `tx` conflicts with versions currently in `e` (write set always,
 /// read set too for `.Serializable`).
-priv fn validate_conflict(e: view Engine, tx: WriteTx) -> bool {
+/// Resolves write conflicts against the refreshed index. Returns `true` when
+/// the transaction must abort with `.Conflict`. Snapshot transactions try a
+/// row-level merge for leaf pages: if a newer commit changed only inline values
+/// of disjoint keys on the same leaf (same key set/order), the transaction's
+/// dirty leaf is merged onto the latest leaf and can commit. Serializable
+/// transactions stay page-level.
+priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> bool needs { std.sys.Fs } fails { Error } {
     let baseline: u64 = tx.snapshot
     let dirty_pages: Vec<u64> = tx.dirty.keys()
-    let conflict = false
+    let write_conflict = false
     for i in 0..dirty_pages.len() {
-        if latest_tx(e, dirty_pages[i]) > baseline { conflict = true }
+        if latest_tx(e, dirty_pages[i]) > baseline { write_conflict = true }
     }
-    if !conflict && tx.mode is .Serializable {
-        let read_pages: Vec<u64> = tx.reads.items()
-        for i in 0..read_pages.len() {
-            let p = read_pages[i]
-            if !tx.dirty.contains(p) && latest_tx(e, p) > baseline { conflict = true }
+    if !write_conflict {
+        if tx.mode is .Serializable {
+            let read_pages: Vec<u64> = tx.reads.items()
+            for i in 0..read_pages.len() {
+                let p = read_pages[i]
+                if !tx.dirty.contains(p) && latest_tx(e, p) > baseline { return true }
+            }
+        }
+        return false
+    }
+    if tx.mode is .Serializable { return true }
+    for i in 0..dirty_pages.len() {
+        let p = dirty_pages[i]
+        if latest_tx(e, p) > baseline {
+            // A commit that also rewrote catalog page 0 (VACUUM, splits/merges,
+            // freelist or DDL changes) is structural: do not merge leaf values.
+            if latest_tx(e, p) == latest_tx(e, 0) { return true }
+            let base_opt: Option<Vec<u8>> = try {
+                .Some(Engine.read_page(e, baseline, p)?)
+            } catch {
+                Error.NotFound => .None,
+                err => fail err,
+            }
+            let bv = match base_opt {
+                .Some(v) => v,
+                .None => return true,
+            }
+            let latest_opt: Option<Vec<u8>> = try {
+                .Some(Engine.read_page(e, e.last_txid, p)?)
+            } catch {
+                Error.NotFound => .None,
+                err => fail err,
+            }
+            let lv = match latest_opt {
+                .Some(v) => v,
+                .None => return true,
+            }
+            match tx.dirty.get_cloned(p) {
+                .Some(dv) => {
+                    match btree_merge_leaf_values(move bv, move dv, move lv)? {
+                        .Some(merged) => { tx.dirty.insert(p, move merged) },
+                        .None => return true,
+                    }
+                },
+                .None => {},
+            }
         }
     }
-    conflict
+    false
 }
 
 /// Validates `tx` against the current in-memory index and, if it does not
 /// conflict, appends its frames plus commit record to the WAL, syncs, and
 /// publishes the new versions. Caller holds the commit lock when shared.
 priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs } fails { Error } {
-    if validate_conflict(e, tx) { return .Conflict }
+    if resolve_conflicts(e, mut tx)? { return .Conflict }
     let dirty_pages: Vec<u64> = tx.dirty.keys()
     let txid: u64 = e.last_txid + 1
     let new_pages: u64 = match tx.trim_pages {

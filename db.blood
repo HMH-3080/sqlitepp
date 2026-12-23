@@ -2119,6 +2119,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     }
     let affected = old_rows.len()
     let new_rows: Vec<PreparedInsert> = []
+    let keys_changed = false
     let i: u64 = 0
     while i < old_rows.len() {
         let nr = old_rows[i].row.clone()
@@ -2137,6 +2138,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
                 .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
             }
         }
+        if new_key != old_rows[i].key { keys_changed = true }
         new_rows.push(PreparedInsert { key: new_key, row: nr })
         i += 1
     }
@@ -2172,35 +2174,60 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     }
     check_unique_rows(e, mut tx, catalog, catalog.tables[ti].root, table_name, cols, new_rows, old_ids)?
     let roots_changed = false
-    let oi: u64 = 0
-    while oi < old_rows.len() {
-        let key = old_rows[oi].key
-        if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, old_rows[oi].row)? {
-            roots_changed = true
+    if !keys_changed {
+        // Common case: no INTEGER PRIMARY KEY change. Replace each row's value
+        // in place through btree_put (no delete/merge/reinsert pass).
+        let ri: u64 = 0
+        while ri < old_rows.len() {
+            let key = old_rows[ri].key
+            if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, old_rows[ri].row)? {
+                roots_changed = true
+            }
+            let cell = encode_row(new_rows[ri].row)
+            let old_root = catalog.tables[ti].root
+            let put_root = btree_put(e, mut tx, old_root, key, cell.view_of())?
+            if put_root != old_root {
+                catalog.tables[ti].root = put_root
+                roots_changed = true
+            }
+            if add_row_indexes(e, mut tx, mut catalog, table_name, cols, key, new_rows[ri].row)? {
+                roots_changed = true
+            }
+            ri += 1
         }
-        let old_root = catalog.tables[ti].root
-        let del = btree_delete(e, mut tx, old_root, key)?
-        if !del.removed { fail Error.Corrupt }
-        if del.root != old_root {
-            catalog.tables[ti].root = del.root
-            roots_changed = true
+    } else {
+        // Key-changing update (for example moving INTEGER PRIMARY KEY rows or
+        // swapping keys): delete all old rows before inserting new keys.
+        let oi: u64 = 0
+        while oi < old_rows.len() {
+            let key = old_rows[oi].key
+            if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, old_rows[oi].row)? {
+                roots_changed = true
+            }
+            let old_root = catalog.tables[ti].root
+            let del = btree_delete(e, mut tx, old_root, key)?
+            if !del.removed { fail Error.Corrupt }
+            if del.root != old_root {
+                catalog.tables[ti].root = del.root
+                roots_changed = true
+            }
+            oi += 1
         }
-        oi += 1
-    }
-    let ni: u64 = 0
-    while ni < new_rows.len() {
-        let key = new_rows[ni].key
-        let cell = encode_row(new_rows[ni].row)
-        let old_root = catalog.tables[ti].root
-        let ins = btree_insert(e, mut tx, old_root, key, cell.view_of())?
-        if ins != old_root {
-            catalog.tables[ti].root = ins
-            roots_changed = true
+        let ni: u64 = 0
+        while ni < new_rows.len() {
+            let key = new_rows[ni].key
+            let cell = encode_row(new_rows[ni].row)
+            let old_root = catalog.tables[ti].root
+            let ins = btree_insert(e, mut tx, old_root, key, cell.view_of())?
+            if ins != old_root {
+                catalog.tables[ti].root = ins
+                roots_changed = true
+            }
+            if add_row_indexes(e, mut tx, mut catalog, table_name, cols, key, new_rows[ni].row)? {
+                roots_changed = true
+            }
+            ni += 1
         }
-        if add_row_indexes(e, mut tx, mut catalog, table_name, cols, key, new_rows[ni].row)? {
-            roots_changed = true
-        }
-        ni += 1
     }
     if roots_changed {
         write_catalog_roots(e, mut tx, catalog)?
