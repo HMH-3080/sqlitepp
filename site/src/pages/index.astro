@@ -1,0 +1,224 @@
+---
+import Base from '../layouts/Base.astro';
+import BenchmarkTabs from '../components/BenchmarkTabs.astro';
+import CodeTabs from '../components/CodeTabs.astro';
+import ArchitectureDiagram from '../components/ArchitectureDiagram.astro';
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+const repo = 'https://github.com/HMH-3080/sqlitepp';
+const docs = {
+  readme: `${repo}/blob/main/README.md`,
+  benchmarks: `${repo}/blob/main/BENCHMARKS.md`,
+  design: `${repo}/blob/main/DESIGN.md`,
+  examples: `${repo}/blob/main/examples/README.md`,
+  issues: `${repo}/issues`,
+  blood: 'https://blood-lang.org/',
+};
+---
+<Base>
+  <a class="skip-link" href="#main">skip to content</a>
+
+  <header class="site-header">
+    <div class="container">
+      <nav class="nav" aria-label="Primary">
+        <a class="brand" href="#top" aria-label="Sqlite++ home">
+          <img src={`${base}mark.svg`} width="34" height="34" alt="" />
+          <span>sqlite++</span>
+        </a>
+        <div class="nav-links">
+          <a href="#why">why</a>
+          <a href="#benchmarks">benchmarks</a>
+          <a href="#stack">inside</a>
+          <a href="#start">quickstart</a>
+          <a class="nav-ext" href={repo}>github</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container">
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <h1>many writers. <span class="stamp-word">one file.</span></h1>
+            <p class="lede">An embedded database built in Blood where concurrent transactions commit optimistically.</p>
+            <div class="actions">
+              <a class="btn btn-primary" href={repo}>read the source</a>
+              <a class="btn btn-ghost" href="#benchmarks">see the benchmarks</a>
+            </div>
+          </div>
+
+          <figure class="hero-panel" aria-label="Real SQL query and query plan">
+            <div class="panel-head">
+              <span class="panel-file">orders.sql</span>
+              <span>explain query plan</span>
+            </div>
+            <pre><code>EXPLAIN QUERY PLAN
+SELECT o.id, o.qty, p.name
+FROM orders o JOIN products p ON p.id = o.product_id
+WHERE o.account_id = ?
+ORDER BY o.id DESC LIMIT 5;</code></pre>
+            <div class="plan-output">
+              <p><span class="plan-n">1</span><span>SEARCH orders USING INDEX idx_orders_account (account_id=?)</span></p>
+              <p><span class="plan-n">2</span><span>SEARCH products USING INTEGER PRIMARY KEY (rowid=?)</span></p>
+              <p><span class="plan-n">3</span><span>USE INDEX idx_orders_account FOR ORDER BY</span></p>
+            </div>
+            <figcaption>Verified in the test suite. With the ordered composite index, this benchmark join read fell from 151 µs to 17.7 µs.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="why">
+      <div class="container">
+        <div class="section-head">
+          <h2>sqlite has one writer. we made room for more.</h2>
+          <p>Writes in SQLite serialize behind one writer lock. Sqlite++ lets writers run against a snapshot, then validates pages at commit so disjoint work survives together.</p>
+        </div>
+
+        <div class="why-grid">
+          <div>
+            <ol class="pipeline">
+              <li>
+                <strong>snapshot</strong>
+                <span>each writer begins from the latest committed snapshot; readers pin a snapshot and never block writers.</span>
+              </li>
+              <li>
+                <strong>execute</strong>
+                <span>SQL runs against local dirty pages. No global writer lock is held while the transaction works.</span>
+              </li>
+              <li>
+                <strong>validate</strong>
+                <span>commit checks page versions. Disjoint leaf updates and inserts merge three ways; overlapping keys conflict and retry.</span>
+              </li>
+              <li>
+                <strong>sync</strong>
+                <span>WAL records append under one short publish lock. One leader fsync covers concurrent writers as a group.</span>
+              </li>
+            </ol>
+            <p class="why-note">This is a local, single node engine. It does not read SQLite files and it is not distributed.</p>
+          </div>
+          <ArchitectureDiagram />
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-surface" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <h2>what the harness measured.</h2>
+          <p>No hand picked demos. The same workload runs on both engines, and the benchmark checks balances, stock and final tables.</p>
+        </div>
+        <BenchmarkTabs />
+      </div>
+    </section>
+
+    <section class="section" id="stack">
+      <div class="container">
+        <div class="section-head">
+          <h2>a small engine with sharp tools.</h2>
+          <p>The repository is a working engine, SQL layer, CLI, C ABI and three language drivers. These are the pieces that exist today.</p>
+        </div>
+
+        <div class="stack-layout">
+          <div class="stack-aside">
+            <img src={`${base}mark.svg`} width="112" height="112" alt="Sqlite++ mark" />
+            <p>Written in Blood. Tested with model checks, crash injection, fault sweeps and differential SQL runs against SQLite3.</p>
+          </div>
+
+          <dl class="spec-list">
+            <div class="spec-row">
+              <dt>engine</dt>
+              <dd>4 KiB pages, WAL v2 with CRC-32, snapshot isolation, 256 read snapshots, online checkpoint, WAL-direct group commit.</dd>
+            </div>
+            <div class="spec-row">
+              <dt>indexes</dt>
+              <dd>Ordered B+ tree indexes. Composite indexes nest one level per indexed column for prefix and range scans, full tuple uniqueness and ordered reads. EXPLAIN QUERY PLAN is built into the shell and drivers.</dd>
+            </div>
+            <div class="spec-row">
+              <dt>sql</dt>
+              <dd>Joins including right and full outer, USING, CTEs, views, correlated subqueries, UNION and set operations, UPSERT, CHECK, foreign key restrict, AUTOINCREMENT, aggregates, scalar expressions and prepared bindings.</dd>
+            </div>
+            <div class="spec-row">
+              <dt>drivers</dt>
+              <dd>Stateful C ABI, Python DB-API with prepared statement cache, Node addon, Go cgo package, interactive CLI and REPL, binary backup and restore.</dd>
+            </div>
+            <div class="spec-row">
+              <dt>durability</dt>
+              <dd>Per-page checksums, checksum sidecars, torn-tail and torn-header recovery, poisoned handles on IO faults, online checkpoint and atomic SQL restore. FULL sync is the default.</dd>
+            </div>
+            <div class="spec-row">
+              <dt>proof</dt>
+              <dd>119 Blood tests, 29 driver tests, 72 differential SQL statements across 4 seeds, C stateful example and zero lint findings.</dd>
+            </div>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-tight" id="start">
+      <div class="container">
+        <div class="section-head">
+          <h2>start in one shell.</h2>
+          <p>Build with Blood 0.0.20, then drive the engine from the CLI or a driver. The repository holds the full build notes and API details.</p>
+        </div>
+        <CodeTabs />
+        <div class="quick-foot">
+          <a class="text-link" href={docs.readme}>README</a>
+          <a class="text-link" href={docs.design}>design and file formats</a>
+          <a class="text-link" href={docs.benchmarks}>raw benchmark runs</a>
+          <a class="text-link" href={docs.examples}>examples and web stress tests</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section limits" id="limits">
+      <div class="container">
+        <div class="limits-grid">
+          <div>
+            <div class="section-head">
+              <h2>what it does not do yet.</h2>
+            </div>
+            <p class="lede">An early preview. These are the gaps tracked before v1.0.</p>
+          </div>
+          <ul class="limits-list">
+            <li><strong>page cache.</strong> Still per transaction. Auto commit reads start a fresh cache, and a shared cache is roadmap.</li>
+            <li><strong>WAL.</strong> Full 4 KiB pages per commit. Write throughput tracks commit fsync, and checkpoints rewrite the main file and checksum sidecar.</li>
+            <li><strong>hot keys.</strong> Same row conflicts retry. One hot transaction can stretch tail latency even when disjoint work commits in parallel.</li>
+            <li><strong>planner.</strong> No cost model. Non primary key joins materialize and nested loop, and index ordered reads are limited to integer columns in one direction.</li>
+            <li><strong>SQL.</strong> Recursive CTE, foreign key actions, INSERT SELECT, RETURNING, aggregate expressions, joins in UPDATE and DELETE, table level composite keys, SAVEPOINT and LIKE ESCAPE are not in yet.</li>
+            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT8 has no CAT7 migration. Binary backup requires no active transactions, and snapshot slots are fixed at 256.</li>
+            <li><strong>release.</strong> CI and performance gates are still being wired up. Metrics, tracing, license and changelog are not in the repository yet.</li>
+          </ul>
+          <div class="limits-actions">
+            <a class="btn btn-primary" href={docs.benchmarks}>read the benchmarks</a>
+            <a class="btn btn-ghost" href={docs.design}>read the design</a>
+            <a class="btn btn-ghost" href={docs.issues}>open issues</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <img src={`${base}mark.svg`} width="48" height="48" alt="Sqlite++ mark" />
+          <span class="footer-wordmark">sqlite++</span>
+        </div>
+        <div class="footer-links">
+          <a href={repo}>source</a>
+          <a href={docs.readme}>readme</a>
+          <a href={docs.benchmarks}>benchmarks</a>
+          <a href={docs.design}>design</a>
+          <a href={docs.examples}>examples</a>
+          <a href={docs.blood}>blood language</a>
+        </div>
+        <p class="footer-fine">Early preview, not production software. Benchmarks run on a local encrypted btrfs NVMe volume. This site is built with Astro and lives in the repository under site/.</p>
+      </div>
+    </div>
+  </footer>
+</Base>

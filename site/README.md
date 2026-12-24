@@ -1,0 +1,26 @@
+# Sqlite++ landing page (Astro)
+
+Static landing page for the project, inspired by the dark, typographic style of
+[blood-lang.org](https://blood-lang.org/). Built with Astro and deployed to
+GitHub Pages at <https://hmh-3080.github.io/sqlitepp/>.
+
+## Local development
+
+```sh
+cd site
+npm ci
+npm run dev      # http://localhost:4321/sqlitepp/
+npm run build    # static output in site/dist
+npm run preview
+```
+
+The site uses `base: '/sqlitepp/'` so links and assets resolve on the project
+Pages URL. Source files live in `src/`, static assets (mark, favicon, official
+logo) in `public/`, and the Hallmark design tokens/stylesheet in
+`src/styles/global.css`.
+
+## Deployment
+
+Pushing changes under `site/` (or running the workflow manually) triggers
+`.github/workflows/deploy-pages.yml`, which builds with `npm ci` and deploys
+`site/dist` through GitHub Pages actions.

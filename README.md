@@ -16,6 +16,11 @@
   <img alt="Status" src="https://img.shields.io/badge/status-prototype%20%E2%86%92%20v1.0-orange">
 </p>
 
+<p>
+  <a href="https://hmh-3080.github.io/sqlitepp/"><b>Landing page and benchmark explorer</b></a>
+  · built with Astro in <code>site/</code>
+</p>
+
 > **Scope:** local, embedded, single-server database. It targets SQLite WAL's real pain points — one writer at a time, `SQLITE_BUSY` retries, and transaction locks held across app work — not distributed systems and not SQLite byte-format compatibility.
 
 ---
@@ -307,6 +312,7 @@ sqlpp_close(conn);
 | `c_api.blood`, `c_api_state.blood` | one-shot `sqlpp_query` + stateful C ABI |
 | `python/`, `node/`, `go/sqlpp/` | Python DB-API, Node N-API/addon JS wrapper, Go cgo package |
 | `examples/`, `examples/web/` | CLI/demo scripts, comparison harnesses, FastAPI/Express samples, k6 load tests + SQLite equivalents |
+| `site/` | Astro landing page and benchmark explorer (deployed to GitHub Pages, built by `.github/workflows/deploy-pages.yml`) |
 | `*_tests.blood` | 100 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API) |
 | `DESIGN.md`, `BENCHMARKS.md` | architecture/file formats/limits and full benchmark history/methodology |
 

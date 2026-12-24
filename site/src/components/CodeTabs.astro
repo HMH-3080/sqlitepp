@@ -1,0 +1,135 @@
+---
+const snippets = [
+  {
+    id: 'shell',
+    label: 'shell',
+    title: 'Clone, check, build, run',
+    code: `git clone https://github.com/HMH-3080/sqlitepp.git
+cd sqlitepp
+blood check
+blood lint *.blood
+blood test
+blood build sqlpp.main -o sqlpp
+./sqlpp app.db "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES (1, 'Ada'); SELECT * FROM users;"`,
+  },
+  {
+    id: 'python',
+    label: 'Python',
+    title: 'Python DB-API driver',
+    code: `import sqlpp
+
+with sqlpp.connect("app.db", shared=True) as conn:
+    conn.execute("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)")
+    conn.begin()
+    conn.execute("INSERT INTO notes VALUES (?, ?)", (1, "hello"))
+    conn.commit()
+    print(conn.execute("SELECT id, body FROM notes").fetchall())`,
+  },
+  {
+    id: 'go',
+    label: 'Go',
+    title: 'Go cgo driver',
+    code: `package main
+
+import (
+    "fmt"
+    "sqlpp"
+)
+
+func main() {
+    c, err := sqlpp.Open("app.db", sqlpp.Shared(true))
+    if err != nil {
+        panic(err)
+    }
+    defer c.Close()
+    rows, err := c.Query("SELECT id, name FROM users ORDER BY id")
+    if err != nil {
+        panic(err)
+    }
+    fmt.Println(rows.Data)
+}`,
+  },
+];
+---
+<div class="code-shell" data-code-root>
+  <div class="code-bar">
+    <div class="code-tabs" role="tablist" aria-label="Quickstart code examples">
+      {snippets.map((snippet, index) => (
+        <button
+          type="button"
+          class="code-tab"
+          role="tab"
+          id={`code-tab-${snippet.id}`}
+          data-code-tab={snippet.id}
+          aria-controls={`code-panel-${snippet.id}`}
+          aria-selected={index === 0 ? 'true' : 'false'}
+        >
+          {snippet.label}
+        </button>
+      ))}
+    </div>
+    <button type="button" class="copy-btn" data-copy-code>copy example</button>
+  </div>
+
+  {snippets.map((snippet) => (
+    <pre
+      class="code-panel"
+      id={`code-panel-${snippet.id}`}
+      data-code-panel={snippet.id}
+      role="tabpanel"
+      aria-labelledby={`code-tab-${snippet.id}`}
+      tabindex="0"
+    ><code>{snippet.code}</code></pre>
+  ))}
+  <p class="copy-status" data-copy-status aria-live="polite"></p>
+</div>
+
+<script>
+  const root = document.querySelector('[data-code-root]');
+  if (root) {
+    const tabs = Array.from(root.querySelectorAll('[data-code-tab]'));
+    const panels = Array.from(root.querySelectorAll('[data-code-panel]'));
+    const status = root.querySelector('[data-copy-status]');
+    const copyButton = root.querySelector('[data-copy-code]');
+    let activeId = tabs[0].getAttribute('data-code-tab');
+    const select = (id, focus = false) => {
+      activeId = id;
+      for (const tab of tabs) {
+        const active = tab.getAttribute('data-code-tab') === id;
+        tab.setAttribute('aria-selected', active ? 'true' : 'false');
+        tab.tabIndex = active ? 0 : -1;
+        if (active && focus) tab.focus();
+      }
+      for (const panel of panels) {
+        panel.hidden = panel.getAttribute('data-code-panel') !== id;
+      }
+      if (status) status.textContent = '';
+    };
+    tabs.forEach((tab, index) => {
+      tab.addEventListener('click', () => select(tab.getAttribute('data-code-tab')));
+      tab.addEventListener('keydown', (event) => {
+        let next = index;
+        if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = tabs.length - 1;
+        else return;
+        event.preventDefault();
+        select(tabs[next].getAttribute('data-code-tab'), true);
+      });
+    });
+    if (copyButton) {
+      copyButton.addEventListener('click', async () => {
+        const panel = root.querySelector(`[data-code-panel="${activeId}"] code`);
+        if (!panel) return;
+        try {
+          await navigator.clipboard.writeText(panel.textContent || '');
+          if (status) status.textContent = 'copied to clipboard';
+        } catch (_) {
+          if (status) status.textContent = 'copy unavailable, select the code manually';
+        }
+      });
+    }
+    select(activeId);
+  }
+</script>
