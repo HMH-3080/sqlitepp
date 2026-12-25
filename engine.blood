@@ -137,6 +137,15 @@ pub struct ReadTx {
     priv snap_token: u64
 }
 
+/// A snapshot page cached by its committed version key and logical page count.
+/// Both must match before the cached bytes may be served; this invalidates the
+/// entry across commits, checkpoints and VACUUM page-count shrink/regrow.
+pub struct CacheEntry {
+    pub key: u64
+    pub pages: u64
+    pub data: Vec<u8>
+}
+
 /// A write transaction: a snapshot, a private set of dirty pages, and the pages
 /// it read (kept for `.Serializable` validation). Consumed by
 /// `Engine.commit` or `Engine.rollback`.
@@ -149,7 +158,7 @@ pub struct WriteTx {
     priv reads: Set<u64>
     priv snap_slot: u64
     priv snap_token: u64
-    priv cache: Map<u64, Vec<u8>>
+    priv cache: Map<u64, CacheEntry>
     priv cache_hits: u64
     priv cache_misses: u64
     /// Optional final page count requested via `WriteTx.set_page_count`
@@ -1857,6 +1866,25 @@ pub fn Engine.page_version_key(e: view Engine, snapshot: u64, page: u64) -> u64 
     }
 }
 
+/// Logical page count visible at `snapshot` (used to validate cached pages
+/// after VACUUM shrink/regrow).
+pub fn Engine.pages_visible(e: view Engine, snapshot: u64) -> u64 { pages_at(e, snapshot) }
+
+/// A cached page only when its version key and page bound match `snapshot`.
+priv fn cached_snapshot_page(e: view Engine, tx: WriteTx, snapshot: u64, page: u64) -> Option<Vec<u8>> {
+    match tx.cache.get_cloned(page) {
+        .Some(entry) => {
+            let pages = pages_at(e, snapshot)
+            if entry.key == Engine.page_version_key(e, snapshot, page) && entry.pages == pages && page < pages {
+                .Some(entry.data)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
 /// Reads `page` at the read transaction's snapshot.
 pub fn ReadTx.read(r: ReadTx, e: view Engine, page: u64) -> Vec<u8> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     Engine.read_page(e, r.snapshot, page)?
@@ -1919,6 +1947,33 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
         cache_misses: 0,
         trim_pages: .None,
     }
+}
+
+/// Starts an optimistic write transaction carrying an existing validated page
+/// cache across auto-commit reads (avoids re-decoding repeatedly read pages).
+pub fn Engine.begin_write_cached(mut e: Engine, mode: Isolation, move cache: Map<u64, CacheEntry>) -> WriteTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let tx = Engine.begin_write(mut e, mode)?
+    tx.cache = move cache
+    tx
+}
+
+/// Discards a transaction and returns its still-valid page cache for reuse.
+pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> Map<u64, CacheEntry> needs { std.sys.Fs, ShmLockSys } {
+    let WriteTx {
+        snapshot: _, handle, mode: _, max_page: _, dirty: _, reads: _,
+        snap_slot, snap_token, cache, cache_hits: _, cache_misses: _, trim_pages: _,
+    } = move tx
+    if e.shared {
+        let locked: bool = shared_lock_quiet(e)
+        let _ = snap_release(e, snap_slot, snap_token)
+        if locked {
+            maybe_gc_lanes(e)
+            shared_unlock(e)
+        }
+        return cache
+    }
+    let _ = e.active.remove(handle)
+    cache
 }
 
 /// The snapshot transaction id a read handle is pinned at.
@@ -2005,7 +2060,7 @@ pub fn WriteTx.read(mut tx: WriteTx, e: view Engine, page: u64) -> Vec<u8> needs
         .Some(data) => return data,
         .None => {},
     }
-    match tx.cache.get_cloned(page) {
+    match cached_snapshot_page(e, tx, tx.snapshot, page) {
         .Some(data) => {
             tx.cache_hits += 1
             return data
@@ -2022,7 +2077,9 @@ pub fn WriteTx.read(mut tx: WriteTx, e: view Engine, page: u64) -> Vec<u8> needs
             let _ = evicted
         }
     }
-    tx.cache.insert(page, data.clone())
+    let key = Engine.page_version_key(e, tx.snapshot, page)
+    let pages = pages_at(e, tx.snapshot)
+    tx.cache.insert(page, CacheEntry { key, pages, data: data.clone() })
     data
 }
 
@@ -2072,7 +2129,7 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
             // A commit that also rewrote catalog page 0 (VACUUM, splits/merges,
             // freelist or DDL changes) is structural: do not merge leaf values.
             if latest_tx(e, p) == latest_tx(e, 0) { return .Conflict }
-            let base_opt: Option<Vec<u8>> = match tx.cache.get_cloned(p) {
+            let base_opt: Option<Vec<u8>> = match cached_snapshot_page(e, tx, baseline, p) {
                 .Some(cached) => .Some(cached),
                 .None => try {
                     .Some(Engine.read_page(e, baseline, p)?)
@@ -2499,16 +2556,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
 /// Discards a write transaction: nothing is published and its snapshot pin is
 /// released.
 pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) needs { std.sys.Fs, ShmLockSys } {
-    if e.shared {
-        let locked: bool = shared_lock_quiet(e)
-        let _ = snap_release(e, tx.snap_slot, tx.snap_token)
-        if locked {
-            maybe_gc_lanes(e)
-            shared_unlock(e)
-        }
-        return
-    }
-    let _ = e.active.remove(tx.handle)
+    let _ = Engine.rollback_return_cache(mut e, move tx)
 }
 
 // ---------------------------------------------------------------------------

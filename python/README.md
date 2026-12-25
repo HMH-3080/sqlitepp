@@ -24,6 +24,12 @@ Supported/limits:
 - Parameters: `None`, `int`/`bool`, `str`, `float` (REAL), `bytes`/`bytearray`/`memoryview` (BLOB); results map to `None`/`int`/`str`/`float`/`bytes`.
 - Connections are serialized internally with a lock (one operation at a time); `threadsafety=1`. Prefer one connection per thread for concurrency.
 - Rows are materialized in memory on first step of a SELECT; no streaming cursor yet.
+- Hot-path FFI optimizations: per-SQL parameter-count cache (depends only on SQL text),
+  reusable per-connection ctypes scratch buffer, per-cursor column count reused for
+  every row, and `fetchall`/`fetchmany` under one lock. Column descriptions are
+  rebuilt on each execute (not cached across executions) so DDL from another
+  connection or process—including same-count `RENAME COLUMN`—always yields fresh
+  names and column counts.
 - Extra helper methods on `Connection`: `checkpoint() -> bool`, `set_lane_quota(bytes)`, `lane_bytes`, `backup(path)`, `in_transaction`.
 - The native library path is `SQLPP_LIBRARY` or searched near the package / `/tmp/libsqlpp.so`.
 

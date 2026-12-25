@@ -538,34 +538,60 @@ leads `disjoint`/`ranges` by ~5–6%.
 - Not measured: RSS/memory, WAL/main-file size, disk I/O bytes, concurrent
   reads, SQL feature coverage, crash safety during benchmark.
 
-### Realistic mixed OLTP + analytics workload (local NVMe)
+### Realistic mixed OLTP + analytics workload (latest: `/tmp` tmpfs, startup-excluded)
 
 `examples/real_workload_bench.py` creates an accounts/products/orders schema
 (100 accounts, 100 products, 500 seeded orders; CHECK/UNIQUE/secondary indexes)
-and runs 8 separate worker processes × 150 requests (1,200 total; 55% read-only
+and runs separate worker processes with a deterministic mix: 55% read-only
 point/join/correlated-subquery/grouped-scan queries, 45% explicit order
-transactions: read balance/product, update balance+stock, insert order, commit;
-conflict/retry handling and parent invariant verification). Local encrypted btrfs
-NVMe (88% full), Python driver layer (Sqlite++ ctypes vs stdlib sqlite3),
-SQLite3 WAL `synchronous=FULL` + `BEGIN IMMEDIATE` + `busy_timeout=5000`:
+transactions (read balance/product, update balance+stock, insert order, commit;
+conflict/retry handling and parent invariant verification). Python driver layer
+(Sqlite++ ctypes vs stdlib sqlite3), SQLite3 WAL `synchronous=FULL` +
+`BEGIN IMMEDIATE` + `busy_timeout=5000`.
 
-| engine | req/s (3 runs) | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **771** (771/744/861) | 659 | 541 | 85 | 7.02 ms | 18.99 ms | 275.46 ms | OK (`orders=1041`, `new_total=1,062,924`, balance/stock exact) |
-| SQLite3 WAL | 418 (418/369/439) | 659 | 541 | 0 | 0.31 ms | 5.14 ms | 2,140.59 ms | OK |
-| ratio | **1.84×** | | | | | | | |
+**Current harness** (`--warmup 20` rolled-back read+transaction warmup with a
+separate RNG, ready/go barrier excluding interpreter startup/import/connect/
+shutdown from timing, `max(end_ns) - min(start_ns)` across workers, read/write
+latency split, `--json-out`). Local **`/tmp` tmpfs** steady-state run: 4 workers ×
+5000 requests (20,000 total; 11,007 reads + 8,993 writes), median of 2
+alternating-order runs, `--seed 42`:
 
-Median of 3 runs with alternating engine order; timer starts before spawning
-workers; fixed retry backoff preserves identical RNG request mix; after each run
-final `accounts`/`products`/`orders` tables are compared row-for-row between
-engines (identical on all runs).
+| engine | req/s (median of 2) | measured wall | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Sqlite++ | **2,959** (2,958 / 2,959) | 6,761 ms | 11,007 | 8,993 | 76 | 0.80 / 8.08 ms | 0.33 / 0.50 ms | 0.37 / 6.60 / 13.58 ms | OK (balance/stock/order-total exact) |
+| SQLite3 WAL | 14,151 (14,151 / 12,974) | 1,542 ms | 11,007 | 8,993 | 0 | 0.02 / 2.11 ms | 0.04 / 1.13 ms | 0.03 / 1.83 / 53.59 ms | OK |
+| ratio | **0.21×** | | | | | | | | |
 
-On tmpfs the same workload with `8 × 100` is SQLite3-favored: 5,852 vs 1,523
-req/s (0.26×) because tiny reads are dominated by the Python ctypes vs native
-sqlite3 overhead and durable writes are cheap on tmpfs. Caveats: Python driver
-benchmark, single sample, 88%-full encrypted zstd btrfs, no CPU affinity; read
-p50/p95 favor native SQLite while Sqlite++ wins throughput and avoids SQLite's
-multi-second lock-wait max latency on NVMe.
+Measured wall is the worker-timestamp window (`max(end_ns) - min(start_ns)`),
+>=1.5 s per engine, eliminating the short-sample noise of earlier runs. Repeat
+variance: Sqlite++ <0.1%, SQLite3 ~9% on this shared host. At this scale the
+correlated-subquery read shape (`SUM(o.total)` over `orders`) grows with the
+8,993 inserted orders, so read p95 is 8.08 ms while writes remain 0.33/0.50 ms.
+
+Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
+on every repeat and were identical. On tmpfs tiny reads are dominated by Python
+ctypes vs native sqlite3 overhead and durable writes are nearly free, so SQLite3
+wins; on durable NVMe FULL-fsync workloads Sqlite++ wins throughput and tail
+latency (historical table below). Shared hosts are noisy: treat single runs as
+directional, not SLOs.
+
+**Performance gate (`examples/perf_gate.py`):** stdlib-only CI regression guard
+around the fixed steady-state harness. Runs `--workers 4 --requests 5000
+--warmup 20` (20,000 requests) in a fresh temp dir (`/dev/shm` if writable with
+>64 MiB free, else system temp), requires exit 0, `sqlpp.ok`/`sqlite.ok`,
+`failures == 0`, cross-engine final data match, and `sqlpp.rate >= --min-rate`.
+`--min-rate 600` is ~31% of the observed `ubuntu-latest` CI Sqlite++ steady-state
+rate (~1,921 req/s at 20,000 requests), so a 3–4× catastrophic regression fails
+while normal shared-runner noise passes.
+
+**Historical (pre-fix harness, NOT comparable):** older measurements started the
+timer before spawning workers (including interpreter startup/import/connect/
+shutdown), had no warmup and no read/write latency split, and ran on local
+encrypted btrfs NVMe (88% full). Local NVMe `8 × 150` median of 3:
+Sqlite++ **771** (771/744/861) req/s, p50 7.02 ms, p95 18.99 ms, max 275.46 ms,
+85 retries vs SQLite3 WAL **418** (418/369/439) req/s, p50 0.31 ms, p95 5.14 ms,
+max 2,140.59 ms (ratio 1.84×); another pass measured 924 vs 383 req/s (2.41×).
+On the same pre-fix harness, tmpfs `8 × 100` gave 5,852 vs 1,523 req/s (0.26×).
 
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
@@ -783,11 +809,13 @@ Control 300 clients post-pass median of 3: Sqlite++ 2,332 req/s, p95 146 ms,
 max 2.13 s (single hot-key retry tail) vs SQLite3 Go 326 req/s, p95 1.73 s,
 max 3.54 s. Retry count after pass is 274 (per-repeat 273/274/278).
 
-**Python mixed OLTP + analytics (`examples/real_workload_bench.py`, NVMe 8×150,
-median of 3):** Sqlite++ **921 req/s** (921/919/1003), p50 1.72 ms, p95 10.93 ms,
-max 632 ms, retries 14 vs SQLite3 WAL 408 req/s (408/439/401), p50 0.31 ms,
-p95 5.23 ms, max 2,141 ms; ratio **2.26×** (before pass 771 vs 418 = 1.84×).
-Cross-engine final tables identical, invariants OK, 0 failures, 0 leftovers.
+**Python mixed OLTP + analytics (`examples/real_workload_bench.py`, pre-fix
+harness, NVMe 8×150, median of 3 — historical, startup time included):** Sqlite++
+**921 req/s** (921/919/1003), p50 1.72 ms, p95 10.93 ms, max 632 ms,
+retries 14 vs SQLite3 WAL 408 req/s (408/439/401), p50 0.31 ms, p95 5.23 ms,
+max 2,141 ms; ratio **2.26×** (before pass 771 vs 418 = 1.84×). Cross-engine
+final tables identical, invariants OK, 0 failures, 0 leftovers. See the
+startup-excluded tmpfs table above for current results.
 
 **tmpfs 4 writers × 20 clients (0.5 s, median of 2):** Sqlite++ 5,896 req/s
 (p50 3.41 ms, p95 6.23 ms, p99 9.88 ms, max 15.04 ms, retries 58) vs SQLite3 Go
