@@ -191,20 +191,6 @@ def _decode_utf8(data: bytes) -> str:
         raise InterfaceError("sqlpp returned invalid UTF-8") from exc
 
 
-_DDL_PREFIXES = ("CREATE", "DROP", "ALTER", "VACUUM")
-_MISSING = object()
-
-
-def _is_ddl(sql: str) -> bool:
-    head = sql.lstrip()
-    for prefix in _DDL_PREFIXES:
-        if head[: len(prefix)].upper() == prefix:
-            rest = head[len(prefix) : len(prefix) + 1]
-            if rest == "" or not (rest.isalnum() or rest == "_"):
-                return True
-    return False
-
-
 class Connection:
     def __init__(self, database: str, *, shared: bool = True, lane_quota: Optional[int] = None) -> None:
         self._lib = _get_lib()
@@ -224,10 +210,11 @@ class Connection:
         self._stmt_cache: dict[str, list[int]] = {}
         self._stmt_cache_count = 0
         self._stmt_cache_max = 64
-        # Per-SQL metadata caches. Bind counts depend only on SQL text; column
-        # descriptions may change after DDL and are invalidated on schema changes.
+        # Bind counts depend only on SQL text, so they are safe to cache per SQL.
+        # Column descriptions are intentionally NOT cached across executes: DDL
+        # from another connection/process (including same-count RENAME COLUMN)
+        # cannot be observed locally, so descriptions are rebuilt per execute.
         self._bind_count_cache: dict[str, int] = {}
-        self._description_cache: dict[str, Optional[tuple]] = {}
         # Reusable scratch buffer for text/blob/error reads (serialized by _lock).
         self._scratch_cap = 512
         self._scratch = (ctypes.c_uint8 * self._scratch_cap)()
@@ -280,9 +267,6 @@ class Connection:
         self._bind_count_cache[sql] = count
         return count
 
-    def _invalidate_schema(self) -> None:
-        self._description_cache.clear()
-
     def _acquire_stmt(self, sql: str) -> int:
         """Return a prepared handle for sql, reusing a released cached handle."""
         self._check_open()
@@ -334,7 +318,6 @@ class Connection:
             self._check_open()
             cur = Cursor(self)
             cur._exec_script(sql_script)
-            self._description_cache.clear()
             self._cursors.add(cur)
             return cur
 
@@ -564,21 +547,24 @@ class Cursor:
             if rc != SQLPP_OK:
                 conn._raise_conn(rc)
 
-    def _refresh_metadata(self, sql: str) -> None:
-        cached = self.connection._description_cache.get(sql, _MISSING)
-        if cached is _MISSING:
-            ncol = int(self._lib.sqlpp_column_count(self._stmt))
-            if ncol > 0:
-                desc: Optional[tuple] = tuple(
-                    (self._current_column_name(i), None, None, None, None, None, None)
-                    for i in range(ncol)
-                )
-            else:
-                desc = None
-            self.connection._description_cache[sql] = desc
-            cached = desc
-        self._description = cached  # type: ignore[assignment]
-        self._column_count = 0 if cached is None else len(cached)
+    def _refresh_metadata(self) -> None:
+        """Build description from the current statement on every execute.
+
+        Rebuilding column names/count per execute (not per row) keeps cross-
+        connection and cross-process DDL—including same-count RENAME COLUMN—
+        visible without stale metadata, while per-row reads reuse
+        ``self._column_count``.
+        """
+        ncol = int(self._lib.sqlpp_column_count(self._stmt))
+        if ncol > 0:
+            desc: Optional[tuple] = tuple(
+                (self._current_column_name(i), None, None, None, None, None, None)
+                for i in range(ncol)
+            )
+        else:
+            desc = None
+        self._description = desc
+        self._column_count = ncol
 
     def _exec_script(self, sql_script: str) -> None:
         self._close_stmt()
@@ -614,9 +600,7 @@ class Cursor:
                 msg = conn._stmt_error(self._stmt)
                 self._close_stmt()
                 raise _exception_for(self._status, msg or f"step failed: {self._status}")
-            if _is_ddl(sql):
-                conn._invalidate_schema()
-            self._refresh_metadata(sql)
+            self._refresh_metadata()
             if self._description is None:
                 self._rowcount = int(self._lib.sqlpp_changes(conn._conn))
             return self
@@ -651,8 +635,6 @@ class Cursor:
             except Exception:
                 self._close_stmt()
                 raise
-            if _is_ddl(sql):
-                conn._invalidate_schema()
             self._rowcount = total
             return self
 

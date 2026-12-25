@@ -29,7 +29,6 @@ class DriverCacheTest(unittest.TestCase):
                 expected = [(i, f"label-{i}") for i in range(threshold, 6)]
                 self.assertEqual(cur.fetchall(), expected)
             self.assertEqual(conn._bind_count_cache[sql], 1)
-            self.assertEqual(len(conn._description_cache[sql]), 2)
             # Zero-parameter statement uses the cached bind count of 0.
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM items").fetchone(), (5,))
             self.assertEqual(conn._bind_count_cache["SELECT COUNT(*) FROM items"], 0)
@@ -59,6 +58,43 @@ class DriverCacheTest(unittest.TestCase):
                 [d[0] for d in conn.execute("SELECT * FROM t").description],
                 ["only_one"],
             )
+
+    def test_cross_connection_ddl_add_column(self):
+        with sqlpp.connect(self.db, shared=True) as conn1:
+            conn1.execute("CREATE TABLE t (a INTEGER)")
+            conn1.execute("INSERT INTO t VALUES (1)")
+            cur = conn1.execute("SELECT * FROM t")
+            self.assertEqual([d[0] for d in cur.description], ["a"])
+            self.assertEqual(cur.fetchall(), [(1,)])
+
+            with sqlpp.connect(self.db, shared=True) as conn2:
+                conn2.execute("ALTER TABLE t ADD COLUMN b TEXT")
+                conn2.execute("UPDATE t SET b = 'hello'")
+
+            cur = conn1.execute("SELECT * FROM t")
+            self.assertEqual([d[0] for d in cur.description], ["a", "b"])
+            self.assertEqual(cur.fetchall(), [(1, "hello")])
+
+            # Also cover DDL via executescript on a second connection.
+            with sqlpp.connect(self.db, shared=True) as conn2:
+                conn2.executescript("ALTER TABLE t ADD COLUMN c INTEGER;")
+            cur = conn1.execute("SELECT * FROM t")
+            self.assertEqual([d[0] for d in cur.description], ["a", "b", "c"])
+            self.assertEqual(cur.fetchall(), [(1, "hello", None)])
+
+    def test_cross_connection_rename_column_same_column_count(self):
+        with sqlpp.connect(self.db, shared=True) as conn1:
+            conn1.execute("CREATE TABLE t (a INTEGER, b TEXT)")
+            conn1.execute("INSERT INTO t VALUES (1, 'x')")
+            self.assertEqual(
+                [d[0] for d in conn1.execute("SELECT * FROM t").description],
+                ["a", "b"],
+            )
+            with sqlpp.connect(self.db, shared=True) as conn2:
+                conn2.execute("ALTER TABLE t RENAME COLUMN a TO renamed")
+            cur = conn1.execute("SELECT * FROM t")
+            self.assertEqual([d[0] for d in cur.description], ["renamed", "b"])
+            self.assertEqual(cur.fetchall(), [(1, "x")])
 
     def test_large_text_and_blob_grow_scratch_buffer(self):
         big_text = "é" * 4096
