@@ -1,0 +1,344 @@
+/// Prepared-statement runtime parameter resolution, schema visibility and
+/// transient parsed CHECK cache tests (PR #3).
+namespace sqlpp
+
+priv fn pr_rows(move res: ExecResult) -> Vec<Vec<Value>> fails { Error } {
+    match move res {
+        .Rows { columns: _, rows } => rows,
+        .Changed { .. } => fail Error.Sql { msg: "pr expected rows" },
+    }
+}
+
+priv fn pr_changed(move res: ExecResult) -> () fails { Error } {
+    match move res {
+        .Changed { .. } => {},
+        .Rows { .. } => fail Error.Sql { msg: "pr expected changed" },
+    }
+}
+
+priv fn pr_affected(move res: ExecResult) -> u64 fails { Error } {
+    match move res {
+        .Changed { affected } => affected,
+        .Rows { .. } => fail Error.Sql { msg: "pr expected changed" },
+    }
+}
+
+priv fn pr_is_int(v: Value, want: i64) -> bool {
+    match v {
+        .Int(n) => n == want,
+        _ => false,
+    }
+}
+
+priv fn pr_is_text(v: Value, want: str) -> bool {
+    match v {
+        .Text(s) => s == want,
+        _ => false,
+    }
+}
+
+priv fn pr_err_msg(err: Error) -> str {
+    match err {
+        Error.Sql { msg } => msg.clone(),
+        _ => "non-sql-error",
+    }
+}
+
+test "prepared runtime params: DML, WHERE, scalar, LIMIT/OFFSET, LIKE, EXPLAIN" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-pr3-params")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, val INTEGER, note TEXT)")?)?
+        t_changed(db.exec("CREATE INDEX idx_val ON t(val)")?)?
+
+        let ins = prepare_sql("INSERT INTO t VALUES (?, ?, ?, ?)")?
+        assert Prepared.param_count(ins) == 4
+        t_changed(db.exec_prepared(ins, [Value.Int(1), Value.Text("alpha"), Value.Int(10), Value.Text("n1")])?)?
+        t_changed(db.exec_prepared(ins, [Value.Int(2), Value.Text("beta"), Value.Int(20), Value.Text("n2")])?)?
+        t_changed(db.exec_prepared(ins, [Value.Int(3), Value.Text("ALPHA"), Value.Int(30), Value.Text("n3")])?)?
+        t_changed(db.exec_prepared(ins, [Value.Int(4), Value.Text("gamma"), Value.Int(40), Value.Text("n4")])?)?
+
+        // Planner/index bounds: EXPLAIN sees the parameter value and chooses the index.
+        let pexp = prepare_sql("EXPLAIN QUERY PLAN SELECT id FROM t WHERE val >= ? ORDER BY val")?
+        let ep = pr_rows(db.exec_prepared(pexp, [Value.Int(25)])?)?
+        assert ep.len() == 2
+        assert pr_is_text(ep[0][3], "SEARCH t USING INDEX idx_val (val>=?)")
+        let ep2 = pr_rows(db.exec_prepared(pexp, [Value.Int(5)])?)?
+        assert ep2.len() == 2 && pr_is_text(ep2[0][3], "SEARCH t USING INDEX idx_val (val>=?)")
+        // Invalid parameter count on prepared EXPLAIN uses the same message.
+        let ep_bad = try {
+            let _ = db.exec_prepared(pexp, [])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert ep_bad == "expected 1 parameters, got 0"
+
+        // WHERE comparison, IN list, BETWEEN, LIKE (case-insensitive), scalar CASE expression.
+        let pwhere = prepare_sql("SELECT id FROM t WHERE val BETWEEN ? AND ? AND name IN (?, ?) AND name LIKE ? ORDER BY id")?
+        assert Prepared.param_count(pwhere) == 5
+        let r = pr_rows(db.exec_prepared(pwhere, [
+            Value.Int(10), Value.Int(30), Value.Text("alpha"), Value.Text("ALPHA"), Value.Text("al%"),
+        ])?)?
+        assert r.len() == 2 && pr_is_int(r[0][0], 1) && pr_is_int(r[1][0], 3)
+        let r2 = pr_rows(db.exec_prepared(pwhere, [
+            Value.Int(20), Value.Int(40), Value.Text("beta"), Value.Text("gamma"), Value.Text("g%"),
+        ])?)?
+        assert r2.len() == 1 && pr_is_int(r2[0][0], 4)
+        // LIKE pattern non-text validation is preserved at execution time.
+        let pbad_like = prepare_sql("SELECT id FROM t WHERE name LIKE ?")?
+        let err = try {
+            let _ = db.exec_prepared(pbad_like, [Value.Int(7)])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert err == "LIKE pattern must be text"
+
+        let pexpr = prepare_sql("SELECT id, CASE WHEN val > ? THEN ? ELSE ? END FROM t WHERE id = ?")?
+        let re = pr_rows(db.exec_prepared(pexpr, [Value.Int(20), Value.Text("big"), Value.Text("small"), Value.Int(3)])?)?
+        assert re.len() == 1 && pr_is_int(re[0][0], 3) && pr_is_text(re[0][1], "big")
+        let re2 = pr_rows(db.exec_prepared(pexpr, [Value.Int(50), Value.Text("big"), Value.Text("small"), Value.Int(3)])?)?
+        assert re2.len() == 1 && pr_is_text(re2[0][1], "small")
+        // Auto-generated expression column labels also reflect runtime params.
+        let (lcol, _) = t_rows(db.exec_prepared(prepare_sql("SELECT val + ? FROM t WHERE id = ?")?, [Value.Int(5), Value.Int(1)])?)?
+        assert lcol == ["(val + 5)"]
+
+        // LIMIT/OFFSET parameters.
+        let plim = prepare_sql("SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?")?
+        let rl = pr_rows(db.exec_prepared(plim, [Value.Int(2), Value.Int(1)])?)?
+        assert rl.len() == 2 && pr_is_int(rl[0][0], 2) && pr_is_int(rl[1][0], 3)
+        let rl2 = pr_rows(db.exec_prepared(plim, [Value.Int(1), Value.Int(3)])?)?
+        assert rl2.len() == 1 && pr_is_int(rl2[0][0], 4)
+
+        // UPDATE assignment + WHERE parameters, DELETE WHERE parameters.
+        let pupd = prepare_sql("UPDATE t SET note = ?, val = ? WHERE id = ?")?
+        assert pr_affected(db.exec_prepared(pupd, [Value.Text("u1"), Value.Int(11), Value.Int(1)])?)? == 1
+        assert pr_affected(db.exec_prepared(pupd, [Value.Text("u2"), Value.Int(22), Value.Int(2)])?)? == 1
+        let pdel = prepare_sql("DELETE FROM t WHERE id = ?")?
+        assert pr_affected(db.exec_prepared(pdel, [Value.Int(2)])?)? == 1
+        let pnote = prepare_sql("SELECT note FROM t WHERE id = ?")?
+        let rn = pr_rows(db.exec_prepared(pnote, [Value.Int(1)])?)?
+        assert rn.len() == 1 && pr_is_text(rn[0][0], "u1")
+        assert pr_rows(db.exec_prepared(pnote, [Value.Int(2)])?)?.len() == 0
+
+        // Invalid parameter count uses the existing error message format.
+        let e_few = try {
+            let _ = db.exec_prepared(pnote, [])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert e_few == "expected 1 parameters, got 0"
+        let e_many = try {
+            let _ = db.exec_prepared(pnote, [Value.Int(1), Value.Int(2)])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert e_many == "expected 1 parameters, got 2"
+
+        // Zero-parameter prepared statement reuse.
+        let pzero = prepare_sql("SELECT id FROM t ORDER BY id")?
+        assert Prepared.param_count(pzero) == 0
+        let z1 = pr_rows(db.exec_prepared(pzero, [])?)?
+        assert z1.len() == 3
+        assert pr_affected(db.exec_prepared(pdel, [Value.Int(4)])?)? == 1
+        let z2 = pr_rows(db.exec_prepared(pzero, [])?)?
+        assert z2.len() == 2
+    }
+}
+
+test "prepared runtime params: aggregates, HAVING, GROUP/ORDER, subqueries, CTE, SetOp, UPSERT" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-pr3-complex")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE a (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER)")?)?
+        t_changed(db.exec("CREATE TABLE b (id INTEGER PRIMARY KEY, aid INTEGER, tag TEXT)")?)?
+        let ins_a = prepare_sql("INSERT INTO a VALUES (?, ?, ?)")?
+        let ins_b = prepare_sql("INSERT INTO b VALUES (?, ?, ?)")?
+        let i: u64 = 1
+        while i <= 6 {
+            t_changed(db.exec_prepared(ins_a, [Value.Int(i.to_i64()), Value.Int((i % 2).to_i64()), Value.Int((i * 10).to_i64())])?)?
+            t_changed(db.exec_prepared(ins_b, [Value.Int(i.to_i64()), Value.Int(i.to_i64()), Value.Text("t${i}")])?)?
+            i += 1
+        }
+
+        // Aggregate + WHERE + GROUP BY + HAVING + ORDER BY expression + LIMIT/OFFSET params.
+        let pagg = prepare_sql("SELECT grp, SUM(val) + ? AS s FROM a WHERE val >= ? GROUP BY grp HAVING SUM(val) > ? ORDER BY SUM(val) + ? DESC LIMIT ? OFFSET ?")?
+        assert Prepared.param_count(pagg) == 6
+        let ra = pr_rows(db.exec_prepared(pagg, [Value.Int(1), Value.Int(20), Value.Int(100), Value.Int(1), Value.Int(2), Value.Int(0)])?)?
+        // grp 1: val 10,30,50 -> +1 sum 92 (>100? SUM(val)=90 -> no); grp 0: val 20,40,60 -> sum 120 -> +1 = 123
+        assert ra.len() == 1 && pr_is_int(ra[0][1], 121)
+        let ra2 = pr_rows(db.exec_prepared(pagg, [Value.Int(0), Value.Int(0), Value.Int(0), Value.Int(0), Value.Int(2), Value.Int(1)])?)?
+        assert ra2.len() == 1 && pr_is_int(ra2[0][1], 90)
+
+        // Scalar HAVING predicate and scalar ORDER BY expression with params.
+        let phav = prepare_sql("SELECT grp FROM a GROUP BY grp HAVING COUNT(*) > ? ORDER BY CASE WHEN grp = ? THEN ? ELSE ? END DESC")?
+        let rh = pr_rows(db.exec_prepared(phav, [Value.Int(2), Value.Int(0), Value.Int(10), Value.Int(0)])?)?
+        assert rh.len() == 2 && pr_is_int(rh[0][0], 0)
+
+        // Correlated scalar subquery, IN subquery, EXISTS subquery with params.
+        let psub = prepare_sql("SELECT a.id FROM a WHERE a.val > ? AND a.id IN (SELECT b.aid FROM b WHERE b.id >= ?) AND EXISTS (SELECT 1 FROM b WHERE b.aid = a.id AND b.id > ?) ORDER BY a.id")?
+        assert Prepared.param_count(psub) == 3
+        let rs = pr_rows(db.exec_prepared(psub, [Value.Int(20), Value.Int(2), Value.Int(0)])?)?
+        assert rs.len() == 4 && pr_is_int(rs[0][0], 3) && pr_is_int(rs[3][0], 6)
+        let rs2 = pr_rows(db.exec_prepared(psub, [Value.Int(100), Value.Int(2), Value.Int(0)])?)?
+        assert rs2.len() == 0
+
+        // Derived table and CTE with params.
+        let pder = prepare_sql("SELECT d.id FROM (SELECT id, val FROM a WHERE val > ?) AS d WHERE d.id <= ? ORDER BY d.id")?
+        let rd = pr_rows(db.exec_prepared(pder, [Value.Int(30), Value.Int(5)])?)?
+        assert rd.len() == 2 && pr_is_int(rd[0][0], 4) && pr_is_int(rd[1][0], 5)
+        let pcte = prepare_sql("WITH c AS (SELECT id FROM a WHERE val >= ?) SELECT id FROM c WHERE id <= ? ORDER BY id")?
+        let rc = pr_rows(db.exec_prepared(pcte, [Value.Int(30), Value.Int(4)])?)?
+        assert rc.len() == 2 && pr_is_int(rc[0][0], 3) && pr_is_int(rc[1][0], 4)
+
+        // SetOp with params in both arms, ORDER BY expression and LIMIT/OFFSET.
+        let pset = prepare_sql("SELECT id FROM a WHERE val >= ? UNION SELECT id FROM b WHERE id <= ? ORDER BY (id + ?) DESC LIMIT ? OFFSET ?")?
+        assert Prepared.param_count(pset) == 5
+        let rset = pr_rows(db.exec_prepared(pset, [Value.Int(60), Value.Int(2), Value.Int(0), Value.Int(2), Value.Int(1)])?)?
+        assert rset.len() == 2 && pr_is_int(rset[0][0], 2) && pr_is_int(rset[1][0], 1)
+
+        // UPSERT with params in VALUES, SET and conflict WHERE.
+        t_changed(db.exec("CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER, note TEXT)")?)?
+        t_changed(db.exec("INSERT INTO u VALUES (1, 10, 'first')")?)?
+        let pups = prepare_sql("INSERT INTO u VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET v = ?, note = ? WHERE u.v < ?")?
+        assert Prepared.param_count(pups) == 6
+        assert pr_affected(db.exec_prepared(pups, [Value.Int(1), Value.Int(99), Value.Text("ignored"), Value.Int(15), Value.Text("applied"), Value.Int(20)])?)? == 1
+        let pu1 = pr_rows(db.exec("SELECT v, note FROM u WHERE id = 1")?)?
+        assert pu1.len() == 1 && pr_is_int(pu1[0][0], 15) && pr_is_text(pu1[0][1], "applied")
+        assert pr_affected(db.exec_prepared(pups, [Value.Int(1), Value.Int(99), Value.Text("ignored"), Value.Int(99), Value.Text("blocked"), Value.Int(10)])?)? == 0
+        let pu2 = pr_rows(db.exec("SELECT v, note FROM u WHERE id = 1")?)?
+        assert pu2.len() == 1 && pr_is_int(pu2[0][0], 15) && pr_is_text(pu2[0][1], "applied")
+        assert pr_affected(db.exec_prepared(pups, [Value.Int(2), Value.Int(7), Value.Text("new"), Value.Int(0), Value.Text("x"), Value.Int(0)])?)? == 1
+        let pu3 = pr_rows(db.exec("SELECT v, note FROM u WHERE id = 2")?)?
+        assert pu3.len() == 1 && pr_is_int(pu3[0][0], 7) && pr_is_text(pu3[0][1], "new")
+
+        // Explicit transaction handle with parameter reuse.
+        let txupd = prepare_sql("UPDATE a SET val = ? WHERE id = ?")?
+        let tx = db.begin_tx(.Snapshot)?
+        assert pr_affected(tx.exec_prepared(db, txupd, [Value.Int(777), Value.Int(1)])?)? == 1
+        db.rollback_tx(move tx)
+        let rafter = pr_rows(db.exec("SELECT val FROM a WHERE id = 1")?)?
+        assert rafter.len() == 1 && pr_is_int(rafter[0][0], 10)
+    }
+}
+
+test "prepared statements follow DDL and shared-peer schema changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-pr3-schema")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db2)
+
+        t_changed(db1.exec("CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER)")?)?
+        t_changed(db1.exec("INSERT INTO s VALUES (1, 10)")?)?
+        let pstar = prepare_sql("SELECT * FROM s WHERE id = ?")?
+        let r0 = pr_rows(db1.exec_prepared(pstar, [Value.Int(1)])?)?
+        assert r0.len() == 1 && r0[0].len() == 2
+
+        // ALTER ADD COLUMN by a shared peer is visible to the same Prepared.
+        t_changed(db2.exec("ALTER TABLE s ADD COLUMN extra TEXT")?)?
+        let r1 = pr_rows(db1.exec_prepared(pstar, [Value.Int(1)])?)?
+        assert r1.len() == 1 && r1[0].len() == 3
+        t_changed(db2.exec("UPDATE s SET extra = 'peer' WHERE id = 1")?)?
+        let r2 = pr_rows(db1.exec_prepared(pstar, [Value.Int(1)])?)?
+        assert r2.len() == 1 && pr_is_text(r2[0][2], "peer")
+
+        // ALTER RENAME COLUMN and RENAME TABLE.
+        t_changed(db1.exec("ALTER TABLE s RENAME COLUMN v TO val")?)?
+        let pcol = prepare_sql("SELECT val FROM s WHERE id = ?")?
+        let r3 = pr_rows(db1.exec_prepared(pcol, [Value.Int(1)])?)?
+        assert r3.len() == 1 && pr_is_int(r3[0][0], 10)
+        t_changed(db2.exec("ALTER TABLE s RENAME TO s2")?)?
+        let perr = try {
+            let _ = db1.exec_prepared(pcol, [Value.Int(1)])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert perr == "no such table: s"
+        let pstar2 = prepare_sql("SELECT * FROM s2 WHERE id = ?")?
+        let r4 = pr_rows(db1.exec_prepared(pstar2, [Value.Int(1)])?)?
+        assert r4.len() == 1 && r4[0].len() == 3
+
+        // DROP and recreate with different schema: stale Prepared fails, new
+        // Prepared using the same SQL text sees the new schema.
+        t_changed(db2.exec("DROP TABLE s2")?)?
+        let perr2 = try {
+            let _ = db1.exec_prepared(pstar2, [Value.Int(1)])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert perr2 == "no such table: s2"
+        t_changed(db2.exec("CREATE TABLE s2 (id INTEGER PRIMARY KEY, q TEXT)")?)?
+        let pstar3 = prepare_sql("SELECT * FROM s2 WHERE id = ?")?
+        t_changed(db1.exec_prepared(prepare_sql("INSERT INTO s2 VALUES (?, ?)")?, [Value.Int(1), Value.Text("new")])?)?
+        let r5 = pr_rows(db1.exec_prepared(pstar3, [Value.Int(1)])?)?
+        assert r5.len() == 1 && r5[0].len() == 2 && pr_is_text(r5[0][1], "new")
+    }
+}
+
+test "parsed CHECK cache enforces constraints across DDL and cached catalogs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-pr3-checks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db2)
+
+        t_changed(db1.exec("CREATE TABLE c (id INTEGER PRIMARY KEY, n INTEGER CHECK (n >= 0), s TEXT CHECK (length(s) > 0))")?)?
+        let ins = prepare_sql("INSERT INTO c(id, n, s) VALUES (?, ?, ?)")?
+        let upd = prepare_sql("UPDATE c SET n = ? WHERE id = ?")?
+        t_changed(db1.exec_prepared(ins, [Value.Int(1), Value.Int(5), Value.Text("ok")])?)?
+
+        // Repeated executions exercise the cached parsed CHECK expressions.
+        let i: u64 = 2
+        while i <= 20 {
+            t_changed(db1.exec_prepared(ins, [Value.Int(i.to_i64()), Value.Int(i.to_i64()), Value.Text("x")])?)?
+            i += 1
+        }
+        let bad_ins = try {
+            let _ = db1.exec_prepared(ins, [Value.Int(21), Value.Int(-1), Value.Text("x")])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert bad_ins == "CHECK constraint failed"
+        let bad_ins2 = try {
+            let _ = db1.exec_prepared(ins, [Value.Int(21), Value.Int(1), Value.Text("")])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert bad_ins2 == "CHECK constraint failed"
+        let bad_upd = try {
+            let _ = db1.exec_prepared(upd, [Value.Int(-3), Value.Int(1)])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert bad_upd == "CHECK constraint failed"
+
+        // New CHECK column added via ALTER is parsed on catalog reload.
+        t_changed(db2.exec("ALTER TABLE c ADD COLUMN k INTEGER")?)?
+        let bad_after_alter = try {
+            let _ = db1.exec_prepared(ins, [Value.Int(30), Value.Int(-2), Value.Text("x")])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert bad_after_alter == "CHECK constraint failed"
+
+        // DROP + recreate with a stricter CHECK invalidates the cached parse.
+        t_changed(db2.exec("DROP TABLE c")?)?
+        t_changed(db2.exec("CREATE TABLE c (id INTEGER PRIMARY KEY, n INTEGER CHECK (n BETWEEN 10 AND 20))")?)?
+        let ins2 = prepare_sql("INSERT INTO c VALUES (?, ?)")?
+        let bad_recreated = try {
+            let _ = db1.exec_prepared(ins2, [Value.Int(1), Value.Int(5)])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert bad_recreated == "CHECK constraint failed"
+        t_changed(db1.exec_prepared(ins2, [Value.Int(1), Value.Int(15)])?)?
+        let bad_recreated2 = try {
+            let _ = db1.exec_prepared(ins2, [Value.Int(2), Value.Int(25)])?
+            "no error"
+        } catch { err => pr_err_msg(err) }
+        assert bad_recreated2 == "CHECK constraint failed"
+    }
+}

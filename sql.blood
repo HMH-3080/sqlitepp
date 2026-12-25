@@ -925,8 +925,8 @@ pub fn parse_expr_sql(sql: str) -> ScalarExpr fails { Error } {
 }
 
 /// A parsed SQL statement that may contain `?` bind placeholders. Parsing
-/// happens once; `bind` clones the AST and replaces placeholders with supplied
-/// values, so the statement can be reused across transactions/calls.
+/// happens once; execution borrows this immutable AST and resolves parameters
+/// at runtime. `bind` remains available for callers that want a concrete `Stmt`.
 pub struct Prepared {
     priv stmt: Stmt
     priv param_count: u64
@@ -939,6 +939,18 @@ pub fn Prepared.param_count(p: Prepared) -> u64 {
 
 pub fn Prepared.is_explain(p: Prepared) -> bool {
     p.explain
+}
+
+/// Borrows the immutable parsed statement without cloning or binding.
+pub fn Prepared.stmt(p: Prepared) -> view Stmt {
+    p.stmt
+}
+
+/// Validates that `params.len()` matches the number of `?` placeholders.
+pub fn Prepared.check_params(p: Prepared, params: Vec<Value>) -> () fails { Error } {
+    if params.len() != p.param_count {
+        fail Error.Sql { msg: "expected ${p.param_count} parameters, got ${params.len()}" }
+    }
 }
 
 /// Parses `sql` once, allowing `?` placeholders in literal positions.

@@ -142,6 +142,10 @@ pub struct TableInfo {
     pub pk_col: u64
     pub cols: Vec<Column>
     pub checks: Vec<str> = []
+    /// Transient parsed CHECK expressions; never persisted in page 0.
+    /// Rebuilt by `decode_catalog` on every catalog load so DDL/peer schema
+    /// changes always see the current CHECK definitions.
+    pub parsed_checks: Vec<ScalarExpr> = []
     pub fks: Vec<ForeignKey> = []
     pub autoinc: bool = false
     pub autoinc_next: u64 = 0
@@ -590,10 +594,13 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
         }
         let chk_count = take_u16(page, mut pos)?
         let checks: Vec<str> = []
+        let parsed_checks: Vec<ScalarExpr> = []
         let chi: u64 = 0
         while chi < chk_count {
             let chl = take_u16(page, mut pos)?
-            checks.push(take_str(page, mut pos, chl)?)
+            let chk = take_str(page, mut pos, chl)?
+            parsed_checks.push(parse_expr_sql(chk)?)
+            checks.push(chk)
             chi += 1
         }
         let fk_count = take_u16(page, mut pos)?
@@ -627,7 +634,7 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
         pos += 1
         out.push(TableInfo {
             name: tname, root, meta: root, pk_col, cols,
-            checks, fks, autoinc: (autoinc_flag & 1) != 0, autoinc_next,
+            checks, parsed_checks, fks, autoinc: (autoinc_flag & 1) != 0, autoinc_next,
         })
         ti += 1
     }

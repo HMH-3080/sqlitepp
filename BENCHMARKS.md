@@ -131,8 +131,9 @@ OS processes and shared-mode locking/snapshot registry (`Db.open_shared`).
 4. Each worker opens `Db.open_shared(path)` and runs `txns` explicit snapshot
    transactions:
    - Prepare the `UPDATE` SQL **once** with `prepare_sql` (`?` placeholders).
-   - Per attempt: bind values with `Prepared.bind` (no per-transaction SQL
-     parsing), `Db.begin_tx(.Snapshot)` → `SqlTx.exec_prepared` (asserts
+   - Per attempt: pass `?` values to `SqlTx.exec_prepared`, which resolves them
+     at runtime against the borrowed prepared AST (no per-transaction SQL
+     parsing or AST clone), `Db.begin_tx(.Snapshot)` → `SqlTx.exec_prepared` (asserts
      `affected == 1`) → `Db.commit_tx`.
    - `.Conflict` increments `conflicts` and retries; `attempts` counts all
      attempts; `committed` is `txns` after all succeed. Workers retry with no
@@ -583,6 +584,58 @@ around the fixed steady-state harness. Runs `--workers 4 --requests 5000
 `--min-rate 600` is ~31% of the observed `ubuntu-latest` CI Sqlite++ steady-state
 rate (~1,921 req/s at 20,000 requests), so a 3–4× catastrophic regression fails
 while normal shared-runner noise passes.
+
+### Performance pass 4 (PR #3): borrowed prepared AST + runtime params, parsed CHECK cache, read-path catalog borrow (latest)
+
+Same host and harness as the steady-state table above, with baseline built from
+`58ececc` and branch built from `perf/core-prepared-plan`. `Prepared` now holds
+an immutable parsed AST; `Db.exec_prepared`/`SqlTx.exec_prepared`/C API step
+borrow it and resolve `?` values at runtime (no per-execution AST clone or
+`bind_stmt`), parameter count is checked at entry, `Prepared.bind` remains for
+API compatibility. CHECK expressions are parsed once into a transient
+`TableInfo.parsed_checks` cache rebuilt on catalog load; auto-commit read-only
+SELECTs borrow the version-validated cached catalog without cloning it.
+
+**Core microbenchmarks** (temporary in-package harness, `--release`, 2,000
+iterations after warmup, 1,000-row `items` table + 2-index `checked` table,
+median of 3 branch runs; ns/op; same harness on both builds):
+
+| operation | baseline `58ececc` | branch | delta |
+|---|---:|---:|---:|
+| `Prepared.bind` (zero-param / 1 param / 3 params) | 100 / 304 / 570 | 103 / 312 / 597 | API kept, neutral |
+| `Db.exec(select pk)` | 9,879 | 9,128 | −7.6% |
+| `exec_prepared(zero-param)` | 9,357 | 8,192 | −12.4% |
+| `exec_prepared(1 param)` | 9,800 | 8,213 | −16.2% |
+| `Db.exec(index range+order)` | 149,282 | 104,707 | −29.9% |
+| `exec_prepared(index range+order, 3 params)` | 149,332 | 101,709 | −31.9% |
+| `Db.exec(group/having/order)` | 501,861 | 467,748 | −6.8% |
+| `exec_prepared(group/having/order, 0 params)` | 497,756 | 469,304 | −5.7% |
+| `exec_prepared(SELECT 1 FROM items LIMIT 1)` | 324,659 | 298,165 | −8.2% |
+| `exec_prepared(INSERT with 2 CHECKs)` | ~30,400 | ~26,900 | −11.5% |
+| `exec_prepared(UPDATE with 2 CHECKs)` | ~17,100 | ~15,950 | −6.7% |
+| `Catalog.clone()` (3 tables, 2 CHECKs) | ~233 | ~378 | +145 ns (transient CHECK cache) |
+
+`parse_sql` (~600–1,600 ns), `prepare_sql` (~620 ns) and `parse_expr_sql(CHECK)`
+(~450 ns) are unchanged. The extra ~145 ns per `Catalog.clone()` is the cost of
+cloning the transient parsed CHECK cache; the read-only auto-commit path no
+longer clones the catalog on cache hits, and CHECK parsing (~450 ns per check)
+is amortized across DML statements.
+
+**Fixed 20,000-request steady-state workload** (`4 workers × 5000`, warmup 20,
+seed 42, `/tmp` tmpfs, 4 alternating-order pairs per build; median of 4):
+
+| build | Sqlite++ req/s (4 runs) | median | measured wall (median) | SQLite3 median | retries/conflicts | invariants / final tables |
+|---|---|---:|---:|---:|---:|---|
+| baseline `58ececc` | 2,947 / 3,044 / 2,963 / 2,725 | **2,955** | 6,767 ms | 13,022 | 70–79 | OK / identical |
+| branch | 2,898 / 2,857 / 2,820 / 2,853 | **2,855** | 7,004 ms | 12,955 | 68–88 | OK / identical |
+
+Honest variance: baseline spread 2725–3044 req/s (~12%), branch spread
+2820–2898 req/s (~2.8%); the ~3.4% median difference is within shared-host
+noise and is **not** a claimed real-workload speedup. This workload is dominated
+by Python ctypes calls, page reads and optimistic retries rather than AST binding.
+Local `examples/perf_gate.py --min-rate 600 --workers 4 --requests 5000
+--warmup 20` passed: `sqlpp=2,804 req/s`, `sqlite=12,477 req/s`, invariants OK,
+final tables identical.
 
 **Historical (pre-fix harness, NOT comparable):** older measurements started the
 timer before spawning workers (including interpreter startup/import/connect/
