@@ -580,8 +580,8 @@ around the fixed steady-state harness. Runs `--workers 4 --requests 5000
 --warmup 20` (20,000 requests) in a fresh temp dir (`/dev/shm` if writable with
 >64 MiB free, else system temp), requires exit 0, `sqlpp.ok`/`sqlite.ok`,
 `failures == 0`, cross-engine final data match, and `sqlpp.rate >= --min-rate`.
-The floor is calibrated to ~30% of the observed `ubuntu-latest` CI Sqlite++
-rate on this steady-state workload, so a 3–4× catastrophic regression fails
+`--min-rate 600` is ~31% of the observed `ubuntu-latest` CI Sqlite++ steady-state
+rate (~1,921 req/s at 20,000 requests), so a 3–4× catastrophic regression fails
 while normal shared-runner noise passes.
 
 **Historical (pre-fix harness, NOT comparable):** older measurements started the

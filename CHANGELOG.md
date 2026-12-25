@@ -21,8 +21,8 @@ releases.
   templates.
 - Performance gate (`examples/perf_gate.py`) and `Performance gate` CI job:
   stdlib-only catastrophic-regression and invariant guard around the fixed,
-  steady-state 20,000-request benchmark with a conservative `--min-rate` floor
-  calibrated from CI (no tight latency SLO).
+  steady-state 20,000-request benchmark with a conservative `--min-rate 600`
+  floor (~31% of observed `ubuntu-latest` CI rate, no tight latency SLO).
 - Machine-readable `--json-out` summary and read/write latency split in
   `examples/real_workload_bench.py`.
 - `main` branch protection: direct pushes and force pushes blocked for everyone

@@ -11,14 +11,14 @@ Runs examples/real_workload_bench.py in a fresh temporary directory and fails if
 --min-rate rationale: GitHub-hosted runners are shared and noisy, so this is a
 catastrophic-regression and invariant guard, NOT a tight performance benchmark.
 Calibrated from the steady-state CI run: on ubuntu-latest with the default
-workload (4 workers x 5000 requests = 20,000 requests, 20 warmup), the floor
-is ~30% of the observed CI Sqlite++ rate, so a 3-4x catastrophic slowdown
-fails while ordinary shared-runner variance passes. Re-calibrate if the
-workload or CI hardware changes.
+workload (4 workers x 5000 requests = 20,000 requests, 20 warmup), Sqlite++
+measured ~1,900 req/s. The 600 req/s floor is ~31% of that observed CI rate,
+so a 3-4x catastrophic slowdown fails while ordinary shared-runner variance
+passes. Re-calibrate if the workload or CI hardware changes.
 
 Usage:
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-    python3 examples/perf_gate.py --min-rate 1800
+    python3 examples/perf_gate.py --min-rate 600
 """
 import argparse
 import json
@@ -55,7 +55,7 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--repeat", type=int, default=1)
-    ap.add_argument("--min-rate", type=float, default=1500.0, help="minimum acceptable Sqlite++ requests/second")
+    ap.add_argument("--min-rate", type=float, default=600.0, help="minimum acceptable Sqlite++ requests/second")
     args = ap.parse_args()
 
     base = args.dir if args.dir else default_dir()

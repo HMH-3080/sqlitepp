@@ -114,8 +114,9 @@ because fsync is nearly free and its native driver avoids ctypes overhead; on
 durable NVMe FULL-fsync workloads Sqlite++ wins throughput and tail latency
 (historical pre-fix NVMe numbers: 924 vs 383 req/s / 2.41×, startup time
 included — see [BENCHMARKS.md](BENCHMARKS.md) for full methodology and caveats).
-CI enforces a catastrophic-regression guard via `examples/perf_gate.py` (~30%
-of the observed `ubuntu-latest` steady-state rate).
+CI enforces a catastrophic-regression guard via `examples/perf_gate.py
+--min-rate 600` (~31% of the observed `ubuntu-latest` steady-state rate of
+~1,921 req/s).
 
 ### Web app samples — FastAPI + Express under k6, 8 workers × 32 VUs × 5s
 

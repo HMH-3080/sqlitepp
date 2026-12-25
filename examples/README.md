@@ -94,14 +94,14 @@ directional, not SLOs.
 
 ```sh
 PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so python3 examples/perf_gate.py \
-  --min-rate 1800 --workers 4 --requests 80 --warmup 20
+  --min-rate 600 --workers 4 --requests 5000 --warmup 20
 ```
 
 Stdlib-only wrapper that runs the benchmark in a fresh temp directory (`/dev/shm`
 when writable with >64 MiB free, else `tempfile.gettempdir()`), requires exit 0,
 both engines' invariants OK, 0 worker failures, identical cross-engine final data,
-and Sqlite++ `req/s >= --min-rate`, then cleans up. The floor is ~30% of the
-observed CI Sqlite++ steady-state rate (calibrated after the first CI run at
+and Sqlite++ `req/s >= --min-rate`, then cleans up. `--min-rate 600` is ~31% of
+the observed CI Sqlite++ steady-state rate (~1,921 req/s on `ubuntu-latest` at
 20,000 requests): a catastrophic 3–4× regression fails while ordinary runner
 noise passes. CI runs this gate as the `Performance gate` job.
 
