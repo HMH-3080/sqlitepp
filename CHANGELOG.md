@@ -24,6 +24,9 @@ releases.
   benchmark with a conservative `--min-rate` floor calibrated from CI.
 - Machine-readable `--json-out` summary and read/write latency split in
   `examples/real_workload_bench.py`.
+- `main` branch protection: direct pushes and force pushes blocked for everyone
+  including admins, PR required with resolved conversations, and all four CI
+  checks required (`strict` up-to-date checks, 0 approvals for solo maintainer).
 
 ### Changed
 
