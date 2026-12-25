@@ -10,10 +10,11 @@ Runs examples/real_workload_bench.py in a fresh temporary directory and fails if
 
 --min-rate rationale: GitHub-hosted runners are shared and noisy, so this is a
 catastrophic-regression and invariant guard, NOT a tight performance benchmark.
-Once CI has reported a baseline, --min-rate is calibrated to roughly 25-35% of
-the observed CI Sqlite++ req/s, so a 3-4x slowdown fails while ordinary runner
-variance passes. Start conservatively (50 req/s) on a new host and re-calibrate
-from the first CI measurement.
+Calibrated after the first CI run: on ubuntu-latest with this workload
+(4 workers x 80 requests, 20 warmup), Sqlite++ measured ~5900 req/s and
+SQLite3 ~13600 req/s. The 1800 req/s floor is ~30% of the observed CI
+Sqlite++ rate, so a 3-4x catastrophic slowdown fails while normal runner
+variance passes. Re-calibrate if the workload or CI hardware changes.
 
 Usage:
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
@@ -54,7 +55,7 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--repeat", type=int, default=1)
-    ap.add_argument("--min-rate", type=float, default=50.0, help="minimum acceptable Sqlite++ requests/second")
+    ap.add_argument("--min-rate", type=float, default=1800.0, help="minimum acceptable Sqlite++ requests/second")
     args = ap.parse_args()
 
     base = args.dir if args.dir else default_dir()
