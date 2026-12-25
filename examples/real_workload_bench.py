@@ -459,12 +459,17 @@ def run_engine(args, tmpdir, engine):
         for p in procs:
             if p.poll() is None:
                 p.terminate()
+    # On a failed barrier, fail fast; on a healthy run, allow plenty of time for
+    # the steady-state workload and only kill a genuinely hung worker.
+    wait_timeout = 5 if barrier_failed else 300
     for p in procs:
         try:
-            _, err = p.communicate(timeout=10)
+            _, err = p.communicate(timeout=wait_timeout)
         except subprocess.TimeoutExpired:
             p.kill()
             _, err = p.communicate()
+            stderr_parts.append(f"{engine}: worker pid={p.pid} exceeded {wait_timeout}s wait and was killed\n")
+            failures += 1
         if err:
             stderr_parts.append(err)
         if p.returncode != 0:
