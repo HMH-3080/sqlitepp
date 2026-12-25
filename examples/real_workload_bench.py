@@ -6,12 +6,22 @@ CHECK price>0, CHECK stock>=0), orders (PK id, index on account_id, product_id).
 Each worker process runs a deterministic mix of point lookups, joins, correlated
 aggregates and explicit order transactions (read account/product, update both,
 insert order, commit) with conflict/retry handling. Parent verifies balance and
-stock invariants and reports throughput + p95 latency.
+stock invariants and reports throughput + read/write latency split.
+
+Measurement methodology:
+  * Workers run a warmup phase (4 read shapes + a full order transaction rolled
+    back) before a ready/go barrier; warmup uses a separate RNG so the measured
+    request sequence is identical regardless of --warmup.
+  * The measured clock starts immediately after the parent releases the go
+    barrier and stops right after the measured loop, excluding Python startup,
+    imports, connection setup, warmup and result serialization.
+  * Throughput uses max(end_ns) - min(start_ns) across workers (inclusive of
+    coordinator skew but exclusive of process startup/shutdown).
 
 Usage:
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
     python3 examples/real_workload_bench.py --workers 8 --requests 150 \
-      --dir /tmp
+      --warmup 20 --dir /tmp --json-out /tmp/bench.json
 """
 import argparse
 import json
@@ -42,6 +52,25 @@ SCHEMA = (
 SEED_ACCOUNTS = 100
 SEED_PRODUCTS = 100
 SEED_ORDERS = 500
+
+READ_QUERIES = (
+    (
+        "SELECT a.name, a.balance, (SELECT COALESCE(SUM(o.total), 0) FROM orders o WHERE o.account_id = a.id) AS spent FROM accounts a WHERE a.id = ?",
+        lambda r: (r.randrange(1, SEED_ACCOUNTS + 1),),
+    ),
+    (
+        "SELECT sku, name, price, stock FROM products WHERE sku = ?",
+        lambda r: (f"SKU-{r.randrange(1, SEED_PRODUCTS + 1):04d}",),
+    ),
+    (
+        "SELECT o.id, o.qty, o.total, p.name FROM orders o JOIN products p ON p.id = o.product_id WHERE o.account_id = ? ORDER BY o.id DESC LIMIT 5",
+        lambda r: (r.randrange(1, SEED_ACCOUNTS + 1),),
+    ),
+    (
+        "SELECT product_id, SUM(qty) AS units, SUM(total) AS revenue, COUNT(*) AS n FROM orders WHERE created_at >= 0 GROUP BY product_id ORDER BY revenue DESC LIMIT 5",
+        lambda r: (),
+    ),
+)
 
 
 def seed_values(seed):
@@ -89,6 +118,34 @@ def setup_sqlite(db_path, seed):
         conn.close()
 
 
+def run_warmup(args, exec_sql, begin, commit, rollback):
+    """Prepare statement caches without changing data or consuming the measured RNG."""
+    warm_rng = random.Random(args.seed * 7919 + args.worker_id + 10_000_000)
+    for sql, params_fn in READ_QUERIES:
+        exec_sql(sql, params_fn(warm_rng))
+    aid = 1
+    pid = 1
+    qty = 1
+    order_id = SEED_ORDERS + 1 + args.worker_id * (args.requests + 10) + args.requests + 1
+    begin()
+    try:
+        bal_row = exec_sql("SELECT balance FROM accounts WHERE id = ?", (aid,))
+        prod_row = exec_sql("SELECT price, stock FROM products WHERE id = ?", (pid,))
+        price, stock = int(prod_row[0][0]), int(prod_row[0][1])
+        total = price * qty
+        if not bal_row or int(bal_row[0][0]) < total or stock < qty:
+            raise RuntimeError("warmup order parameters invalid")
+        exec_sql("UPDATE accounts SET balance = balance - ? WHERE id = ?", (total, aid))
+        exec_sql("UPDATE products SET stock = stock - ? WHERE id = ?", (qty, pid))
+        exec_sql(
+            "INSERT INTO orders (id, account_id, product_id, qty, total, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (order_id, aid, pid, qty, total, 0),
+        )
+    finally:
+        rollback()
+    del commit
+
+
 def worker_main(args):
     rng = random.Random(args.seed * 1009 + args.worker_id)
     if args.engine == "sqlpp":
@@ -119,8 +176,24 @@ def worker_main(args):
     skipped = 0
     retries = 0
     latencies = []
+    read_latencies = []
+    write_latencies = []
     failures = 0
+    start_ns = 0
+    end_ns = 0
     try:
+        for _ in range(max(0, args.warmup)):
+            run_warmup(args, exec_sql, begin, commit, rollback)
+        if args.ready:
+            with open(args.ready, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+        if args.go:
+            deadline = time.monotonic() + 120.0
+            while not os.path.exists(args.go):
+                if time.monotonic() > deadline:
+                    raise TimeoutError("timed out waiting for go barrier")
+                time.sleep(0.002)
+        start_ns = time.perf_counter_ns()
         req = 0
         while req < args.requests:
             req += 1
@@ -129,25 +202,8 @@ def worker_main(args):
             if op_r < 0.55:
                 # Read-only analytics / point / join / correlated-subquery mix.
                 kind = rng.randrange(4)
-                if kind == 0:
-                    aid = rng.randrange(1, SEED_ACCOUNTS + 1)
-                    exec_sql(
-                        "SELECT a.name, a.balance, (SELECT COALESCE(SUM(o.total), 0) FROM orders o WHERE o.account_id = a.id) AS spent FROM accounts a WHERE a.id = ?",
-                        (aid,),
-                    )
-                elif kind == 1:
-                    sku = f"SKU-{rng.randrange(1, SEED_PRODUCTS + 1):04d}"
-                    exec_sql("SELECT sku, name, price, stock FROM products WHERE sku = ?", (sku,))
-                elif kind == 2:
-                    aid = rng.randrange(1, SEED_ACCOUNTS + 1)
-                    exec_sql(
-                        "SELECT o.id, o.qty, o.total, p.name FROM orders o JOIN products p ON p.id = o.product_id WHERE o.account_id = ? ORDER BY o.id DESC LIMIT 5",
-                        (aid,),
-                    )
-                else:
-                    exec_sql(
-                        "SELECT product_id, SUM(qty) AS units, SUM(total) AS revenue, COUNT(*) AS n FROM orders WHERE created_at >= 0 GROUP BY product_id ORDER BY revenue DESC LIMIT 5"
-                    )
+                sql, params_fn = READ_QUERIES[kind]
+                exec_sql(sql, params_fn(rng))
                 reads += 1
             else:
                 # Explicit optimistic order transaction: read, update account+product, insert order.
@@ -206,6 +262,11 @@ def worker_main(args):
                     sys.stderr.write(f"worker {args.worker_id} exhausted retries for order\n")
             t1 = time.perf_counter_ns()
             latencies.append(t1 - t0)
+            if op_r < 0.55:
+                read_latencies.append(t1 - t0)
+            else:
+                write_latencies.append(t1 - t0)
+        end_ns = time.perf_counter_ns()
     finally:
         try:
             conn.close()
@@ -219,6 +280,10 @@ def worker_main(args):
         "retries": retries,
         "failures": failures,
         "latencies_ns": latencies,
+        "read_latencies_ns": read_latencies,
+        "write_latencies_ns": write_latencies,
+        "start_ns": start_ns,
+        "end_ns": end_ns,
         "pid": os.getpid(),
     }
     with open(args.result, "w", encoding="utf-8") as f:
@@ -315,6 +380,22 @@ def compare_engines(tmpdir):
     return True, "final tables identical"
 
 
+def percentile_ns(sorted_vals, fraction):
+    if not sorted_vals:
+        return 0
+    idx = min(len(sorted_vals) - 1, int(len(sorted_vals) * fraction))
+    return sorted_vals[idx]
+
+
+def latency_stats(vals):
+    s = sorted(vals)
+    return {
+        "p50_ms": percentile_ns(s, 0.50) / 1_000_000,
+        "p95_ms": percentile_ns(s, 0.95) / 1_000_000,
+        "max_ms": (s[-1] / 1_000_000) if s else 0.0,
+    }
+
+
 def run_engine(args, tmpdir, engine):
     db_path = os.path.join(tmpdir, f"real.{engine}.db")
     for suffix in ("", "-wal", "-shm", "-lock", "-snaps", "-sum", "-idx", "-alloc", "-lanes", "-meta"):
@@ -328,36 +409,67 @@ def run_engine(args, tmpdir, engine):
         setup_sqlite(db_path, args.seed)
     baseline_bal, baseline_stock, seed_orders = baseline_counts(engine, db_path)
     result_files = []
+    ready_files = []
     procs = []
     env = os.environ.copy()
     env["PYTHONPATH"] = os.path.join(ROOT, "python") + os.pathsep + env.get("PYTHONPATH", "")
+    go_path = os.path.join(tmpdir, f"go.{engine}")
     commands = []
     for wid in range(args.workers):
         result_path = os.path.join(tmpdir, f"result.{engine}.{wid}.json")
+        ready_path = os.path.join(tmpdir, f"ready.{engine}.{wid}")
         result_files.append(result_path)
+        ready_files.append(ready_path)
         commands.append([
             sys.executable, os.path.abspath(__file__), "--worker",
             "--engine", engine, "--db", db_path,
             "--worker-id", str(wid), "--workers", str(args.workers),
             "--requests", str(args.requests), "--seed", str(args.seed),
-            "--result", result_path,
+            "--warmup", str(args.warmup),
+            "--result", result_path, "--ready", ready_path, "--go", go_path,
         ])
     t0 = time.perf_counter_ns()
     for cmd in commands:
         procs.append(subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True))
     failures = 0
     stderr_parts = []
+    ready_deadline = time.monotonic() + 60.0
+    while True:
+        ready_count = sum(1 for p in ready_files if os.path.exists(p))
+        if ready_count == len(ready_files):
+            break
+        early = [p for p in procs if p.poll() is not None]
+        if early:
+            for p in procs:
+                if p.poll() is not None:
+                    _, err = p.communicate()
+                    if err:
+                        stderr_parts.append(err)
+                    failures += 1
+            break
+        if time.monotonic() > ready_deadline:
+            failures += 1
+            stderr_parts.append(f"{engine}: timed out waiting for {ready_count}/{len(ready_files)} workers to become ready\n")
+            break
+        time.sleep(0.005)
+    if failures == 0:
+        with open(go_path, "w", encoding="utf-8") as f:
+            f.write("go")
     for p in procs:
         _, err = p.communicate()
         if err:
             stderr_parts.append(err)
         if p.returncode != 0:
             failures += 1
-    elapsed = time.perf_counter_ns() - t0
+    wall_ns = time.perf_counter_ns() - t0
     if stderr_parts:
         sys.stderr.write("".join(stderr_parts))
     reads = writes = skipped = retries = kept_fail = 0
     latencies = []
+    read_latencies = []
+    write_latencies = []
+    starts = []
+    ends = []
     for path in result_files:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
@@ -368,12 +480,18 @@ def run_engine(args, tmpdir, engine):
             retries += int(r.get("retries", 0))
             kept_fail += int(r.get("failures", 0))
             latencies.extend(r.get("latencies_ns", []))
+            read_latencies.extend(r.get("read_latencies_ns", []))
+            write_latencies.extend(r.get("write_latencies_ns", []))
+            if r.get("start_ns") and r.get("end_ns"):
+                starts.append(int(r["start_ns"]))
+                ends.append(int(r["end_ns"]))
     failures += kept_fail
+    elapsed = (max(ends) - min(starts)) if (starts and ends and max(ends) > min(starts)) else wall_ns
+    wall_source = "worker_timestamps" if (starts and ends and max(ends) > min(starts)) else "parent_fallback"
     ok, detail = verify_engine(engine, db_path, baseline_bal, baseline_stock, writes)
-    latencies.sort()
-    p50 = latencies[len(latencies) // 2] if latencies else 0
-    p95 = latencies[int(len(latencies) * 0.95)] if latencies else 0
-    max_lat = max(latencies) if latencies else 0
+    combined = latency_stats(latencies)
+    read_stats = latency_stats(read_latencies)
+    write_stats = latency_stats(write_latencies)
     reqs = reads + writes + skipped
     rate = reqs * 1_000_000_000 // elapsed if elapsed else 0
     return {
@@ -381,15 +499,22 @@ def run_engine(args, tmpdir, engine):
         "ok": ok and failures == 0,
         "failures": failures,
         "elapsed_ns": elapsed,
+        "wall_source": wall_source,
         "requests": reqs,
         "reads": reads,
         "writes": writes,
         "skipped": skipped,
         "retries": retries,
         "rate": rate,
-        "p50_ms": p50 / 1_000_000,
-        "p95_ms": p95 / 1_000_000,
-        "max_ms": max_lat / 1_000_000,
+        "p50_ms": combined["p50_ms"],
+        "p95_ms": combined["p95_ms"],
+        "max_ms": combined["max_ms"],
+        "read_p50_ms": read_stats["p50_ms"],
+        "read_p95_ms": read_stats["p95_ms"],
+        "read_max_ms": read_stats["max_ms"],
+        "write_p50_ms": write_stats["p50_ms"],
+        "write_p95_ms": write_stats["p95_ms"],
+        "write_max_ms": write_stats["max_ms"],
         "detail": detail,
     }
 
@@ -407,6 +532,8 @@ def run_all(args):
     repeat = max(1, args.repeat)
     collected = {"sqlpp": [], "sqlite": []}
     tmpdirs = []
+    cross_ok = True
+    cross_why = "not checked"
     try:
         for rep in range(repeat):
             tmpdir = tempfile.mkdtemp(prefix="sqlpp-real-", dir=base_dir)
@@ -423,13 +550,16 @@ def run_all(args):
                 if repeat > 1:
                     print(
                         f"  run {rep + 1}/{repeat} {engine:6}: req/s={r['rate']} "
-                        f"p50={r['p50_ms']:.2f}ms p95={r['p95_ms']:.2f}ms max={r['max_ms']:.2f}ms "
+                        f"read p50={r['read_p50_ms']:.2f}ms p95={r['read_p95_ms']:.2f}ms "
+                        f"write p50={r['write_p50_ms']:.2f}ms p95={r['write_p95_ms']:.2f}ms "
                         f"retries={r['retries']} invariant={'OK' if r['ok'] else 'FAIL'}"
                     )
             same, why = compare_engines(tmpdir)
             if not same:
+                cross_ok, cross_why = False, why
                 print(f"  CROSS-ENGINE MISMATCH: {why}")
                 return 1
+        cross_ok, cross_why = compare_engines(tmpdirs[-1])
         summary = {}
         for engine in ("sqlpp", "sqlite"):
             runs = collected[engine]
@@ -438,6 +568,15 @@ def run_all(args):
                 "p50_ms": median([r["p50_ms"] for r in runs]),
                 "p95_ms": median([r["p95_ms"] for r in runs]),
                 "max_ms": median([r["max_ms"] for r in runs]),
+                "read_p50_ms": median([r["read_p50_ms"] for r in runs]),
+                "read_p95_ms": median([r["read_p95_ms"] for r in runs]),
+                "read_max_ms": median([r["read_max_ms"] for r in runs]),
+                "write_p50_ms": median([r["write_p50_ms"] for r in runs]),
+                "write_p95_ms": median([r["write_p95_ms"] for r in runs]),
+                "write_max_ms": median([r["write_max_ms"] for r in runs]),
+                "elapsed_ns": int(median([r["elapsed_ns"] for r in runs])),
+                "wall_source": "worker_timestamps" if all(r["wall_source"] == "worker_timestamps" for r in runs) else "parent_fallback",
+                "requests_per_run": runs[0]["requests"],
                 "reads": runs[0]["reads"],
                 "writes": runs[0]["writes"],
                 "skipped": runs[0]["skipped"],
@@ -446,7 +585,7 @@ def run_all(args):
                 "ok": all(r["ok"] for r in runs),
                 "detail": runs[0]["detail"],
             }
-        print(f"real_workload: workers={args.workers} requests/worker={args.requests} repeat={repeat} total_requests={args.workers * args.requests} seed={args.seed}")
+        print(f"real_workload: workers={args.workers} requests/worker={args.requests} warmup={args.warmup} repeat={repeat} total_requests={args.workers * args.requests} seed={args.seed}")
         for e in ("sqlpp", "sqlite"):
             r = summary[e]
             print(
@@ -455,30 +594,70 @@ def run_all(args):
                 f"p50={r['p50_ms']:.2f}ms p95={r['p95_ms']:.2f}ms max={r['max_ms']:.2f}ms "
                 f"invariant={'OK' if r['ok'] else 'FAIL'} {r['detail']}"
             )
+            print(
+                f"         read p50={r['read_p50_ms']:.2f}ms p95={r['read_p95_ms']:.2f}ms "
+                f"max={r['read_max_ms']:.2f}ms | write p50={r['write_p50_ms']:.2f}ms "
+                f"p95={r['write_p95_ms']:.2f}ms max={r['write_max_ms']:.2f}ms "
+                f"(measured wall={r['elapsed_ns'] / 1_000_000:.1f}ms via {r['wall_source']})"
+            )
         ratio = (summary["sqlpp"]["rate"] / summary["sqlite"]["rate"]) if summary["sqlite"]["rate"] else 0.0
-        same, why = compare_engines(tmpdirs[-1])
-        print(f"  cross-engine final data: {'OK' if same else 'FAIL'} ({why})")
+        print(f"  cross-engine final data: {'OK' if cross_ok else 'FAIL'} ({cross_why})")
         print(f"  comparison: sqlpp/sqlite throughput = {ratio:.2f}x (median of {repeat})")
-        if not summary["sqlpp"]["ok"] or not summary["sqlite"]["ok"]:
+        total_failures = max(summary["sqlpp"]["failures"], summary["sqlite"]["failures"])
+        if args.json_out:
+            out = {
+                "engines": ["sqlpp", "sqlite"],
+                "methodology": {
+                    "startup_excluded": True,
+                    "readiness_barrier": True,
+                    "warmup_per_worker": args.warmup,
+                    "warmup_rolled_back": True,
+                    "separate_warmup_rng": True,
+                    "wall_clock_source": "max(end_ns) - min(start_ns) across workers",
+                    "dir": base_dir,
+                    "timestamp_source": summary["sqlpp"]["wall_source"],
+                },
+                "options": {
+                    "workers": args.workers,
+                    "requests": args.requests,
+                    "warmup": args.warmup,
+                    "seed": args.seed,
+                    "repeat": repeat,
+                    "order": args.order,
+                },
+                "sqlpp": summary["sqlpp"],
+                "sqlite": summary["sqlite"],
+                "ratio": ratio,
+                "failures": total_failures,
+                "cross_engine": {"ok": cross_ok, "detail": cross_why},
+            }
+            with open(args.json_out, "w", encoding="utf-8") as f:
+                json.dump(out, f, indent=2)
+        if not summary["sqlpp"]["ok"] or not summary["sqlite"]["ok"] or not cross_ok:
             return 1
         return 0
     finally:
         for d in tmpdirs:
             shutil.rmtree(d, ignore_errors=True)
 
+
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Realistic mixed OLTP + analytics benchmark with startup-excluded timing")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--requests", type=int, default=100)
+    ap.add_argument("--warmup", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--order", choices=["sqlpp-first", "sqlite-first", "alternate"], default="sqlpp-first")
     ap.add_argument("--dir", default="")
+    ap.add_argument("--json-out", default="")
     ap.add_argument("--worker", action="store_true")
     ap.add_argument("--engine", choices=["sqlpp", "sqlite"], default="sqlpp")
     ap.add_argument("--db", default="")
     ap.add_argument("--worker-id", type=int, default=0)
     ap.add_argument("--result", default="")
+    ap.add_argument("--ready", default="")
+    ap.add_argument("--go", default="")
     args = ap.parse_args()
     if args.worker:
         if args.engine == "sqlpp" and sqlpp is None:
