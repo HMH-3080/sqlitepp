@@ -20,8 +20,9 @@ releases.
   reporting to hasanmo3080vr@gmail.com), `RELEASING.md`, and GitHub issue/PR
   templates.
 - Performance gate (`examples/perf_gate.py`) and `Performance gate` CI job:
-  stdlib-only catastrophic-regression and invariant guard around the fixed
-  benchmark with a conservative `--min-rate` floor calibrated from CI.
+  stdlib-only catastrophic-regression and invariant guard around the fixed,
+  steady-state 20,000-request benchmark with a conservative `--min-rate` floor
+  calibrated from CI (no tight latency SLO).
 - Machine-readable `--json-out` summary and read/write latency split in
   `examples/real_workload_bench.py`.
 - `main` branch protection: direct pushes and force pushes blocked for everyone
@@ -33,11 +34,17 @@ releases.
 - Benchmark methodology: workers perform rolled-back read+transaction warmup
   with a separate RNG and start the measured clock behind a ready/go barrier,
   excluding interpreter startup, imports, connection setup/teardown and warmup
-  from throughput and latency numbers. Updated `README.md`, `BENCHMARKS.md` and
-  `examples/README.md` with fresh tmpfs measurements and historical labels.
-- Python DB-API driver caches per-SQL bind counts and column descriptions
-  (invalidated on DDL), reuses a per-connection ctypes scratch buffer, and
-  fetches rows under a single connection lock.
+  from throughput and latency numbers. Default workload raised to a steady-state
+  4 × 5000 requests (>=1.5 s measured wall per engine on `/tmp` tmpfs), and the
+  parent now releases the go barrier and terminates waiting workers promptly if
+  readiness fails. Updated `README.md`, `BENCHMARKS.md` and `examples/README.md`
+  with fresh tmpfs measurements and historical labels.
+- Python DB-API driver caches per-SQL bind counts (SQL-text invariant), reuses
+  a per-connection ctypes scratch buffer, reuses the per-cursor column count for
+  every row, and fetches rows under a single connection lock. Column
+  descriptions are rebuilt per execute rather than cached across executions,
+  so DDL from other connections/processes (including same-count `RENAME COLUMN`)
+  always returns accurate names and values.
 - Engine/scalar read path: zero-parameter prepared statements skip `bind_stmt`
   traversal, auto-commit SELECTs avoid a redundant AST clone and carry a
   version-validated per-`Db` page cache across read transactions.

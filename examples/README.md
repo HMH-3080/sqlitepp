@@ -57,20 +57,25 @@ machine-readable summary; `--dir` controls where temporary databases live.
 
 ```sh
 PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-python3 examples/real_workload_bench.py --workers 4 --requests 80 --warmup 20 \
+python3 examples/real_workload_bench.py --workers 4 --requests 5000 --warmup 20 \
   --seed 42 --repeat 2 --order alternate --dir /tmp --json-out /tmp/bench.json
 ```
 
 For a real-disk run pass `--dir /path/on/your/SSD` (the script creates/removes its temp
-dir there). Latest local **`/tmp` tmpfs** run (4 workers × 80 requests = 320 requests,
-173 reads + 147 writes; median of 2 alternating-order runs, `seed=42`, `warmup=20`;
-identical RNG workload and cross-engine final table comparison):
+dir there). Latest local **`/tmp` tmpfs** steady-state run (4 workers × 5000 requests =
+20,000 requests, 11,007 reads + 8,993 writes; median of 2 alternating-order runs,
+`seed=42`, `warmup=20`; identical RNG workload and cross-engine final table comparison):
 
-| engine | req/s (median of 2) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| **Sqlite++** | **10,275** | 173 | 147 | 14 | 0.28 / 0.71 ms | 0.36 / 1.31 ms | 0.34 / 0.82 / 4.72 ms | OK |
-| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 23,794 | 173 | 147 | 0 | 0.01 / 0.20 ms | 0.04 / 1.16 ms | 0.03 / 1.13 / 8.40 ms | OK |
-| ratio | **0.43×** | | | | | | | |
+| engine | req/s (median of 2) | measured wall | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **Sqlite++** | **2,959** (2,958 / 2,959) | 6,761 ms | 11,007 | 8,993 | 76 | 0.80 / 8.08 ms | 0.33 / 0.50 ms | 0.37 / 6.60 / 13.58 ms | OK |
+| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 14,151 (14,151 / 12,974) | 1,542 ms | 11,007 | 8,993 | 0 | 0.02 / 2.11 ms | 0.04 / 1.13 ms | 0.03 / 1.83 / 53.59 ms | OK |
+| ratio | **0.21×** | | | | | | | | |
+
+Measured wall is `max(end_ns) - min(start_ns)` across the 4 workers; Sqlite++ spread
+across repeats is <0.1% and SQLite3 ~9% on this shared host. At this longer horizon
+the correlated-subquery read shape scans a growing `orders` table (8,993 new orders),
+which dominates Sqlite++ read p95 (8.08 ms) while write transactions stay ~0.33/0.50 ms.
 
 Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
 after every repeat and must be identical; all repeats passed (+ parent balance/stock/order-total invariants).
@@ -95,10 +100,10 @@ PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so python3 examples/perf_gate.py \
 Stdlib-only wrapper that runs the benchmark in a fresh temp directory (`/dev/shm`
 when writable with >64 MiB free, else `tempfile.gettempdir()`), requires exit 0,
 both engines' invariants OK, 0 worker failures, identical cross-engine final data,
-and Sqlite++ `req/s >= --min-rate`, then cleans up. `--min-rate 1800` is ~30% of
-the observed CI Sqlite++ rate (~5,900 req/s on `ubuntu-latest`): a catastrophic
-3–4× regression fails while ordinary runner noise passes. CI runs this gate as
-the `Performance gate` job.
+and Sqlite++ `req/s >= --min-rate`, then cleans up. The floor is ~30% of the
+observed CI Sqlite++ steady-state rate (calibrated after the first CI run at
+20,000 requests): a catastrophic 3–4× regression fails while ordinary runner
+noise passes. CI runs this gate as the `Performance gate` job.
 
 ## 4) Multi-writer microbenchmark vs SQLite3 WAL
 

@@ -552,15 +552,21 @@ conflict/retry handling and parent invariant verification). Python driver layer
 **Current harness** (`--warmup 20` rolled-back read+transaction warmup with a
 separate RNG, ready/go barrier excluding interpreter startup/import/connect/
 shutdown from timing, `max(end_ns) - min(start_ns)` across workers, read/write
-latency split, `--json-out`). Local **`/tmp` tmpfs**, 4 workers × 80 requests
-(320 total; 173 reads + 147 writes), median of 2 alternating-order runs,
-`--seed 42`:
+latency split, `--json-out`). Local **`/tmp` tmpfs** steady-state run: 4 workers ×
+5000 requests (20,000 total; 11,007 reads + 8,993 writes), median of 2
+alternating-order runs, `--seed 42`:
 
-| engine | req/s (median of 2) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **10,275** | 173 | 147 | 14 | 0.28 / 0.71 ms | 0.36 / 1.31 ms | 0.34 / 0.82 / 4.72 ms | OK (balance/stock/order-total exact) |
-| SQLite3 WAL | 23,794 | 173 | 147 | 0 | 0.01 / 0.20 ms | 0.04 / 1.16 ms | 0.03 / 1.13 / 8.40 ms | OK |
-| ratio | **0.43×** | | | | | | | |
+| engine | req/s (median of 2) | measured wall | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Sqlite++ | **2,959** (2,958 / 2,959) | 6,761 ms | 11,007 | 8,993 | 76 | 0.80 / 8.08 ms | 0.33 / 0.50 ms | 0.37 / 6.60 / 13.58 ms | OK (balance/stock/order-total exact) |
+| SQLite3 WAL | 14,151 (14,151 / 12,974) | 1,542 ms | 11,007 | 8,993 | 0 | 0.02 / 2.11 ms | 0.04 / 1.13 ms | 0.03 / 1.83 / 53.59 ms | OK |
+| ratio | **0.21×** | | | | | | | | |
+
+Measured wall is the worker-timestamp window (`max(end_ns) - min(start_ns)`),
+>=1.5 s per engine, eliminating the short-sample noise of earlier runs. Repeat
+variance: Sqlite++ <0.1%, SQLite3 ~9% on this shared host. At this scale the
+correlated-subquery read shape (`SUM(o.total)` over `orders`) grows with the
+8,993 inserted orders, so read p95 is 8.08 ms while writes remain 0.33/0.50 ms.
 
 Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
 on every repeat and were identical. On tmpfs tiny reads are dominated by Python
@@ -569,13 +575,14 @@ wins; on durable NVMe FULL-fsync workloads Sqlite++ wins throughput and tail
 latency (historical table below). Shared hosts are noisy: treat single runs as
 directional, not SLOs.
 
-**Performance gate (`examples/perf_gate.py`):** stdlib-only CI smoke/regression
-guard around the fixed harness. Runs `--workers 4 --requests 80 --warmup 20`
-in a fresh temp dir (`/dev/shm` if writable with >64 MiB free, else system temp),
-requires exit 0, `sqlpp.ok`/`sqlite.ok`, `failures == 0`, cross-engine final data
-match, and `sqlpp.rate >= --min-rate`. `--min-rate 1800` is ~30% of the observed
-`ubuntu-latest` CI Sqlite++ rate (~5,900 req/s), calibrated to fail a catastrophic
-3–4× regression while tolerating normal shared-runner noise.
+**Performance gate (`examples/perf_gate.py`):** stdlib-only CI regression guard
+around the fixed steady-state harness. Runs `--workers 4 --requests 5000
+--warmup 20` (20,000 requests) in a fresh temp dir (`/dev/shm` if writable with
+>64 MiB free, else system temp), requires exit 0, `sqlpp.ok`/`sqlite.ok`,
+`failures == 0`, cross-engine final data match, and `sqlpp.rate >= --min-rate`.
+The floor is calibrated to ~30% of the observed `ubuntu-latest` CI Sqlite++
+rate on this steady-state workload, so a 3–4× catastrophic regression fails
+while normal shared-runner noise passes.
 
 **Historical (pre-fix harness, NOT comparable):** older measurements started the
 timer before spawning workers (including interpreter startup/import/connect/
