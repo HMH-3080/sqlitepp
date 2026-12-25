@@ -1,0 +1,181 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.20"
+
+jobs:
+  engine:
+    name: Engine, C ABI & differential SQL
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang (Blood backend)
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+            sh install.sh --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
+
+      - name: Type check
+        run: blood check
+
+      - name: Lint
+        run: blood lint *.blood
+
+      - name: Blood test suite
+        run: blood test
+
+      - name: Build CLI
+        run: blood build sqlpp.main -o /tmp/sqlpp
+
+      - name: Differential SQL tests against SQLite3
+        run: |
+          for seed in 1 7 42 99; do
+            python3 examples/differential_test.py --sqlpp /tmp/sqlpp --seed "$seed"
+          done
+
+      - name: Build C shared library and verify header is up to date
+        run: |
+          blood build sqlpp --emit cdylib --emit-header /tmp/sqlpp.h -o /tmp/libsqlpp.so
+          diff -u include/sqlpp.h /tmp/sqlpp.h
+
+      - name: Build and run C ABI examples
+        run: |
+          cc -std=c11 -Iinclude examples/c_api_example.c \
+            -L/tmp -lsqlpp -Wl,-rpath,/tmp -o /tmp/c_api_example
+          cc -std=c11 -Iinclude examples/c_api_state_example.c \
+            -L/tmp -lsqlpp -Wl,-rpath,/tmp -o /tmp/c_api_state_example
+          rm -f /tmp/sqlpp-c-api-example.db* /tmp/sqlpp_state_example.db*
+          /tmp/c_api_example
+          /tmp/c_api_state_example /tmp/sqlpp_state_example.db
+
+  drivers:
+    name: Python, Node & Go drivers
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang (Blood backend)
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+            sh install.sh --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
+
+      - name: Build shared library
+        run: blood build sqlpp --emit cdylib -o /tmp/libsqlpp.so
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python driver tests
+        env:
+          PYTHONPATH: python
+          SQLPP_LIBRARY: /tmp/libsqlpp.so
+        run: python3 -m unittest discover -s python/tests -v
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build Node addon and run tests
+        env:
+          SQLPP_LIBRARY: /tmp/libsqlpp.so
+        run: |
+          NODE_INCLUDE="$(dirname "$(dirname "$(command -v node)")")/include/node"
+          test -f "$NODE_INCLUDE/node_api.h"
+          NODE_INCLUDE="$NODE_INCLUDE" ./node/build.sh
+          node --test node/test/sqlpp.test.mjs
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/sqlpp/go.mod
+          cache: false
+
+      - name: Go driver tests
+        working-directory: go/sqlpp
+        env:
+          CGO_LDFLAGS: "-L/tmp -Wl,-rpath,/tmp"
+        run: go test ./...
+
+  site:
+    name: Landing page build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Astro site
+        run: npm run build

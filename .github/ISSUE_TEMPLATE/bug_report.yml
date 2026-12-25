@@ -1,0 +1,94 @@
+name: Bug report
+description: Report reproducible incorrect behavior in Sqlite++
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please do **not** use this form for security
+        vulnerabilities — follow [SECURITY.md](https://github.com/HMH-3080/sqlitepp/blob/main/SECURITY.md)
+        and email hasanmo3080vr@gmail.com instead.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I searched existing issues and did not find this bug already reported.
+          required: true
+        - label: This is not a security vulnerability.
+          required: true
+        - label: I can reproduce this with a recent build from `main` (or noted the exact version/commit).
+          required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: A concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal SQL script, driver snippet, or CLI commands. Include the smallest reproducer you can.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include errors, error codes, output, or crash details.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sqlite++ version or commit
+      placeholder: e.g. 0.1.0 / commit abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Engine / storage / WAL / recovery
+        - Shared locking / checkpoint / backup
+        - SQL parser / executor / planner / indexes
+        - C ABI
+        - Python driver
+        - Node driver
+        - Go driver
+        - CLI / REPL
+        - Documentation / site
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS/arch, filesystem (tmpfs/ext4/btrfs), Blood version, and driver runtime if applicable.
+      placeholder: Ubuntu 24.04 x86_64, btrfs NVMe, Blood 0.0.20, Python 3.12
+    validations:
+      required: true
+  - type: input
+    id: db_mode
+    attributes:
+      label: Database mode
+      description: Shared or exclusive? Sync mode (FULL/NORMAL/OFF)? Lane quota? WAL-direct on/off?
+      placeholder: shared, sync FULL, default lane quota, wal-direct default
+  - type: textarea
+    id: logs
+    attributes:
+      label: Additional logs or context
+      description: Stack traces, `.stats`, `EXPLAIN QUERY PLAN`, crash/fault seed details, etc.
+      render: text

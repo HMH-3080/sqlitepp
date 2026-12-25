@@ -1,0 +1,129 @@
+# Changelog
+
+All notable changes to Sqlite++ are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+While pre-1.0, APIs, SQL behavior, and on-disk formats may change between minor
+releases.
+
+## [Unreleased]
+
+### Added
+
+- GitHub Actions CI (`.github/workflows/ci.yml`) running `blood check`,
+  `blood lint`, `blood test`, CLI and C ABI builds, generated-header
+  verification, C ABI examples, differential SQL tests against SQLite3 across
+  four seeds, Python/Node/Go driver test suites, and the Astro site build.
+- Open-source project documentation and governance: Apache-2.0 `LICENSE`,
+  `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md` (private vulnerability
+  reporting to hasanmo3080vr@gmail.com), `RELEASING.md`, and GitHub issue/PR
+  templates.
+
+## [0.1.0] - 2026-12-25
+
+Initial public prototype of Sqlite++: an optimistic multi-writer embedded SQL
+database for single-server applications, written in Blood.
+
+### Added
+
+- **Storage engine:** 4 KiB pages, WAL v2 with per-record CRC-32 and commit
+  records, torn-tail/torn-header recovery, snapshot isolation, optimistic
+  first-committer-wins page validation, `Snapshot` and `Serializable`
+  transactions, and per-page checksum sidecars (`-sum`).
+- **Multi-writer commits:** row-level three-way leaf merge for disjoint inline
+  row updates and inserts sharing a leaf page, snapshot-slot hints, and
+  poisoned-handle state on I/O failures.
+- **Shared WAL-direct commits:** dirty pages appended as full WAL page records
+  under a short publish lock, covered by explicit cross-process leader/follower
+  group commit through a process-shared spin/futex lock (`-shm`) with `flock`
+  fallback and timed futex waits.
+- **Legacy lane mode (opt-in):** per-engine append-only lane files
+  (`<path>-lane-<id>`) with CRC-32 payloads, lane quotas, and automatic
+  checkpointing.
+- **Checkpointing and maintenance:** online incremental checkpoint at the
+  oldest active snapshot horizon, WAL compaction, snapshot-epoch lane GC,
+  dead-owner detection (including zombie PIDs), `VACUUM`, binary backup and
+  `restore`, and configurable `FULL`/`NORMAL`/`OFF` sync modes.
+- **SQL layer:** `CREATE`/`DROP` for tables, indexes, and views; `ALTER TABLE`
+  add/rename column/rename table; `SELECT [DISTINCT]`; `INNER`/`LEFT`/`RIGHT`/
+  `FULL`/`CROSS`/comma joins and `USING`; `WHERE` with three-valued NULL logic;
+  scalar expressions, functions (`lower`, `upper`, `length`, `substr`, `trim`,
+  `ltrim`, `rtrim`, `abs`, `round`, `coalesce`, `ifnull`, `nullif`), `CAST`,
+  and searched/simple `CASE`; `IN`, `BETWEEN`, `LIKE`; uncorrelated and
+  correlated `IN`/`EXISTS`/scalar subqueries; derived tables; non-recursive
+  CTEs; `UNION`/`INTERSECT`/`EXCEPT` (`ALL`/`DISTINCT`); `GROUP BY`/`HAVING`;
+  aggregate expressions; `ORDER BY` expressions/aliases/ordinals with
+  `LIMIT`/`OFFSET`; `INSERT` with defaults and `ON CONFLICT DO NOTHING`/`DO
+  UPDATE` (`excluded`); `UPDATE`/`DELETE` with scalar predicates; prepared `?`
+  bindings; `EXPLAIN QUERY PLAN`.
+- **Types and constraints:** `NULL`, `INTEGER`, `REAL`, `TEXT`, `BLOB`; `NOT
+  NULL`, `UNIQUE`, `DEFAULT`, `AUTOINCREMENT`, column/table `CHECK`, and
+  immediate `FOREIGN KEY` restrict enforcement.
+- **Indexes and planning:** ordered B+ tree indexes, nested ordered composite
+  indexes (`CAT8`) with leading-column equality/range and deeper predicate
+  support, `ORDER BY` index scans with `LIMIT` early stop, and `EXPLAIN QUERY
+  PLAN` reporting index/PK/temp-b-tree choices.
+- **C ABI:** one-shot `sqlpp_query` and stateful connection/statement API in
+  `c_api_state.blood` with declarations in `include/sqlpp.h`, bind/step/columns,
+  transactions, error codes/messages, checkpoint/backup, sync mode, and lane
+  quota configuration.
+- **Drivers:** Python DB-API 2.0 driver (`python/sqlpp`), Node N-API addon and
+  synchronous wrapper (`node/`), and Go cgo package (`go/sqlpp`), including
+  prepared-statement caching, typed values, transactions, checkpoint, backup,
+  and error hierarchies.
+- **CLI/REPL:** `sqlpp <db> [sql]`, interactive shell, and dot commands
+  (`.tables`, `.schema`, `.dump`, `.backup`, `.restore`, `.checkpoint`,
+  `.stats`, `.integrity_check`, `.help`, `.quit`) plus benchmark flags.
+- **Testing and verification:** 119 Blood tests across engine, SQL, B-tree,
+  storage, cache, shared, crash, fault, model, CLI, and C API suites; 14 Python,
+  7 Node, and 8 Go driver tests; a 72-statement differential SQL test against
+  SQLite3 over four seeds; SimFs fault-injection and model checks; and
+  kill/respawn soak harnesses.
+- **Benchmarks and samples:** paired SQLite3 WAL benchmarks (engine, realistic
+  mixed OLTP/analytics, heavy batched writes, Go stress), FastAPI and Express
+  web samples with k6 load tests and equivalent SQLite3 apps, and an Astro
+  landing page with benchmark explorer under `site/`.
+
+### Changed
+
+- Shared-mode commits default to WAL-direct full-page WAL records;
+  `Engine.set_wal_direct(..., false)` restores legacy per-writer lane staging.
+- On-disk catalog format is `CAT8`; files created by older formats (`CAT7` and
+  earlier) are rejected and there is no migration path yet.
+- Snapshot registry expanded from 64 to 256 slots; shared-memory magic and
+  `-meta` fallback format bumped accordingly.
+- Commit stage profiling (`Engine.commit_profile`, `--bench-profile`) and
+  `.stats`/`.integrity_check` diagnostics added.
+- Performance passes added snapshot hint reuse, session/catalog caches with
+  page-version validation, join predicate pushdown and primary-key point
+  lookups, linear three-way leaf merge, and driver prepared-statement caches.
+- Web samples use per-worker connection pools and remove global locks that
+  serialized unrelated requests.
+
+### Fixed
+
+- Lost update in same-key/same-value leaf merge conflict handling (balance
+  conservation regression).
+- Commit overlapping a checkpoint epoch could reference old lane/WAL offsets;
+  such commits now write full WAL page records after epoch changes.
+- `backup_to` now refuses to produce an incomplete binary backup while active
+  transactions prevent checkpoint progress.
+- Checkpoint flushes pending WAL group-commit durability before rotating the
+  WAL inode.
+- Dead-owner lock and sync-leader recovery now treats zombie processes as dead.
+- Recovery/fault handling for torn WAL tails and headers, lane payload CRC
+  corruption, shared index-write poisoning, and checksum sidecar corruption.
+
+### Security
+
+- Added `SECURITY.md` with private reporting via hasanmo3080vr@gmail.com and a
+  coordinated disclosure process. No independent security audit has been
+  performed; the project is an early prototype and not production-ready.
+- Documented prototype limitations: no network server or authentication layer,
+  no resource isolation for untrusted SQL, Linux-only locking/liveness, no
+  CAT7 migration, fixed 256 snapshot slots, and durability caveats for
+  `NORMAL`/`OFF` sync modes.
+
+[Unreleased]: https://github.com/HMH-3080/sqlitepp/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/HMH-3080/sqlitepp/releases/tag/v0.1.0

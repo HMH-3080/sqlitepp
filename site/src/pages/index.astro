@@ -190,7 +190,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
             <li><strong>planner.</strong> No cost model. Non primary key joins materialize and nested loop, and index ordered reads are limited to integer columns in one direction.</li>
             <li><strong>SQL.</strong> Recursive CTE, foreign key actions, INSERT SELECT, RETURNING, aggregate expressions, joins in UPDATE and DELETE, table level composite keys, SAVEPOINT and LIKE ESCAPE are not in yet.</li>
             <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT8 has no CAT7 migration. Binary backup requires no active transactions, and snapshot slots are fixed at 256.</li>
-            <li><strong>release.</strong> CI and performance gates are still being wired up. Metrics, tracing, license and changelog are not in the repository yet.</li>
+            <li><strong>release.</strong> CI covers checks, driver tests, differential SQL and the site build, but performance regression gates and an automated release pipeline are not wired up yet. Metrics and tracing are still future work.</li>
           </ul>
           <div class="limits-actions">
             <a class="btn btn-primary" href={docs.benchmarks}>read the benchmarks</a>
