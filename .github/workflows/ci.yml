@@ -157,6 +157,48 @@ jobs:
           CGO_LDFLAGS: "-L/tmp -Wl,-rpath,/tmp"
         run: go test ./...
 
+  perf:
+    name: Performance gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang (Blood backend)
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+            sh install.sh --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
+
+      - name: Build shared library
+        run: blood build sqlpp --emit cdylib -o /tmp/libsqlpp.so
+
+      - name: Run performance gate
+        env:
+          PYTHONPATH: python
+          SQLPP_LIBRARY: /tmp/libsqlpp.so
+        run: python3 examples/perf_gate.py --min-rate 50 --workers 4 --requests 80 --warmup 20
+
   site:
     name: Landing page build
     runs-on: ubuntu-latest
