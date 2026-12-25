@@ -5432,7 +5432,7 @@ priv fn scalar_sub_equal(scope: ColumnScope, a: ScalarExpr, ai: u64, b: ScalarEx
         (.Between { child: ca, low: la, high: ha, not: na }, .Between { child: cb, low: lb, high: hb, not: nb }) =>
             na == nb && scalar_sub_equal(scope, a, ca, b, cb, params)? && scalar_sub_equal(scope, a, la, b, lb, params)? && scalar_sub_equal(scope, a, ha, b, hb, params)?,
         (.Like { child: ca, pattern: pa, not: na }, .Like { child: cb, pattern: pb, not: nb }) =>
-            na == nb && scalar_sub_equal(scope, a, ca, b, cb, params)? && values_equal(pa, pb),
+            na == nb && scalar_sub_equal(scope, a, ca, b, cb, params)? && values_equal(resolve_value(pa, params)?, resolve_value(pb, params)?),
         _ => false,
     }
 }
@@ -6609,7 +6609,7 @@ priv fn explain_select_details(catalog: Catalog, table: TableRef, joins: Vec<Joi
                 ji += 1
             }
             if order_by.len() > 0 {
-                match order_index_plan_for(scope, base_ti, catalog, cond, order_by, params) {
+                match order_index_plan_for(scope, base_ti, catalog, cond, order_by, params)? {
                     .Some(plan) => details.push("USE INDEX ${plan.idx_name} FOR ORDER BY"),
                     .None => details.push("USE TEMP B-TREE FOR ORDER BY"),
                 }
@@ -6826,13 +6826,13 @@ priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_lis
     false
 }
 
-priv fn order_index_plan_for(scope: ColumnScope, base_ti: u64, catalog: Catalog, cond: Where, order_by: Vec<OrderTerm>, params: Vec<Value>) -> Option<OrderByIndexPlan> {
+priv fn order_index_plan_for(scope: ColumnScope, base_ti: u64, catalog: Catalog, cond: Where, order_by: Vec<OrderTerm>, params: Vec<Value>) -> Option<OrderByIndexPlan> fails { Error } {
     if order_by.len() == 0 { return .None }
     let cols = catalog.tables[base_ti].cols
     let base_ncols = cols.len()
     let bs = scope.sources[0].start
     if scope.joined { return .None }
-    let preds_all = conjunct_preds(cond, params) ?? []
+    let preds_all = conjunct_preds(cond, params)?
     let got: Result<Vec<u64>, Error> = try {
         .Ok(resolve_pred_cols_scope(scope, preds_all)?)
     } catch { err => .Err(err) }
@@ -7146,7 +7146,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
         let plan_opt: Option<OrderByIndexPlan> = if aggregate_query || distinct || has_outer || order_by.len() == 0 {
             .None
         } else {
-            order_index_plan_for(scope, base_ti, catalog, cond, order_by, params)
+            order_index_plan_for(scope, base_ti, catalog, cond, order_by, params)?
         }
         let plan_used = match plan_opt { .Some(_) => true, .None => false }
         if plan_used {

@@ -200,6 +200,28 @@ test "prepared runtime params: aggregates, HAVING, GROUP/ORDER, subqueries, CTE,
         let rset = pr_rows(db.exec_prepared(pset, [Value.Int(60), Value.Int(2), Value.Int(0), Value.Int(2), Value.Int(1)])?)?
         assert rset.len() == 2 && pr_is_int(rset[0][0], 2) && pr_is_int(rset[1][0], 1)
 
+        // Parameterized LIKE in GROUP BY / ORDER BY / HAVING expressions:
+        // separate ? placeholders must resolve to equal patterns during
+        // structural GROUP BY matching.
+        let pgrplike = prepare_sql("SELECT tag LIKE ? AS m, COUNT(*) FROM b GROUP BY tag LIKE ? ORDER BY m")?
+        let rgl = pr_rows(db.exec_prepared(pgrplike, [Value.Text("t1"), Value.Text("t1")])?)?
+        assert rgl.len() == 2 && pr_is_int(rgl[0][0], 0) && pr_is_int(rgl[0][1], 5)
+        assert pr_is_int(rgl[1][0], 1) && pr_is_int(rgl[1][1], 1)
+        let pgrplike_lit = prepare_sql("SELECT tag LIKE ? AS m, COUNT(*) FROM b GROUP BY tag LIKE 't1' ORDER BY m")?
+        let rgl2 = pr_rows(db.exec_prepared(pgrplike_lit, [Value.Text("t1")])?)?
+        assert rgl2.len() == 2 && pr_is_int(rgl2[0][0], 0) && pr_is_int(rgl2[0][1], 5)
+        assert pr_is_int(rgl2[1][0], 1) && pr_is_int(rgl2[1][1], 1)
+        let pgrpcase = prepare_sql("SELECT CASE WHEN tag LIKE ? THEN 1 ELSE 0 END AS m, COUNT(*) FROM b GROUP BY CASE WHEN tag LIKE ? THEN 1 ELSE 0 END ORDER BY m")?
+        let rgc = pr_rows(db.exec_prepared(pgrpcase, [Value.Text("t1"), Value.Text("t1")])?)?
+        assert rgc.len() == 2 && pr_is_int(rgc[0][0], 0) && pr_is_int(rgc[0][1], 5)
+        assert pr_is_int(rgc[1][0], 1) && pr_is_int(rgc[1][1], 1)
+        let porderlike = prepare_sql("SELECT id FROM b ORDER BY tag LIKE ? DESC, id")?
+        let rol = pr_rows(db.exec_prepared(porderlike, [Value.Text("t3")])?)?
+        assert rol.len() == 6 && pr_is_int(rol[0][0], 3) && pr_is_int(rol[1][0], 1)
+        let phavinglike = prepare_sql("SELECT aid, MAX(tag) FROM b GROUP BY aid HAVING MAX(tag) LIKE ? ORDER BY aid")?
+        let rhl = pr_rows(db.exec_prepared(phavinglike, [Value.Text("t3")])?)?
+        assert rhl.len() == 1 && pr_is_int(rhl[0][0], 3) && pr_is_text(rhl[0][1], "t3")
+
         // UPSERT with params in VALUES, SET and conflict WHERE.
         t_changed(db.exec("CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER, note TEXT)")?)?
         t_changed(db.exec("INSERT INTO u VALUES (1, 10, 'first')")?)?
