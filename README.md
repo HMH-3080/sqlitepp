@@ -13,6 +13,8 @@
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
   <img alt="Tests" src="https://img.shields.io/badge/tests-119%20Blood%20%2B%2029%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
+  <img alt="CI" src="https://github.com/HMH-3080/sqlitepp/actions/workflows/ci.yml/badge.svg">
+  <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
   <img alt="Status" src="https://img.shields.io/badge/status-prototype%20%E2%86%92%20v1.0-orange">
 </p>
 
@@ -313,7 +315,9 @@ sqlpp_close(conn);
 | `python/`, `node/`, `go/sqlpp/` | Python DB-API, Node N-API/addon JS wrapper, Go cgo package |
 | `examples/`, `examples/web/` | CLI/demo scripts, comparison harnesses, FastAPI/Express samples, k6 load tests + SQLite equivalents |
 | `site/` | Astro landing page and benchmark explorer (deployed to GitHub Pages, built by `.github/workflows/deploy-pages.yml`) |
-| `*_tests.blood` | 100 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API) |
+| `*_tests.blood` | 119 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API) |
+| `.github/` | CI workflow (`ci.yml`), issue templates, pull request template, Pages deploy |
+| `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `RELEASING.md`, `CODE_OF_CONDUCT.md` | License, release history, contribution workflow, vulnerability disclosure, release process, community standards |
 | `DESIGN.md`, `BENCHMARKS.md` | architecture/file formats/limits and full benchmark history/methodology |
 
 ### CLI commands
@@ -337,9 +341,35 @@ sqlpp_close(conn);
 - [examples/README.md](examples/README.md) — walkthroughs and latest benchmark/load-test tables.
 - [examples/web/README.md](examples/web/README.md) — FastAPI/Express samples, SQLite equivalents, k6 load tests.
 - [python/README.md](python/README.md) · [node/README.md](node/README.md) · [go/README.md](go/README.md) — driver docs.
+- [CHANGELOG.md](CHANGELOG.md) — release history and notable changes.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — branch/PR workflow, development setup, testing, and commit rules.
+- [RELEASING.md](RELEASING.md) — versioning policy and release checklist.
+- [SECURITY.md](SECURITY.md) — private vulnerability reporting and disclosure policy.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — community standards.
 
 ## 🙏 Why Blood?
 
 - Ownership/linear descriptors keep page buffers and file handles leak-free without GC.
 - Deterministic `std.sys.MemFs`/`std.sim.SimFs` + `pkg/verify` make crash/lock/checkpoint protocols model-checkable.
 - Blood already carries `pkg/bsqlite` (a pure-Blood SQLite 3 engine); Sqlite++ keeps its own lighter storage/SQL subset to focus on the multi-writer design first.
+
+---
+
+## 🤝 Contributing
+
+Contributions are welcome! All changes go through a branch and a pull request
+against `main` — please do not push directly to `main`. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for development setup, testing
+requirements, commit/DCO rules, and the review workflow. By participating, you
+agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## 🔐 Security
+
+Please do not report security vulnerabilities in public issues or pull
+requests. Email **hasanmo3080vr@gmail.com** privately following
+[SECURITY.md](SECURITY.md).
+
+## 📄 License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Copyright © 2026
+HMH-3080 and contributors.

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/HMH-3080/sqlitepp/security/policy
+    about: Do not open a public issue for security problems. Read SECURITY.md and email hasanmo3080vr@gmail.com.
+  - name: Setup and documented limitations
+    url: https://github.com/HMH-3080/sqlitepp/blob/main/README.md
+    about: Read the README and DESIGN docs for supported features and known limitations.

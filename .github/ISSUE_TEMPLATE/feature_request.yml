@@ -1,0 +1,58 @@
+name: Feature request
+description: Suggest a new feature, SQL capability, driver improvement, or design change
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check existing issues and the documented limitations in the
+        [README](https://github.com/HMH-3080/sqlitepp/blob/main/README.md)
+        before filing. Do not use this form for security vulnerabilities — see
+        [SECURITY.md](https://github.com/HMH-3080/sqlitepp/blob/main/SECURITY.md).
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I searched existing issues and the documented limitations and did not find this request already covered.
+          required: true
+        - label: This is not a security vulnerability.
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what is currently missing or painful?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the API/SQL/behavior you would like, with examples if possible.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds, other designs, or SQLite behavior to compare with.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Engine / storage / WAL / checkpoint
+        - SQL / planner / indexes
+        - C ABI / drivers (Python/Node/Go)
+        - CLI / REPL
+        - Performance / benchmarks
+        - Documentation / site / tooling
+        - CI / release / project process
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Links, SQLite feature matrix notes, or anything else relevant.
