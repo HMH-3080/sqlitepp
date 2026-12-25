@@ -91,19 +91,28 @@ Balance conserved, checkpoint during load and backup/restore PASS for all four r
 
 **Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. **After performance pass 3 (P4)** (nested ordered composite indexes, ORDER BY index, EXPLAIN QUERY PLAN, plus pass-1/2 caches/join pushdown/leaf merge): Sqlite++ **2,364 req/s** (2,239/2,364/2,442), p95 **1.32 s**, max 3.38 s, retries ~305, 0 failures, invariants OK vs SQLite3 Go 410 req/s (410/316/441, noisy run), p95 8.62 s, max 9.40 s = **5.77×** throughput / **6.56× lower p95**. Run-to-run NVMe spread is ~±7–15% on this noisy encrypted 89%-full btrfs host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; CLI `--bench` composite equality 43k–56k ops/s. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-### Realistic mixed OLTP + analytics workload — local NVMe
+### Realistic mixed OLTP + analytics workload — `/tmp` tmpfs (startup-excluded)
 
-`examples/real_workload_bench.py`: 8 worker processes × 150 requests (1,200 total; 55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order transactions with balance+stock updates and insert), Python driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE` + `busy_timeout=5000`:
+`examples/real_workload_bench.py`: 4 worker processes × 80 requests (320 total;
+55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order
+transactions with balance+stock updates and insert), `--warmup 20` rolled back
+behind a ready/go barrier so interpreter startup/import/connect/shutdown are
+excluded from timing; Python driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE`
++ `busy_timeout=5000`, median of 2 alternating-order runs (`--seed 42`):
 
-| engine | req/s (median of 3) | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
+| engine | req/s (median of 2) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **924** (854/924/1061) | 659 | 541 | 15 | 1.80 ms | 11.88 ms | 483.16 ms | OK |
-| SQLite3 WAL | 383 (328/383/410) | 659 | 541 | 0 | 0.31 ms | 6.22 ms | 2,540.50 ms | OK |
-| ratio | **2.41×** | | | | | | | |
+| Sqlite++ | **10,275** | 173 | 147 | 14 | 0.28 / 0.71 ms | 0.36 / 1.31 ms | 0.34 / 0.82 / 4.72 ms | OK |
+| SQLite3 WAL | 23,794 | 173 | 147 | 0 | 0.01 / 0.20 ms | 0.04 / 1.16 ms | 0.03 / 1.13 / 8.40 ms | OK |
+| ratio | **0.43×** | | | | | | | |
 
-Cross-engine final tables identical on every repeat.
-
-On tmpfs, SQLite3 still wins tiny-query reads (before the passes: 5,852 vs 1,523 req/s at `8 × 100`); after pass 3 the Go `4 × 20` gap is ~2× (5,868 vs 11,532 req/s on a noisy run), since fsync is nearly free there. Full methodology/caveats in [BENCHMARKS.md](BENCHMARKS.md).
+Cross-engine final tables identical on every repeat. On tmpfs, SQLite3 wins
+tiny-query reads because fsync is nearly free and its native driver avoids ctypes
+overhead; on durable NVMe FULL-fsync workloads Sqlite++ wins throughput and tail
+latency (historical pre-fix NVMe numbers: 924 vs 383 req/s / 2.41×, startup time
+included — see [BENCHMARKS.md](BENCHMARKS.md) for full methodology and caveats).
+CI enforces a catastrophic-regression guard via
+`examples/perf_gate.py --min-rate 1800` (~30% of observed `ubuntu-latest` rate).
 
 ### Web app samples — FastAPI + Express under k6, 8 workers × 32 VUs × 5s
 

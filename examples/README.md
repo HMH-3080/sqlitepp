@@ -35,7 +35,7 @@ Exercises `AUTOINCREMENT`, `DEFAULT`, `CHECK`, `UPSERT`, explicit transaction,
 sync mode and WAL-direct flag; `.integrity_check` scans tables/indexes and prints
 `ok: tables=... rows=... indexes=... index_entries=...`.
 
-## 3) Realistic mixed OLTP + analytics workload benchmark (new)
+## 3) Realistic mixed OLTP + analytics workload benchmark
 
 `examples/real_workload_bench.py` runs the same explicit schema + dataset on Sqlite++
 and SQLite3 with separate worker processes. Mix: point lookups, joins, correlated
@@ -43,32 +43,62 @@ subqueries, grouped analytics scans, and explicit order transactions (read accou
 product, update balance + stock, insert order, commit) with conflict/retry handling.
 Parent verifies balance/stock invariants, order totals, and prints throughput/latency.
 
+**Methodology (startup-excluded):** each worker performs `--warmup` (default 20)
+iterations of the 4 read query shapes plus a full order transaction that is always
+**rolled back**, using a separate RNG so the measured request sequence is identical
+regardless of warmup. Workers then signal a ready file; the parent releases a shared
+`go` barrier once all workers are ready. Each worker records `start_ns` immediately
+after the barrier and `end_ns` right after the measured loop. Throughput uses
+`max(end_ns) - min(start_ns)` across workers, excluding interpreter startup,
+imports, connection open/close, warmup and result serialization. Latencies are
+reported separately for reads and writes/transactions (including skipped/aborted
+write attempts), alongside combined p50/p95/max. `--json-out PATH` writes a
+machine-readable summary; `--dir` controls where temporary databases live.
+
 ```sh
 PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-python3 examples/real_workload_bench.py --workers 8 --requests 150 --seed 42 --dir /tmp \
-  --repeat 3 --order alternate
+python3 examples/real_workload_bench.py --workers 4 --requests 80 --warmup 20 \
+  --seed 42 --repeat 2 --order alternate --dir /tmp --json-out /tmp/bench.json
 ```
 
 For a real-disk run pass `--dir /path/on/your/SSD` (the script creates/removes its temp
-dir there). Latest local **NVMe** run (8 workers × 150 requests = 1,200 requests,
-541 writes + 659 reads, encrypted btrfs, 88% full; median of 3 alternating-order
-runs with spawn time included, identical RNG workload and cross-engine final
-table comparison):
+dir there). Latest local **`/tmp` tmpfs** run (4 workers × 80 requests = 320 requests,
+173 reads + 147 writes; median of 2 alternating-order runs, `seed=42`, `warmup=20`;
+identical RNG workload and cross-engine final table comparison):
 
-| engine | req/s (3 runs) | reads | writes | retries/conflicts | p50 | p95 | max | invariant |
+| engine | req/s (median of 2) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **Sqlite++** | **771** (771/744/861) | 659 | 541 | 85 | 7.02 ms | 18.99 ms | 275.46 ms | OK |
-| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 418 (418/369/439) | 659 | 541 | 0 | 0.31 ms | 5.14 ms | 2,140.59 ms | OK |
-| ratio | **1.84×** | | | | | | | |
+| **Sqlite++** | **10,275** | 173 | 147 | 14 | 0.28 / 0.71 ms | 0.36 / 1.31 ms | 0.34 / 0.82 / 4.72 ms | OK |
+| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 23,794 | 173 | 147 | 0 | 0.01 / 0.20 ms | 0.04 / 1.16 ms | 0.03 / 1.13 / 8.40 ms | OK |
+| ratio | **0.43×** | | | | | | | |
 
 Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
 after every repeat and must be identical; all repeats passed (+ parent balance/stock/order-total invariants).
+Older numbers produced by the pre-fix harness (which included spawn time and ran on
+encrypted btrfs NVMe) are marked historical in [../BENCHMARKS.md](../BENCHMARKS.md)
+and are not directly comparable to the startup-excluded results above.
 
 Caveat: this is Python driver-level (ctypes vs native sqlite3): on tmpfs with tiny
-queries SQLite3 is much faster (e.g. 8×100: 5,852 vs 1,523 req/s) because read cost
-dominates; on the NVMe FULL-fsync workload SQLite serializes order commits while
-Sqlite++ wins throughput and tail max latency (though its per-request p50/p95 include
-Python ctypes/optimistic-retry overhead).
+queries SQLite3 is much faster because read cost dominates and fsync is nearly free;
+on durable NVMe FULL-fsync workloads SQLite serializes order commits while Sqlite++
+wins throughput and tail max latency (though its per-request p50/p95 include Python
+ctypes/optimistic-retry overhead). Shared hosts are noisy: treat single runs as
+directional, not SLOs.
+
+### Performance gate (`examples/perf_gate.py`)
+
+```sh
+PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so python3 examples/perf_gate.py \
+  --min-rate 1800 --workers 4 --requests 80 --warmup 20
+```
+
+Stdlib-only wrapper that runs the benchmark in a fresh temp directory (`/dev/shm`
+when writable with >64 MiB free, else `tempfile.gettempdir()`), requires exit 0,
+both engines' invariants OK, 0 worker failures, identical cross-engine final data,
+and Sqlite++ `req/s >= --min-rate`, then cleans up. `--min-rate 1800` is ~30% of
+the observed CI Sqlite++ rate (~5,900 req/s on `ubuntu-latest`): a catastrophic
+3–4× regression fails while ordinary runner noise passes. CI runs this gate as
+the `Performance gate` job.
 
 ## 4) Multi-writer microbenchmark vs SQLite3 WAL
 
