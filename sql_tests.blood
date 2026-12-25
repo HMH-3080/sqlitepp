@@ -2236,6 +2236,53 @@ test "prepared statements bind parameters across DML, WHERE, subqueries and reus
     }
 }
 
+test "zero-parameter prepared statements reuse the AST across auto-commit and transactions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-prepared-zero")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+
+        t_changed(db.exec("CREATE TABLE counts (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)")?)?
+        t_changed(db.exec("INSERT INTO counts VALUES (1, 10)")?)?
+
+        let ins = prepare_sql("INSERT INTO counts VALUES (2, 20)")?
+        let sel = prepare_sql("SELECT id, n FROM counts ORDER BY id")?
+        assert ins.param_count() == 0 && sel.param_count() == 0
+
+        // Auto-commit reuse: the second insert violates the primary key, leaving data unchanged.
+        t_changed(db.exec_prepared(ins, [])?)?
+        let dup: bool = try {
+            let _ = db.exec_prepared(ins, [])?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert dup
+        let (_, rows) = t_rows(db.exec_prepared(sel, [])?)?
+        assert rows.len() == 2 && t_is_int(rows[0][0], 1) && t_is_int(rows[1][1], 20)
+
+        // Wrong parameter count is still rejected on a zero-placeholder statement.
+        let bad: bool = try {
+            let _ = db.exec_prepared(sel, [Value.Int(1)])?
+            false
+        } catch { Error.Sql { .. } => true, err => fail err }
+        assert bad
+
+        // Explicit transaction commit + rollback reuse the same prepared statements.
+        let tx = db.begin_tx(.Snapshot)?
+        let (_, tx_rows) = t_rows(tx.exec_prepared(db, sel, [])?)?
+        assert tx_rows.len() == 2
+        let _ = t_committed(db.commit_tx(move tx)?)?
+
+        let tx2 = db.begin_tx(.Snapshot)?
+        let (_, tx2_rows) = t_rows(tx2.exec_prepared(db, sel, [])?)?
+        assert tx2_rows.len() == 2
+        db.rollback_tx(move tx2)
+        let (_, after) = t_rows(db.exec_prepared(sel, [])?)?
+        assert after.len() == 2
+    }
+}
+
 test "Snapshot leaf merge commits disjoint row updates on one leaf and conflicts overlapping keys" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-leaf-merge")?

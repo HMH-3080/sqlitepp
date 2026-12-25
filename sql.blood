@@ -1169,6 +1169,9 @@ pub fn Prepared.bind(p: Prepared, params: Vec<Value>) -> Stmt fails { Error } {
     if params.len() != p.param_count {
         fail Error.Sql { msg: "expected ${p.param_count} parameters, got ${params.len()}" }
     }
+    if p.param_count == 0 {
+        return p.stmt.clone()
+    }
     bind_stmt(move p.stmt.clone(), params)?
 }
 

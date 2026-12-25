@@ -949,7 +949,7 @@ priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std
 priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if stmt_is_read(stmt) {
         let tx = db.begin_tx(.Snapshot)?
-        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx.tx, stmt.clone())
+        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx.tx, move stmt)
         match res {
             .Ok(out) => {
                 db.rollback_tx(move tx)
