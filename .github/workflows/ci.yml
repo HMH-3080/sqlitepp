@@ -48,6 +48,9 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
+
       - name: Type check
         run: blood check
 
@@ -110,6 +113,9 @@ jobs:
           fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
 
       - name: Build shared library
         run: blood build sqlpp --emit cdylib -o /tmp/libsqlpp.so

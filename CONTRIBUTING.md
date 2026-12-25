@@ -90,6 +90,7 @@ blood --version
 Quick sanity check:
 
 ```sh
+blood pkg fetch
 blood check
 blood lint *.blood
 blood test
@@ -102,6 +103,7 @@ CI):
 
 ```sh
 # Core Blood checks
+blood pkg fetch
 blood check
 blood lint *.blood
 blood test

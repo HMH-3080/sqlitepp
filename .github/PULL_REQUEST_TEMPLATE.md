@@ -20,6 +20,7 @@ Closes #
 
 <!-- Paste the commands you ran and their results. -->
 
+- [ ] `blood pkg fetch`
 - [ ] `blood check`
 - [ ] `blood lint *.blood`
 - [ ] `blood test`
