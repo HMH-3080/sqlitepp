@@ -20,7 +20,7 @@ Measurement methodology:
 
 Usage:
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-    python3 examples/real_workload_bench.py --workers 8 --requests 150 \
+    python3 examples/real_workload_bench.py --workers 4 --requests 5000 \
       --warmup 20 --dir /tmp --json-out /tmp/bench.json
 """
 import argparse
@@ -188,7 +188,7 @@ def worker_main(args):
             with open(args.ready, "w", encoding="utf-8") as f:
                 f.write(str(os.getpid()))
         if args.go:
-            deadline = time.monotonic() + 120.0
+            deadline = time.monotonic() + 30.0
             while not os.path.exists(args.go):
                 if time.monotonic() > deadline:
                     raise TimeoutError("timed out waiting for go barrier")
@@ -434,29 +434,37 @@ def run_engine(args, tmpdir, engine):
     failures = 0
     stderr_parts = []
     ready_deadline = time.monotonic() + 60.0
+    barrier_failed = False
     while True:
-        ready_count = sum(1 for p in ready_files if os.path.exists(p))
+        ready_count = sum(1 for path in ready_files if os.path.exists(path))
         if ready_count == len(ready_files):
             break
-        early = [p for p in procs if p.poll() is not None]
-        if early:
-            for p in procs:
-                if p.poll() is not None:
-                    _, err = p.communicate()
-                    if err:
-                        stderr_parts.append(err)
-                    failures += 1
+        if any(p.poll() is not None for p in procs):
+            barrier_failed = True
+            stderr_parts.append(f"{engine}: a worker exited before readiness ({ready_count}/{len(ready_files)} ready)\n")
             break
         if time.monotonic() > ready_deadline:
-            failures += 1
+            barrier_failed = True
             stderr_parts.append(f"{engine}: timed out waiting for {ready_count}/{len(ready_files)} workers to become ready\n")
             break
         time.sleep(0.005)
-    if failures == 0:
+    # Always release the barrier so ready workers cannot block for their full
+    # wait timeout if a peer failed; then terminate/kill them on barrier failure.
+    try:
         with open(go_path, "w", encoding="utf-8") as f:
             f.write("go")
+    except OSError:
+        pass
+    if barrier_failed:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
     for p in procs:
-        _, err = p.communicate()
+        try:
+            _, err = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            _, err = p.communicate()
         if err:
             stderr_parts.append(err)
         if p.returncode != 0:
@@ -644,7 +652,7 @@ def run_all(args):
 def main():
     ap = argparse.ArgumentParser(description="Realistic mixed OLTP + analytics benchmark with startup-excluded timing")
     ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--requests", type=int, default=100)
+    ap.add_argument("--requests", type=int, default=5000)
     ap.add_argument("--warmup", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--repeat", type=int, default=1)

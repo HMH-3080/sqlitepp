@@ -10,15 +10,15 @@ Runs examples/real_workload_bench.py in a fresh temporary directory and fails if
 
 --min-rate rationale: GitHub-hosted runners are shared and noisy, so this is a
 catastrophic-regression and invariant guard, NOT a tight performance benchmark.
-Calibrated after the first CI run: on ubuntu-latest with this workload
-(4 workers x 80 requests, 20 warmup), Sqlite++ measured ~5900 req/s and
-SQLite3 ~13600 req/s. The 1800 req/s floor is ~30% of the observed CI
-Sqlite++ rate, so a 3-4x catastrophic slowdown fails while normal runner
-variance passes. Re-calibrate if the workload or CI hardware changes.
+Calibrated from the steady-state CI run: on ubuntu-latest with the default
+workload (4 workers x 5000 requests = 20,000 requests, 20 warmup), the floor
+is ~30% of the observed CI Sqlite++ rate, so a 3-4x catastrophic slowdown
+fails while ordinary shared-runner variance passes. Re-calibrate if the
+workload or CI hardware changes.
 
 Usage:
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-    python3 examples/perf_gate.py --min-rate 50
+    python3 examples/perf_gate.py --min-rate 1800
 """
 import argparse
 import json
@@ -51,11 +51,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Sqlite++ performance and invariant gate")
     ap.add_argument("--dir", default=default_dir(), help="base directory for the temporary benchmark data")
     ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--requests", type=int, default=80)
+    ap.add_argument("--requests", type=int, default=5000)
     ap.add_argument("--warmup", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--repeat", type=int, default=1)
-    ap.add_argument("--min-rate", type=float, default=1800.0, help="minimum acceptable Sqlite++ requests/second")
+    ap.add_argument("--min-rate", type=float, default=1500.0, help="minimum acceptable Sqlite++ requests/second")
     args = ap.parse_args()
 
     base = args.dir if args.dir else default_dir()

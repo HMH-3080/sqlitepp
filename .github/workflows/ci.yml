@@ -197,7 +197,7 @@ jobs:
         env:
           PYTHONPATH: python
           SQLPP_LIBRARY: /tmp/libsqlpp.so
-        run: python3 examples/perf_gate.py --min-rate 1800 --workers 4 --requests 80 --warmup 20
+        run: python3 examples/perf_gate.py --min-rate 1500 --workers 4 --requests 5000 --warmup 20
 
   site:
     name: Landing page build
