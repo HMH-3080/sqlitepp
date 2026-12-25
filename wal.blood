@@ -16,6 +16,11 @@ const RECORD_HEADER_SIZE: u64 = 32
 /// Little-endian u64 for the ASCII bytes `BLDWAL02`.
 priv const WAL_MAGIC: u64 = 0x3230_4c41_5744_4c42
 priv const WAL_VERSION: u32 = 2
+/// On-disk format stamp stored in the reserved header area (offset 44). A
+/// reader refuses a readable header stamped above its own version instead of
+/// discarding a log whose records it may not interpret; zero means a legacy
+/// header written before the stamp existed.
+pub const WAL_FORMAT_VERSION: u64 = 1
 /// Little-endian u32 for the ASCII bytes `REC1`.
 priv const RECORD_MAGIC: u32 = 0x3143_4552
 const KIND_PAGE: u8 = 1
@@ -95,8 +100,8 @@ priv fn get_u64_le(b: [u8], at: u64) -> u64 {
 }
 
 /// The 64-byte WAL header: magic, version, page size, generation salt, the
-/// checkpointed transaction id and page count that anchor the main file, and a
-/// CRC-32 over bytes 0..40.
+/// checkpointed transaction id and page count that anchor the main file, a
+/// CRC-32 over bytes 0..40, and the format stamp at offset 44.
 priv fn encode_wal_header(salt: u64, base_txid: u64, base_pages: u64) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.zeroed(WAL_HEADER_SIZE)
     b.put_u64_le(0, WAL_MAGIC)
@@ -107,6 +112,7 @@ priv fn encode_wal_header(salt: u64, base_txid: u64, base_pages: u64) -> std.byt
     b.put_u64_le(32, base_pages)
     let crc: u32 = std.hash.crc32(b.view_range(0, 40))
     b.put_u32_le(40, crc)
+    b.put_u64_le(44, WAL_FORMAT_VERSION)
     b
 }
 
@@ -117,11 +123,31 @@ priv fn decode_wal_header(b: [u8]) -> Option<WalHeader> {
     if get_u32_le(b, 12) != PAGE_SIZE.to_u32() { return .None }
     let crc: u32 = std.hash.crc32(b[0..40])
     if crc != get_u32_le(b, 40) { return .None }
+    if get_u64_le(b, 44) > WAL_FORMAT_VERSION { return .None }
     .Some(WalHeader {
         salt: get_u64_le(b, 16),
         base_txid: get_u64_le(b, 24),
         base_pages: get_u64_le(b, 32),
     })
+}
+
+/// Why `decode_wal_header` rejected a full-size header. `Unreadable` covers a
+/// wrong magic or a torn header (the recovery path may reset such a log).
+/// `Unsupported` means the magic and CRC are intact but the version, page size
+/// or format stamp is not something this build interprets: the records may be
+/// the only copy of committed transactions, so callers must refuse the open.
+@derive(Copy)
+pub enum WalHeaderMismatch {
+    Unsupported { version: u32, page_size: u32, format: u64 }
+    Unreadable
+}
+
+priv fn wal_header_mismatch(b: [u8]) -> WalHeaderMismatch {
+    if b.len() != WAL_HEADER_SIZE { return .Unreadable }
+    if get_u64_le(b, 0) != WAL_MAGIC { return .Unreadable }
+    let crc: u32 = std.hash.crc32(b[0..40])
+    if crc != get_u32_le(b, 40) { return .Unreadable }
+    .Unsupported { version: get_u32_le(b, 8), page_size: get_u32_le(b, 12), format: get_u64_le(b, 44) }
 }
 
 /// Appends one framed record to `out` and patches its CRC-32, which covers

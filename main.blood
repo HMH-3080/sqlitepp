@@ -154,11 +154,11 @@ priv fn remove_bench_files(path: str) -> () needs { std.sys.Fs, ShmLockSys } fai
 priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ShmLockSys } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() < 1 {
-        std.sys.Stdio.eprintln("usage: sqlpp <db-path> [sql] | sqlpp --repl <db-path> | sqlpp --bench | sqlpp --bench-writers [WORKERS] [TXNS] | sqlpp --bench-scaling [TXNS] | sqlpp --bench-app [WORKERS] [TXNS] [THINK_US] | sqlpp --bench-profile [WORKERS] [TXNS] | sqlpp --bench-heavy [WORKERS] [TXNS] [BATCH]")
+        std.sys.Stdio.eprintln("usage: sqlpp <db-path> [sql] | sqlpp --repl <db-path> | sqlpp --bench | sqlpp --bench-writers [WORKERS] [TXNS] | sqlpp --bench-scaling [TXNS] | sqlpp --bench-app [WORKERS] [TXNS] [THINK_US] | sqlpp --bench-profile [WORKERS] [TXNS] | sqlpp --bench-heavy [WORKERS] [TXNS] [BATCH] | sqlpp --bench-mw2 [WORKERS] [TXNS]")
         return 1
     }
     if args[0] == "--help" || args[0] == "-h" {
-        std.sys.Stdio.write_out("usage: sqlpp <db-path> [sql]\n       sqlpp --repl <db-path>\n       sqlpp --bench\n       sqlpp --bench-writers [WORKERS] [TXNS]\n       sqlpp --bench-scaling [TXNS]\n       sqlpp --bench-app [WORKERS] [TXNS] [THINK_US]\n       sqlpp --bench-profile [WORKERS] [TXNS]\n       sqlpp --bench-heavy [WORKERS] [TXNS] [BATCH]\n\nInteractive dot commands:\n  .help  .tables  .schema [TABLE]  .stats  .integrity_check  .read FILE  .dump [FILE]\n  .backup FILE  .restore FILE  .checkpoint  .quit/.exit\n")?
+        std.sys.Stdio.write_out("usage: sqlpp <db-path> [sql]\n       sqlpp --repl <db-path>\n       sqlpp --bench\n       sqlpp --bench-writers [WORKERS] [TXNS]\n       sqlpp --bench-scaling [TXNS]\n       sqlpp --bench-app [WORKERS] [TXNS] [THINK_US]\n       sqlpp --bench-profile [WORKERS] [TXNS]\n       sqlpp --bench-heavy [WORKERS] [TXNS] [BATCH]\n       sqlpp --bench-mw2 [WORKERS] [TXNS]\n\nInteractive dot commands:\n  .help  .tables  .schema [TABLE]  .stats  .integrity_check  .read FILE  .dump [FILE]\n  .backup FILE  .restore FILE  .checkpoint  .quit/.exit\n")?
         return 0
     }
     if args[0] == "--bench-heavy-worker" {
@@ -286,6 +286,55 @@ priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
             .Ok(app_benchmark_report(bench_path, workers, txns, think)?)
         } catch { err => .Err(err) }
         remove_bench_files(bench_path)?
+        match res {
+            .Ok(report) => {
+                std.sys.Stdio.write_out(report)?
+                return 0
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln(Error.message(err))
+                return 1
+            },
+        }
+    }
+    if args[0] == "--bench-worker2" {
+        if args.len() < 6 {
+            std.sys.Stdio.eprintln("usage: sqlpp --bench-worker2 <db-path> <mode> <worker-id> <txns> <workers>")
+            return 1
+        }
+        let wid: u64 = std.num.parse_u64(args[3]) ?? 0u64
+        let ntx: u64 = std.num.parse_u64(args[4]) ?? 0u64
+        let nworkers: u64 = std.num.parse_u64(args[5]) ?? 1u64
+        let wres: Result<str, Error> = try {
+            .Ok(bench_worker2_main(args[1], args[2], wid, ntx, nworkers)?)
+        } catch { err => .Err(err) }
+        match wres {
+            .Ok(line) => {
+                std.sys.Stdio.write_out(line)?
+                return 0
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln(Error.message(err))
+                return 1
+            },
+        }
+    }
+    if args[0] == "--bench-mw2" {
+        let workers: u64 = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 16u64 } else { 16u64 }
+        let txns: u64 = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 300u64 } else { 300u64 }
+        let pid = std.os.current_pid()
+        let bench_dir = bench_root()
+        let bench_path = "${bench_dir}/sqlpp-bench-mw2-${pid}.db"
+        let phases: Vec<str> = ["$bench_path.ids", "$bench_path.auto", "$bench_path.indexed", "$bench_path.queue", "$bench_path.wonly", "$bench_path.mixed"]
+        for p in phases {
+            remove_bench_files(p)?
+        }
+        let res: Result<str, Error> = try {
+            .Ok(multiwriter2_report(bench_path, workers, txns)?)
+        } catch { err => .Err(err) }
+        for p in phases {
+            remove_bench_files(p)?
+        }
         match res {
             .Ok(report) => {
                 std.sys.Stdio.write_out(report)?

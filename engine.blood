@@ -117,7 +117,9 @@ pub enum SyncMode {
     Off
 }
 
-@derive(Copy)
+/// Per-stage commit timing accumulated by `Engine.set_commit_profile`. Not
+/// `Copy` (over the 64-byte lint limit): values are moved out of
+/// `Engine.commit_profile` and read by field.
 pub struct CommitProfile {
     pub attempts: u64
     pub lane_write_ns: u64
@@ -126,6 +128,11 @@ pub struct CommitProfile {
     pub refresh_ns: u64
     pub publish_ns: u64
     pub wal_sync_ns: u64
+    /// Work done inside the publish lock, split out for `--bench-profile`:
+    /// page CRC-32 passes, the WAL append and the WAL-index sidecar append.
+    pub crc_ns: u64
+    pub wal_write_ns: u64
+    pub idx_write_ns: u64
 }
 
 
@@ -212,6 +219,9 @@ pub struct Engine {
     priv prof_refresh_ns: u64
     priv prof_publish_ns: u64
     priv prof_wal_sync_ns: u64
+    priv prof_crc_ns: u64
+    priv prof_wal_write_ns: u64
+    priv prof_idx_write_ns: u64
     priv sync_mode: SyncMode
     priv wal_direct: bool
     /// Cached snapshot-registry slot to try first (avoids scanning 6 KiB per tx).
@@ -1083,8 +1093,15 @@ priv fn init_engine(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Erro
     let header: WalHeader = match decode_wal_header(hb.view_of()) {
         .Some(h) => h,
         .None => {
-            reset_wal_to_main(mut e, db_pages)?
-            return
+            // A readable header from a newer WAL/format must not be discarded:
+            // its records may be the only copy of committed transactions.
+            match wal_header_mismatch(hb.view_of()) {
+                .Unsupported { version, page_size, format } => fail Error.Sql { msg: "unsupported WAL format: version=${version} page_size=${page_size} format=${format}; this build reads WAL version 2, ${PAGE_SIZE}-byte pages and format <= ${WAL_FORMAT_VERSION}" },
+                .Unreadable => {
+                    reset_wal_to_main(mut e, db_pages)?
+                    return
+                },
+            }
         },
     }
     if db_pages < header.base_pages {
@@ -1598,6 +1615,9 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         prof_refresh_ns: 0,
         prof_publish_ns: 0,
         prof_wal_sync_ns: 0,
+        prof_crc_ns: 0,
+        prof_wal_write_ns: 0,
+        prof_idx_write_ns: 0,
         sync_mode: SyncMode.Full,
         wal_direct: shared,
         snap_hint: SNAP_SLOTS,
@@ -1775,6 +1795,9 @@ pub fn Engine.reset_commit_profile(mut e: Engine) {
     e.prof_refresh_ns = 0
     e.prof_publish_ns = 0
     e.prof_wal_sync_ns = 0
+    e.prof_crc_ns = 0
+    e.prof_wal_write_ns = 0
+    e.prof_idx_write_ns = 0
 }
 
 pub fn Engine.commit_profile(e: view Engine) -> CommitProfile {
@@ -1786,6 +1809,9 @@ pub fn Engine.commit_profile(e: view Engine) -> CommitProfile {
         refresh_ns: e.prof_refresh_ns,
         publish_ns: e.prof_publish_ns,
         wal_sync_ns: e.prof_wal_sync_ns,
+        crc_ns: e.prof_crc_ns,
+        wal_write_ns: e.prof_wal_write_ns,
+        idx_write_ns: e.prof_idx_write_ns,
     }
 }
 
@@ -2259,6 +2285,7 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     if resolved is .Merged { e.stat_merged_commits += 1 }
     let final_crcs: Vec<u32> = []
     let use_wal_pages = force_wal_pages || (resolved is .Merged && dirty_pages.len() > 0)
+    let t_crc0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
     if use_wal_pages {
         // Merged leaf pages changed after lane staging. Write their final bytes
         // directly into the WAL as full page records (covered by the single WAL
@@ -2299,10 +2326,13 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     // WAL bytes are written under the lock, but the durability fsync is done
     // by Engine.commit after releasing the lock so concurrent writers' fsyncs
     // can batch/coalesce (group-commit friendly).
+    if e.prof_enabled { e.prof_crc_ns += ShmLockSys.now_ns() - t_crc0 }
+    let t_ww0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
     let publish: Option<Error> = try {
         write_at_raw(e.wal_raw, start, batch.view_of())?
         .None
     } catch { err => .Some(err) }
+    if e.prof_enabled { e.prof_wal_write_ns += ShmLockSys.now_ns() - t_ww0 }
     match publish {
         .Some(err) => {
             let _ = rollback_tail_raw(e.wal_raw, start)
@@ -2311,10 +2341,12 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         },
         .None => {},
     }
+    let t_iw0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
     let idx_res: Result<(), Error> = try {
         idx_append_lane_tx(e, txid, dirty_pages, used_offsets, used_lane_id, final_crcs, new_pages)?
         .Ok(())
     } catch { err => .Err(err) }
+    if e.prof_enabled { e.prof_idx_write_ns += ShmLockSys.now_ns() - t_iw0 }
     match idx_res {
         .Ok(_) => { e.idx_end += (dirty_pages.len() + 1) * WAL_IDX_ENTRY },
         .Err(err) => {

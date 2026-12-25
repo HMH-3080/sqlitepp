@@ -53,7 +53,14 @@ python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tm
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 
 # Compare the same short multi-writer phases against SQLite3 WAL
+# (--busy-timeout MS changes only SQLite's busy_timeout; 0 = recorded behavior)
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+
+# Multi-writer workloads that do produce conflicts (16 workers x 300 tx):
+#   ids / auto / indexed / queue / mixed (writers + point-select readers)
+/tmp/sqlpp --bench-mw2 16 300
+python3 examples/mw_probe.py --workers 16 --txns 300   # conflicts per tx
+python3 examples/ckpt_probe.py                        # checkpoint time vs size
 ```
 
 ## 3. Single-process benchmark (`sqlpp --bench`)
@@ -412,7 +419,10 @@ layers inside each worker:
 - `exec_prepared`: `SqlTx.exec_prepared` (AST bind + SQL UPDATE execution)
 - `commit_tx`: `Db.commit_tx` (shared lock wait + refresh/validate + WAL append/sync + publish)
 
-Parent output also reports total wall time/tx/s. Fresh observed runs (after M4za: compact WAL-index sidecar `<path>-idx` for
+Parent output also reports total wall time/tx/s and the `commit breakdown` line
+(`lock`, `refresh`, `publish`, `wal_sync`, plus `crc`/`wal_write`/`idx_write`:
+final page checksums with WAL batch assembly, the WAL append and the WAL-index
+append, all inside the publish lock). Fresh observed runs (after M4za: compact WAL-index sidecar `<path>-idx` for
 shared refresh + 512-try adaptive lock + snapshot registry under main lock):
 
 ```text
@@ -645,6 +655,121 @@ Sqlite++ **771** (771/744/861) req/s, p50 7.02 ms, p95 18.99 ms, max 275.46 ms,
 85 retries vs SQLite3 WAL **418** (418/369/439) req/s, p50 0.31 ms, p95 5.14 ms,
 max 2,140.59 ms (ratio 1.84×); another pass measured 924 vs 383 req/s (2.41×).
 On the same pre-fix harness, tmpfs `8 × 100` gave 5,852 vs 1,523 req/s (0.26×).
+
+### Pass 4 baseline (2026-12-25): multi-writer matrix for `b99f513` + new probes
+
+Same host (tmpfs `/tmp`, `/dev/shm`; NVMe = local LUKS/btrfs `/home` scratch dir).
+Baseline binary built from `b99f513`; branch binary (`perf/pass4-baseline`) adds
+benchmark phases/probes and the WAL format gate only — no engine execution-path
+change. Protocol: median of 5 runs on tmpfs, median of 3 on NVMe (`16 × 200`
+per NVMe matrix run unless noted); a metric is flagged only outside
+`max(5%, baseline spread)` on tmpfs or 15% on NVMe. Raw outputs were kept
+outside the repo for this pass.
+
+**`--bench-writers <w> 2000` (tmpfs, tx/s, 0 conflicts in every run):**
+
+| workers | disjoint | ranges | hot |
+|---:|---:|---:|---:|
+| 1 | 53,870 | 45,636 | 53,735 |
+| 2 | 59,823 | 54,354 | 60,464 |
+| 4 | 57,850 | 54,998 | 52,342 |
+| 8 | 49,933 | 50,332 | 46,713 |
+| 16 | 43,669 | 48,143 | 41,497 |
+
+`--bench-scaling 300` (disjoint): 46,379 / 52,420 / 56,556 / 49,771 / 41,743 tx/s
+at 1/2/4/8/16 workers — throughput peaks at 4 workers and then declines.
+
+**`--bench-profile <w> 300` (tmpfs):** 45,565 / 55,778 / 46,085 / 42,098 tx/s at
+1/4/8/16 workers; `begin_tx` avg 3 / 23 / 48 / 107 µs and `commit_tx` avg
+9 / 29 / 64 / 144 µs (the commit path, mostly lock wait, is the scaling cost).
+
+**Heavy / app / compare (tmpfs medians):** `--bench-heavy 16 300 32`:
+tables 37,288 / shared 29,247 / insert 10,502 tx/s. `--bench-app 8 50 2000`:
+3,578 tx/s (avg 2,177 µs, max 2,671 µs). `compare_sqlite3.py` (`16 × 2000`):
+Sqlite++ disjoint/ranges/hot 41,532 / 46,296 / 41,641 tx/s vs SQLite3 WAL
+26,663 / 25,029 / 24,780 tx/s, 0 conflicts vs ~480–550k busy retries.
+`real_workload_bench.py` (4 × 5000, repeat 4): Sqlite++ 3,039 req/s (read p95
+8.20 ms, write p95 0.54 ms, 90 retries) vs SQLite3 13,599 req/s; invariants OK,
+final tables identical. `perf_gate.py`: PASS, Sqlite++ 3,047 req/s (floor 600).
+
+**Measured vs previously recorded (same host class, older samples):**
+
+| family | recorded | measured on `b99f513` |
+|---|---|---|
+| `--bench-writers 16 2000` disjoint/ranges/hot | 39,279 / 42,118 / 33,043 | 43,669 / 48,143 / 41,497 |
+| `--bench-heavy` tables/shared/insert | 29,268 / 24,505 / 7,510 | 37,288 / 29,247 / 10,502 |
+| `--bench-app 8 50 2000` | 3,593 | 3,578 |
+| `--bench-profile` w=1 / w=16 | 52,804 / 27,681 | 45,565 / 42,098 |
+| `real_workload_bench` | 2,855 | 3,039 |
+| NVMe `--bench-writers 16` (16×2000 recorded) | 788 / 668 / 698 | see below (16×200 matrix) |
+
+NVMe matrix (`16 × 200`, median of 3): disjoint 1,644 / ranges 1,575 / hot
+1,614 tx/s (one hot run outliers at 307 tx/s; spreads are wide, well above the
+15% band for single runs). NVMe `--bench-profile 16 200`: 1,338 tx/s,
+`begin_tx` 733 µs, `commit_tx` 9,032 µs (`wal_sync` 8,348 µs dominates).
+
+**New conflict-producing workloads (`--bench-mw2`, branch tool on this engine;
+16 writers × 300 tx, 8 rows/tx):** `ids` 23,244 tx/s (0.03 conflicts/tx);
+`auto` 2,853 (5.74); `indexed` 2,233 (6.48); `queue` 10,924 (0.70); `mixed`
+(8 writers + 8 point-select readers) 17,980 tx/s with 36,687 sel/s, vs
+writers-only 37,344 tx/s — concurrent readers roughly halve writer throughput.
+At 8 writers: `ids` 25,975 / `auto` 4,270 (3.72) / `indexed` 3,182 (4.29) /
+`queue` 11,486 (0.33).
+
+**`examples/mw_probe.py` like-for-like rerun (median of 5, conflicts/tx; tx/s):**
+16 writers — `upd_disjoint` 0.00 (12,107 base / 12,827 branch), `ins_explicit`
+0.33 (13,236 / 13,277), `ins_auto` 6.38/6.44 (1,949 / 1,929), `ins_autoinc`
+8.73/8.26 (2,100 / 2,093), `ins_indexed` 7.16/6.52 (1,326 / 1,278), `queue`
+0.95/0.88 (6,317 / 6,228). 8 writers — same workloads 0.00 / 0.17–0.18 /
+3.55–3.40 / 3.84–3.88 / 4.07–3.93 / 0.36–0.39 conflicts/tx, all within noise.
+(No `probe_*` comparison is made against the earlier one-off prototype numbers:
+upd_disjoint 12,799 / ins_explicit 13,772 / ins_auto 1,959 / ins_autoinc 2,071 /
+ins_indexed 1,256 / queue 5,788 tx/s at 16 writers — same conclusions.)
+
+**`examples/ckpt_probe.py` like-for-like (median of 5, checkpoint ms at
+40k/80k/120k/160k/200k rows):** baseline 28.9 / 34.7 / 39.5 / 45.2 / 49.6;
+branch (measured earlier in the same session) 34.6 / 44.2 / 45.6 / 52.7 / 58.3.
+Checkpoint time grows with main-file size (≈20 MB WAL tail each time); the
+branch-vs-baseline gap is confounded by host drift between the two windows
+(SQLite controls moved −19…−25% in the branch window) and is re-measured in
+the checkpoint pass (Phase D), not read as a regression here.
+
+**Reader interference (manual probe, 8 writers):** 14,559 tx/s alone →
+10,608 with 4 readers → 8,830 with 8 readers on the branch; baseline
+15,999 / 11,523 / 10,146. Readers share the global lock and slow writers
+roughly linearly.
+
+**Interleaved A/B re-check (branch, then baseline, alternating):**
+`perf_gate` ×3 pairs: branch 2,345 / 2,381 / 2,966 vs baseline
+2,760 / 2,498 / 3,026 req/s — both series trend upward pair over pair (host
+warm-up), so the first-in-pair position is confounded; medians 2,381 vs 2,760.
+`real_workload_bench` ×1 pair (repeat 4, alternate): branch runs
+2,953/3,112/2,990/3,033 vs baseline 3,014/3,062/3,061/3,091 req/s (script
+medians 3,033 vs 3,062, −0.9%; SQLite controls stable at 13.1–13.9k) — neutral.
+NVMe `--bench-writers 16 2000` ×2 pairs: branch disjoint/ranges/hot
+1,641+1,337 / 1,591+1,477 / 1,678+1,200 vs baseline 1,680+1,203 / 1,392+1,216 /
+1,240+1,080 tx/s — branch at or above baseline, all inside the wide NVMe spread.
+
+**Branch vs baseline verdict (full matrix):** 90 neutral / 2 improved /
+22 flagged. The flagged set is explained without an engine change: the branch
+round ran during a slower host window (SQLite-only controls fell 19–25%, e.g.
+`go_stress` SQLite 444 → 332 req/s and `compare_heavy` SQLite rows), several
+flags are 6→7 µs quantization in single-writer profile counters, and the
+checkpoint flags compare against the older prototype script (superseded by the
+like-for-like table above). No correctness failures; invariants and
+cross-engine tables identical everywhere.
+
+**Known issue (pre-existing on `b99f513`, not a Phase A regression):**
+AUTOINCREMENT writer starvation. On an `AUTOINCREMENT` table with 8 writers,
+one writer (usually an early one) loses 1,000 consecutive commit races on hot
+page 0 (≈450 µs per attempt, ≈450 ms) and fails with `too many conflicts`,
+while a fresh connection succeeds within 1–35 attempts. Committed ids stay
+contiguous and the row count always equals exactly what was committed — no
+data loss, a liveness/fairness defect. In the like-for-like rerun it fired in
+5/5 baseline and 4/5 branch 8-writer runs (mostly `ins_autoinc`, occasionally
+`ins_indexed` in the same run). Fix belongs to Phase B (B1 removes the page-0
+write) and E1 (retry policy); `mw_probe.py` reports it as
+`FAIL errors=['too many conflicts']`.
 
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
@@ -1168,6 +1293,10 @@ blood build sqlpp.main -o /tmp/sqlpp
 python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+
+/tmp/sqlpp --bench-mw2 16 300
+python3 examples/mw_probe.py --workers 16 --txns 300
+python3 examples/ckpt_probe.py
 ```
 
 Recommended next measurements after engine changes: repeat runs for
@@ -1175,3 +1304,12 @@ median/spread, physical-disk path, prepared plan/bind without AST clone,
 persistent per-connection page/schema cache, shared-memory version directory
 and per-writer WAL lanes to make disjoint throughput scale with workers, and
 RSS/WAL-size tracking.
+
+The verification protocol used for the multi-writer passes (L0–L5) adds on top
+of the commands above: 11 differential seeds
+(`for s in 1 7 42 99 2 3 5 8 13 21 34; do python3 examples/differential_test.py
+--sqlpp /tmp/sqlpp --seed $s; done`), the Python/Node/Go driver suites, both C
+examples, `examples/soak_test.py` on tmpfs and on NVMe, and the benchmark
+matrix as median of 5 runs on tmpfs and 3 on NVMe. A metric counts as a
+regression only when it moves by more than max(5%, baseline spread) on tmpfs
+or 15% on NVMe.

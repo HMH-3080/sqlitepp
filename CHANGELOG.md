@@ -28,6 +28,22 @@ releases.
 - `main` branch protection: direct pushes and force pushes blocked for everyone
   including admins, PR required with resolved conversations, and all four CI
   checks required (`strict` up-to-date checks, 0 approvals for solo maintainer).
+- Multi-writer workload benchmark `sqlpp --bench-mw2 [WORKERS] [TXNS]` (default
+  16 × 300, 8 rows per transaction): explicit-id inserts, automatic-rowid
+  inserts, automatic-rowid inserts with a secondary index, a steady-state
+  insert+delete queue, and a mixed run of writers plus point-select readers
+  (with a writers-only variant for comparison).
+- `examples/mw_probe.py` (conflicts per transaction for the same workloads plus
+  `AUTOINCREMENT`, row-count verification, optional `--max-conflicts` gate) and
+  `examples/ckpt_probe.py` (checkpoint time versus database size).
+- `--busy-timeout MS` option for `examples/compare_sqlite3.py` and
+  `examples/compare_heavy.py`; the default `0` keeps the behavior behind the
+  recorded results.
+- `--bench-profile` commit breakdown reports `crc`, `wal_write` and `idx_write`
+  time spent inside the publish lock (WAL batch checksum/assembly, WAL append,
+  WAL-index append).
+- `BENCHMARKS.md`: same-host baseline matrix for the multi-writer work
+  ("Pass 4 baseline", 2026-12-25).
 
 ### Changed
 
@@ -61,6 +77,15 @@ releases.
   mixed workload was within run-to-run noise (median 2,955 → 2,855 req/s on the
   same host; see `BENCHMARKS.md`). LIKE pattern text/NULL validation happens at
   predicate evaluation time rather than once for the whole AST at bind time.
+
+### Fixed
+
+- A CRC-valid WAL header written by an unsupported WAL version, page size or
+  format stamp is refused with an explicit `unsupported WAL format ...` error
+  instead of being treated as a torn header and reset to the main file, which
+  silently discarded every not-yet-checkpointed transaction. WAL headers now
+  carry a format stamp in the reserved header area; headers written before the
+  stamp (zero) still open.
 
 ## [0.1.0] - 2026-12-25
 

@@ -67,13 +67,13 @@ def sqlite_setup(path, mode, workers, batch):
     conn.close()
 
 
-def sqlite_worker(path, mode, worker_id, txns, batch, send_conn):
+def sqlite_worker(path, mode, worker_id, txns, batch, send_conn, busy_timeout=0):
     try:
         conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA wal_autocheckpoint=0")
-        conn.execute("PRAGMA busy_timeout=0")
+        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout)}")
         wid = worker_id + 1
         if mode == "batch_tables":
             update_sql = f"UPDATE bench_hd_w{wid} SET val = ?"
@@ -140,12 +140,12 @@ def sqlite_worker(path, mode, worker_id, txns, batch, send_conn):
             pass
 
 
-def run_sqlite_phase(path, mode, workers, txns, batch):
+def run_sqlite_phase(path, mode, workers, txns, batch, busy_timeout=0):
     ctx = mp.get_context("fork")
     recvs, sends, procs = [], [], []
     for wid in range(workers):
         recv, send = ctx.Pipe(duplex=False)
-        proc = ctx.Process(target=sqlite_worker, args=(path, mode, wid, txns, batch, send))
+        proc = ctx.Process(target=sqlite_worker, args=(path, mode, wid, txns, batch, send, busy_timeout))
         recvs.append(recv)
         sends.append(send)
         procs.append(proc)
@@ -207,6 +207,8 @@ def main():
     ap.add_argument("--txns", type=int, default=300)
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--sqlpp", default="/tmp/sqlpp")
+    ap.add_argument("--busy-timeout", type=int, default=0,
+                    help="SQLite busy_timeout in ms; 0 (default) retries BUSY immediately as in the recorded results")
     args = ap.parse_args()
     workers = max(1, min(16, args.workers))
     txns = max(1, args.txns)
@@ -234,7 +236,7 @@ def main():
         for mode in expected:
             path = os.path.join(tmpdir, f"bench.{mode}.db")
             sqlite_setup(path, mode, workers, batch)
-            sqlite[mode] = run_sqlite_phase(path, mode, workers, txns, batch)
+            sqlite[mode] = run_sqlite_phase(path, mode, workers, txns, batch, args.busy_timeout)
             for suffix in ("", "-wal", "-shm"):
                 try:
                     os.remove(path + suffix)
@@ -243,7 +245,7 @@ def main():
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
-    print("\nsqlite3 WAL (synchronous=FULL, wal_autocheckpoint=0, busy_timeout=0, retry on BUSY):")
+    print(f"\nsqlite3 WAL (synchronous=FULL, wal_autocheckpoint=0, busy_timeout={args.busy_timeout}, retry on BUSY):")
     for mode in expected:
         st = sqlite[mode]
         print(

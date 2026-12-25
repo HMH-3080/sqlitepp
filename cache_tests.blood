@@ -309,3 +309,74 @@ test "heavy worker reports batch update stats and writes rows on a shared DB" {
         }
     }
 }
+
+priv fn mw2_scalar(path: str, sql: str) -> Value needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let check = Db.open_shared(path)?
+    let rows = check.exec(sql)?
+    Db.close(move check)
+    match rows {
+        .Rows { columns: _, rows: vals } => {
+            assert vals.len() == 1
+            vals[0][0].clone()
+        },
+        .Changed { .. } => fail Error.Sql { msg: "mw2_scalar expected rows" },
+    }
+}
+
+test "mw2 workers write the ids, auto, indexed, queue and mixed workloads and mark completion" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-mw2-worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // auto: three transactions of eight rows; ids come from the engine.
+        let auto_path = std.r#test.TempDir.join(tmp, "auto.db")?
+        mw2_setup(auto_path, "auto")?
+        let auto_line = bench_worker2_main(auto_path, "auto", 0, 3, 1)?
+        assert auto_line.contains("3 0 3 ")
+        assert cache_is_int(mw2_scalar(auto_path, "SELECT COUNT(*) FROM bench_mw2_rows")?, (3 * MW2_ROWS).to_i64())
+        assert cache_is_int(mw2_scalar(auto_path, "SELECT MIN(id) FROM bench_mw2_rows")?, 1)
+        assert cache_is_int(mw2_scalar(auto_path, "SELECT MAX(id) FROM bench_mw2_rows")?, (3 * MW2_ROWS).to_i64())
+
+        // ids: the same rows with worker-owned explicit rowids.
+        let ids_path = std.r#test.TempDir.join(tmp, "ids.db")?
+        mw2_setup(ids_path, "ids")?
+        let ids_line = bench_worker2_main(ids_path, "ids", 0, 3, 1)?
+        assert ids_line.contains("3 0 3 ")
+        assert cache_is_int(mw2_scalar(ids_path, "SELECT COUNT(*) FROM bench_mw2_rows")?, (3 * MW2_ROWS).to_i64())
+        assert cache_is_int(mw2_scalar(ids_path, "SELECT MAX(id) FROM bench_mw2_rows")?, mw2_rowid(1, 3, MW2_ROWS - 1))
+
+        // indexed: the secondary index sees every auto-rowid insert.
+        let idx_path = std.r#test.TempDir.join(tmp, "idx.db")?
+        mw2_setup(idx_path, "indexed")?
+        let idx_line = bench_worker2_main(idx_path, "indexed", 0, 3, 1)?
+        assert idx_line.contains("3 0 3 ")
+        assert cache_is_int(mw2_scalar(idx_path, "SELECT COUNT(*) FROM bench_mw2_rows WHERE val = 9")?, 1)
+        assert cache_is_int(mw2_scalar(idx_path, "SELECT COUNT(*) FROM bench_mw2_rows WHERE val = 15")?, 1)
+        assert cache_is_int(mw2_scalar(idx_path, "SELECT COUNT(*) FROM bench_mw2_rows WHERE val = 16")?, 1)
+        assert cache_is_int(mw2_scalar(idx_path, "SELECT COUNT(*) FROM bench_mw2_rows WHERE val = 0")?, 0)
+
+        // queue: rows older than the lag are deleted again.
+        let queue_path = std.r#test.TempDir.join(tmp, "queue.db")?
+        mw2_setup(queue_path, "queue")?
+        let queue_txns = MW2_QUEUE_LAG + 2
+        let queue_line = bench_worker2_main(queue_path, "queue", 0, queue_txns, 1)?
+        assert queue_line.contains(" 0 ${queue_txns} ")
+        let live = (queue_txns - 2) * MW2_ROWS
+        assert cache_is_int(mw2_scalar(queue_path, "SELECT COUNT(*) FROM bench_mw2_rows")?, live.to_i64())
+        assert cache_is_int(mw2_scalar(queue_path, "SELECT MIN(id) FROM bench_mw2_rows")?, mw2_rowid(1, 3, 0))
+
+        // mixed (single process = writer): point updates on seeded rows, then a
+        // completion marker for the readers.
+        let mixed_path = std.r#test.TempDir.join(tmp, "mixed.db")?
+        mw2_setup(mixed_path, "mixed")?
+        let mixed_line = bench_worker2_main(mixed_path, "mixed", 0, 3, 1)?
+        assert mixed_line.contains("3 0 3 ")
+        assert std.sys.Fs.exists("${mixed_path}.done.0")?
+        assert cache_is_int(mw2_scalar(mixed_path, "SELECT COUNT(*) FROM bench_mw2_rows WHERE val <> 0")?, (3 * MW2_ROWS).to_i64())
+
+        // reader: stops as soon as every writer has marked completion.
+        let reader_line = bench_worker2_main(mixed_path, "mixed", 1, 3, 1)?
+        assert reader_line.contains("0 0 0 ")
+        assert cache_is_int(mw2_scalar(mixed_path, "SELECT COUNT(*) FROM bench_mw2_rows WHERE val <> 0")?, (3 * MW2_ROWS).to_i64())
+    }
+}
