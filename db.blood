@@ -38,6 +38,9 @@ pub struct Db {
     /// Catalog cache for the active SQL-session transaction (invalidated when
     /// the transaction dirties catalog/meta pages or ends).
     priv session_cache: Option<CatalogCache>
+    /// Version-validated page cache carried across auto-commit read
+    /// transactions only (never shared with writes or explicit sessions).
+    priv page_cache: Option<Map<u64, CacheEntry>>
 }
 
 pub struct SqlTx {
@@ -48,16 +51,16 @@ pub struct SqlTx {
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open(path)?
-    Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None }
+    Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None, page_cache: .None }
 }
 
 pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open_shared(path)?
-    Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None }
+    Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None, page_cache: .None }
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
-    let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _ } = db
+    let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _, page_cache: _ } = db
     let _ = path
     let e = engine
     match session {
@@ -948,17 +951,19 @@ priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std
 /// times on optimistic conflicts; SELECT runs on a snapshot and leaves no trace.
 priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if stmt_is_read(stmt) {
-        let tx = db.begin_tx(.Snapshot)?
-        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx.tx, move stmt)
+        let cache_opt: Option<Map<u64, CacheEntry>> = move db.page_cache
+        db.page_cache = .None
+        let cache: Map<u64, CacheEntry> = match cache_opt {
+            .Some(c) => c,
+            .None => Map.new(),
+        }
+        let tx = Engine.begin_write_cached(mut db.engine, .Snapshot, move cache)?
+        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx, move stmt)
+        let cache_back = Engine.rollback_return_cache(mut db.engine, move tx)
+        db.page_cache = .Some(cache_back)
         match res {
-            .Ok(out) => {
-                db.rollback_tx(move tx)
-                return out
-            },
-            .Err(err) => {
-                db.rollback_tx(move tx)
-                fail err
-            },
+            .Ok(out) => return out,
+            .Err(err) => fail err,
         }
     }
     let attempts: u64 = 0
