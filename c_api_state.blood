@@ -446,7 +446,7 @@ priv fn step_impl(mut st: CStmt, mut conn: CConn) -> i32 needs { std.sys.Fs, Shm
     if st.done { return CSQL_DONE }
     if !st.has_result {
         let res: Result<ExecResult, Error> = try {
-            .Ok(Db.exec_prepared(mut conn.db, st.prep, st.params.clone())?)
+            .Ok(Db.exec_prepared(mut conn.db, st.prep, st.params)?)
         } catch { err => .Err(err) }
         match res {
             .Err(err) => {

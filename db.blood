@@ -754,15 +754,15 @@ pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs, Sh
 /// statements are rejected here because the handle itself is the transaction.
 pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let stmt = parse_sql(sql)?
-    exec_sql_tx_stmt(mut tx, db, move stmt)?
+    exec_sql_tx_stmt(mut tx, db, stmt, [])?
 }
 
-/// Executes a prepared statement inside the explicit transaction, binding
-/// `params` to its `?` placeholders without re-parsing SQL. Transaction-control
-/// statements are rejected like `SqlTx.exec`.
+/// Executes a prepared statement inside the explicit transaction, resolving
+/// `params` against the immutable parsed AST without cloning or re-parsing.
+/// Transaction-control statements are rejected like `SqlTx.exec`.
 pub fn SqlTx.exec_prepared(mut tx: SqlTx, db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let stmt = p.bind(params)?
-    exec_sql_tx_stmt(mut tx, db, move stmt)?
+    Prepared.check_params(p, params)?
+    exec_sql_tx_stmt(mut tx, db, Prepared.stmt(p), params)?
 }
 
 priv fn sql_cache_invalid(wtx: WriteTx, cat: Catalog) -> bool {
@@ -782,14 +782,14 @@ priv fn sql_cache_invalid(wtx: WriteTx, cat: Catalog) -> bool {
     false
 }
 
-priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
         .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
         .Rollback => fail Error.Sql { msg: "ROLLBACK is not allowed inside an explicit transaction handle" },
         .Vacuum => {
             tx.cat_cache = .None
-            exec_stmt(db.engine, mut tx.tx, Stmt.Vacuum)?
+            exec_stmt(db.engine, mut tx.tx, Stmt.Vacuum, [])?
         },
         other => {
             let cache_bad = match tx.cat_cache {
@@ -799,7 +799,7 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult n
             if cache_bad || tx.tx.has_dirty(0) {
                 tx.cat_cache = .None
                 let res: Result<ExecResult, Error> = try {
-                    .Ok(exec_stmt(db.engine, mut tx.tx, move other)?)
+                    .Ok(exec_stmt(db.engine, mut tx.tx, other, params)?)
                 } catch { err => .Err(err) }
                 match res {
                     .Ok(out) => {
@@ -818,7 +818,7 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, move stmt: Stmt) -> ExecResult n
                     },
                 }
                 let res: Result<ExecResult, Error> = try {
-                    .Ok(exec_stmt_with_catalog(db.engine, mut tx.tx, move other, mut catalog)?)
+                    .Ok(exec_stmt_with_catalog(db.engine, mut tx.tx, other, catalog, params)?)
                 } catch { err => .Err(err) }
                 match res {
                     .Ok(out) => {
@@ -847,30 +847,32 @@ pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSy
         .Some(body) => {
             let stmt = parse_sql(body)?
             let catalog = read_catalog_now(mut db)?
-            explain_stmt(catalog, move stmt)?
+            explain_stmt(catalog, stmt, [])?
         },
         .None => {
             let stmt = parse_sql(sql)?
-            exec_dispatch(mut db, move stmt)?
+            exec_dispatch(mut db, stmt, [])?
         },
     }
 }
 
 /// Executes a prepared statement with bound values (auto-commit/session
-/// semantics identical to `Db.exec`, without re-parsing SQL). EXPLAIN QUERY
-/// PLAN prepared statements return plan rows without executing the query.
+/// semantics identical to `Db.exec`, without re-parsing or cloning the AST).
+/// Parameters are resolved at runtime against the immutable parsed statement.
+/// EXPLAIN QUERY PLAN prepared statements return plan rows without executing.
 pub fn Db.exec_prepared(mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    Prepared.check_params(p, params)?
     let is_explain = Prepared.is_explain(p)
-    let stmt = p.bind(params)?
+    let stmt = Prepared.stmt(p)
     if is_explain {
         let catalog = read_catalog_now(mut db)?
-        explain_stmt(catalog, move stmt)?
+        explain_stmt(catalog, stmt, params)?
     } else {
-        exec_dispatch(mut db, move stmt)?
+        exec_dispatch(mut db, stmt, params)?
     }
 }
 
-priv fn exec_dispatch(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_dispatch(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Begin => exec_session_begin(mut db)?,
         .Commit => exec_session_commit(mut db)?,
@@ -881,9 +883,9 @@ priv fn exec_dispatch(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys
                 .None => false,
             }
             if active {
-                exec_session_stmt(mut db, move other)?
+                exec_session_stmt(mut db, other, params)?
             } else {
-                exec_auto_commit(mut db, move other)?
+                exec_auto_commit(mut db, other, params)?
             }
         },
     }
@@ -929,14 +931,14 @@ priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmL
     }
 }
 
-priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_session_stmt(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     match session {
         .None => fail Error.Sql { msg: "no transaction is active" },
         .Some(tx) => {
             let res: Result<ExecResult, Error> = try {
-                .Ok(exec_session_cached_stmt(mut db, mut tx, move stmt)?)
+                .Ok(exec_session_cached_stmt(mut db, mut tx, stmt, params)?)
             } catch { err => .Err(err) }
             db.session = .Some(tx)
             match res {
@@ -949,7 +951,7 @@ priv fn exec_session_stmt(mut db: Db, move stmt: Stmt) -> ExecResult needs { std
 
 /// Runs one statement in an auto-commit transaction. Writes retry up to 16
 /// times on optimistic conflicts; SELECT runs on a snapshot and leaves no trace.
-priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if stmt_is_read(stmt) {
         let cache_opt: Option<Map<u64, CacheEntry>> = move db.page_cache
         db.page_cache = .None
@@ -958,7 +960,7 @@ priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.
             .None => Map.new(),
         }
         let tx = Engine.begin_write_cached(mut db.engine, .Snapshot, move cache)?
-        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx, move stmt)
+        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx, stmt, params)
         let cache_back = Engine.rollback_return_cache(mut db.engine, move tx)
         db.page_cache = .Some(cache_back)
         match res {
@@ -970,7 +972,7 @@ priv fn exec_auto_commit(mut db: Db, move stmt: Stmt) -> ExecResult needs { std.
     let result: Option<ExecResult> = .None
     while attempts < 16 {
         let tx = db.begin_tx(.Snapshot)?
-        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx.tx, stmt.clone())
+        let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx.tx, stmt, params)
         let out: ExecResult = match res {
             .Ok(r) => r,
             .Err(err) => {
@@ -1080,9 +1082,9 @@ priv fn stmt_is_read(stmt: Stmt) -> bool {
     }
 }
 
-priv fn run_in_tx(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
+priv fn run_in_tx(e: view Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
     try {
-        .Ok(exec_stmt(e, mut tx, move stmt)?)
+        .Ok(exec_stmt(e, mut tx, stmt, params)?)
     } catch { err => .Err(err) }
 }
 
@@ -1135,7 +1137,7 @@ priv fn cached_catalog_for(mut db: Db, mut tx: WriteTx) -> Catalog needs { std.s
 
 /// Runs a statement inside the active SQL session using the session catalog
 /// cache. Control statements are rejected here (handled by `exec_dispatch`).
-priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
         .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
@@ -1160,7 +1162,7 @@ priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, move stmt: Stmt) -
                 },
             }
             let res: Result<ExecResult, Error> = try {
-                .Ok(exec_stmt_with_catalog(db.engine, mut tx, move other, mut catalog)?)
+                .Ok(exec_stmt_with_catalog(db.engine, mut tx, other, catalog, params)?)
             } catch { err => .Err(err) }
             match res {
                 .Ok(out) => {
@@ -1180,16 +1182,33 @@ priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, move stmt: Stmt) -
 }
 
 /// Runs one auto-commit statement with catalog cache support.
-priv fn run_auto_stmt(mut db: Db, mut tx: WriteTx, move stmt: Stmt) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
+priv fn run_auto_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
     try {
         match stmt {
             .Vacuum => {
                 db.cat_cache = .None
                 .Ok(exec_vacuum(db.engine, mut tx)?)
             },
-            other => {
+            other => if stmt_is_read(other) {
+                // Read-only statements borrow the cached catalog directly: no
+                // whole-Catalog clone on the steady-state SELECT path.
+                let snapshot = WriteTx.snapshot(tx)
+                let hit = match db.cat_cache {
+                    .Some(cc) => catalog_cache_matches(db.engine, snapshot, cc),
+                    .None => false,
+                }
+                if !hit {
+                    let cat = load_catalog(db.engine, mut tx)?
+                    let keys = catalog_cache_keys(db.engine, snapshot, cat)
+                    db.cat_cache = .Some(CatalogCache { cat: cat.clone(), pages: keys })
+                }
+                match db.cat_cache {
+                    .Some(cc) => .Ok(exec_stmt_with_catalog(db.engine, mut tx, other, cc.cat, params)?),
+                    .None => .Ok(exec_stmt(db.engine, mut tx, other, params)?),
+                }
+            } else {
                 let catalog: Catalog = cached_catalog_for(mut db, mut tx)?
-                .Ok(exec_stmt_with_catalog(db.engine, mut tx, move other, mut catalog)?)
+                .Ok(exec_stmt_with_catalog(db.engine, mut tx, other, catalog, params)?)
             },
         }
     } catch { err => .Err(err) }
@@ -1343,18 +1362,53 @@ priv fn coerce_value(v: Value, kind: ColKind, col_name: str) -> Value fails { Er
     }
 }
 
-priv fn exec_stmt(e: view Engine, mut tx: WriteTx, move stmt: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+/// Runtime parameter resolution for a borrowed AST `Value`. Only `.Param(i)`
+/// allocates (to clone the supplied value); literals copy their payload.
+priv fn resolve_value(v: Value, params: Vec<Value>) -> Value fails { Error } {
+    match v {
+        .Param(i) => if i < params.len() { params[i].clone() } else { fail Error.Sql { msg: "unbound parameter" } },
+        .Null => Value.Null,
+        .Int(n) => Value.Int(n),
+        .Real(x) => Value.Real(x),
+        .Text(t) => Value.Text(t.clone()),
+        .Blob(b) => Value.Blob(b.clone()),
+    }
+}
+
+priv fn resolve_opt_value(v: Option<Value>, params: Vec<Value>) -> Option<Value> fails { Error } {
+    match v {
+        .Some(x) => .Some(resolve_value(x, params)?),
+        .None => .None,
+    }
+}
+
+priv fn resolve_values(values: Vec<Value>, params: Vec<Value>) -> Vec<Value> fails { Error } {
+    let out: Vec<Value> = []
+    for v in values { out.push(resolve_value(v, params)?) }
+    out
+}
+
+/// LIKE patterns only accept text or NULL (matching `Prepared.bind` validation).
+priv fn resolve_like_pattern(v: Value, params: Vec<Value>) -> Value fails { Error } {
+    let pv = resolve_value(v, params)?
+    match pv {
+        .Text(_) | .Null => pv,
+        _ => fail Error.Sql { msg: "LIKE pattern must be text" },
+    }
+}
+
+priv fn exec_stmt(e: view Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Vacuum => exec_vacuum(e, mut tx)?,
         other => {
             let catalog = load_catalog(e, mut tx)?
-            exec_stmt_with_catalog(e, mut tx, move other, mut catalog)?
+            exec_stmt_with_catalog(e, mut tx, other, catalog, params)?
         },
     }
 }
 
-priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, move stmt: Stmt, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    match move stmt {
+priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, stmt: Stmt, catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    match stmt {
         .Create { table, cols, if_not_exists, checks, fks } => exec_create(e, mut tx, table, cols, if_not_exists, checks, fks, catalog)?,
         .CreateIndex { name, table, cols, unique, if_not_exists } => exec_create_index(e, mut tx, name, table, cols, unique, if_not_exists, catalog)?,
         .CreateView { name, if_not_exists, sql, query } => exec_create_view(e, mut tx, name, if_not_exists, sql, query, catalog)?,
@@ -1364,11 +1418,11 @@ priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, move stmt: Stmt,
         .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
         .AlterRenameColumn { table, old_name, new_name } => exec_alter_rename_column(e, mut tx, table, old_name, new_name, catalog)?,
         .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
-        .Insert { table, cols, rows, on_conflict } => exec_insert(e, mut tx, table, cols, rows, move on_conflict, mut catalog)?,
-        .Update { table, sets, cond } => exec_update(e, mut tx, table, move sets, cond, mut catalog)?,
-        .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog)?,
-        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
-        .SetOp { op, all, left, right, order_by, limit, offset } => exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset)?,
+        .Insert { table, cols, rows, on_conflict } => exec_insert(e, mut tx, table, cols, rows, on_conflict, mut catalog.clone(), params)?,
+        .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog.clone(), params)?,
+        .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog.clone(), params)?,
+        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, params)?,
+        .SetOp { op, all, left, right, order_by, limit, offset } => exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params)?,
         .Vacuum => exec_vacuum(e, mut tx)?,
         .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
         .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
@@ -1459,14 +1513,11 @@ priv fn exec_drop_view(e: view Engine, mut tx: WriteTx, name: str, if_exists: bo
     .Changed { affected: 0 }
 }
 
-priv fn parse_table_checks(scope: ColumnScope, checks: Vec<str>) -> Vec<ScalarExpr> fails { Error } {
-    let out: Vec<ScalarExpr> = []
-    for chk in checks {
-        let ex = parse_expr_sql(chk)?
+/// Validates cached parsed CHECK expressions against the current column scope.
+priv fn validate_table_checks(scope: ColumnScope, parsed_checks: Vec<ScalarExpr>) -> () fails { Error } {
+    for ex in parsed_checks {
         validate_scalar_scope(scope, ex)?
-        out.push(ex)
     }
-    out
 }
 
 priv fn check_rows_checks(scope: ColumnScope, parsed_checks: Vec<ScalarExpr>, rows: Vec<PreparedInsert>) fails { Error } {
@@ -1475,7 +1526,7 @@ priv fn check_rows_checks(scope: ColumnScope, parsed_checks: Vec<ScalarExpr>, ro
     while ri < rows.len() {
         let ci: u64 = 0
         while ci < parsed_checks.len() {
-            let v = eval_scalar_plain(scope, parsed_checks[ci], rows[ri].row, no_subs)?
+            let v = eval_scalar_plain(scope, parsed_checks[ci], rows[ri].row, no_subs, [])?
             if scalar_truth(v) is .F { fail Error.Sql { msg: "CHECK constraint failed" } }
             ci += 1
         }
@@ -1697,10 +1748,12 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
         outer_cols_len: 0,
         local_sources_n: 1,
     }
+    let parsed_checks: Vec<ScalarExpr> = []
     let chi: u64 = 0
     while chi < all_checks.len() {
         let ex = parse_expr_sql(all_checks[chi].clone())?
         validate_scalar_scope(check_scope, ex)?
+        parsed_checks.push(ex)
         chi += 1
     }
     let fki: u64 = 0
@@ -1740,7 +1793,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     let fresh = load_catalog(e, mut tx)?
     fresh.tables.push(TableInfo {
         name: table.clone(), root, meta: meta_page, pk_col, cols: tcols,
-        checks: all_checks, fks: all_fks, autoinc: autoinc_flag, autoinc_next: 0,
+        checks: all_checks, parsed_checks, fks: all_fks, autoinc: autoinc_flag, autoinc_next: 0,
     })
     let j: u64 = 0
     while j < auto_cols.len() {
@@ -2513,14 +2566,14 @@ priv fn upsert_scope(table_name: str, cols: Vec<Column>) -> ColumnScope {
     }
 }
 
-priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, raw_values: Vec<Option<Value>>) -> Vec<Value> fails { Error } {
+priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, raw_values: Vec<Option<Value>>, params: Vec<Value>) -> Vec<Value> fails { Error } {
     let row: Vec<Value> = []
     if !has_cols {
         if raw_values.len() != cols.len() { fail Error.Sql { msg: "column count mismatch" } }
         let k: u64 = 0
         while k < cols.len() {
             let v: Value = match raw_values[k] {
-                .Some(val) => coerce_value(val, cols[k].kind, cols[k].name.clone())?,
+                .Some(val) => coerce_value(resolve_value(val, params)?, cols[k].kind, cols[k].name.clone())?,
                 .None => match cols[k].default_value {
                     .Some(dv) => dv.clone(),
                     .None => Value.Null,
@@ -2544,7 +2597,7 @@ priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, r
         while j < raw_values.len() {
             let pos = pos_map[j]
             let v: Value = match raw_values[j] {
-                .Some(val) => coerce_value(val, cols[pos].kind, cols[pos].name.clone())?,
+                .Some(val) => coerce_value(resolve_value(val, params)?, cols[pos].kind, cols[pos].name.clone())?,
                 .None => match cols[pos].default_value {
                     .Some(dv) => dv.clone(),
                     .None => Value.Null,
@@ -2636,7 +2689,7 @@ priv fn find_conflict_upsert(e: view Engine, mut tx: WriteTx, catalog: Catalog, 
 priv fn insert_upsert_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let check_rows: Vec<PreparedInsert> = [PreparedInsert { key, row: row.clone() }]
     check_not_null_rows(table_name, cols, check_rows)?
-    if catalog.tables[ti].checks.len() > 0 {
+    if catalog.tables[ti].parsed_checks.len() > 0 {
         let check_scope = ColumnScope {
             cols: cols.clone(),
             joined: false,
@@ -2645,8 +2698,8 @@ priv fn insert_upsert_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog,
             outer_cols_len: 0,
             local_sources_n: 1,
         }
-        let parsed_checks = parse_table_checks(check_scope, catalog.tables[ti].checks.clone())?
-        check_rows_checks(check_scope, parsed_checks, check_rows)?
+        validate_table_checks(check_scope, catalog.tables[ti].parsed_checks)?
+        check_rows_checks(check_scope, catalog.tables[ti].parsed_checks, check_rows)?
     }
     if catalog.tables[ti].fks.len() > 0 {
         let fks_copy: Vec<ForeignKey> = []
@@ -2684,7 +2737,7 @@ priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Ca
     }
     let check_rows: Vec<PreparedInsert> = [PreparedInsert { key: new_key, row: new_row.clone() }]
     check_not_null_rows(table_name, cols, check_rows)?
-    if catalog.tables[ti].checks.len() > 0 {
+    if catalog.tables[ti].parsed_checks.len() > 0 {
         let check_scope = ColumnScope {
             cols: cols.clone(),
             joined: false,
@@ -2693,8 +2746,8 @@ priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Ca
             outer_cols_len: 0,
             local_sources_n: 1,
         }
-        let parsed_checks = parse_table_checks(check_scope, catalog.tables[ti].checks.clone())?
-        check_rows_checks(check_scope, parsed_checks, check_rows)?
+        validate_table_checks(check_scope, catalog.tables[ti].parsed_checks)?
+        check_rows_checks(check_scope, catalog.tables[ti].parsed_checks, check_rows)?
     }
     if catalog.tables[ti].fks.len() > 0 {
         let fks_copy: Vec<ForeignKey> = []
@@ -2733,14 +2786,14 @@ priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Ca
     true
 }
 
-priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, move on_conflict: Option<OnConflict>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, on_conflict: Option<OnConflict>, mut catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match on_conflict {
-        .Some(oc) => exec_insert_upsert(e, mut tx, mut catalog, table, colnames, rows, oc)?,
-        .None => exec_insert_plain(e, mut tx, table, colnames, rows, mut catalog)?,
+        .Some(oc) => exec_insert_upsert(e, mut tx, mut catalog, table, colnames, rows, oc, params)?,
+        .None => exec_insert_plain(e, mut tx, table, colnames, rows, mut catalog, params)?,
     }
 }
 
-priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
@@ -2810,7 +2863,7 @@ priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
     let affected: u64 = 0
     let changed = false
     for raw_values in rows {
-        let row = build_upsert_row(cols, has_cols, pos_map, raw_values)?
+        let row = build_upsert_row(cols, has_cols, pos_map, raw_values, params)?
         if pk_col != NO_PK {
             match row[pk_col].clone() {
                 .Null => {
@@ -2864,8 +2917,8 @@ priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
                         match cond.root {
                             .Some(_) => {
                                 let cmap = resolve_where_cols_scope(ups_scope, cond)?
-                                let subs = prepare_subs(e, mut tx, catalog, cond, ups_scope, combined)?
-                                apply = row_matches_where(ups_scope, combined, cond, cmap, subs)?
+                                let subs = prepare_subs(e, mut tx, catalog, cond, ups_scope, combined, params)?
+                                apply = row_matches_where(ups_scope, combined, cond, cmap, subs, params)?
                             },
                             .None => {},
                         }
@@ -2875,8 +2928,8 @@ priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
                             while si < sets.len() {
                                 let a = sets[si]
                                 let ci = column_index(cols, a.col)?
-                                let ex_subs = prepare_scalar_subs(e, mut tx, catalog, a.expr, ups_scope, combined)?
-                                let raw_val = eval_scalar_plain(ups_scope, a.expr, combined, ex_subs)?
+                                let ex_subs = prepare_scalar_subs(e, mut tx, catalog, a.expr, ups_scope, combined, params)?
+                                let raw_val = eval_scalar_plain(ups_scope, a.expr, combined, ex_subs, params)?
                                 nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].name.clone())?
                                 si += 1
                             }
@@ -2900,7 +2953,7 @@ priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
     .Changed { affected }
 }
 
-priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, mut catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
@@ -2936,7 +2989,7 @@ priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames:
             let k: u64 = 0
             while k < cols.len() {
                 let v: Value = match raw_values[k] {
-                    .Some(val) => coerce_value(val, cols[k].kind, cols[k].name.clone())?,
+                    .Some(val) => coerce_value(resolve_value(val, params)?, cols[k].kind, cols[k].name.clone())?,
                     .None => match cols[k].default_value {
                         .Some(dv) => dv.clone(),
                         .None => Value.Null,
@@ -2960,7 +3013,7 @@ priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames:
             while j < raw_values.len() {
                 let pos = pos_map[j]
                 let v: Value = match raw_values[j] {
-                    .Some(val) => coerce_value(val, cols[pos].kind, cols[pos].name.clone())?,
+                    .Some(val) => coerce_value(resolve_value(val, params)?, cols[pos].kind, cols[pos].name.clone())?,
                     .None => match cols[pos].default_value {
                         .Some(dv) => dv.clone(),
                         .None => Value.Null,
@@ -3006,7 +3059,7 @@ priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames:
         prepared.push(PreparedInsert { key, row })
     }
     check_not_null_rows(table_name, cols, prepared)?
-    if catalog.tables[ti].checks.len() > 0 {
+    if catalog.tables[ti].parsed_checks.len() > 0 {
         let check_scope = ColumnScope {
             cols: cols.clone(),
             joined: false,
@@ -3015,8 +3068,8 @@ priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames:
             outer_cols_len: 0,
             local_sources_n: 1,
         }
-        let parsed_checks = parse_table_checks(check_scope, catalog.tables[ti].checks.clone())?
-        check_rows_checks(check_scope, parsed_checks, prepared)?
+        validate_table_checks(check_scope, catalog.tables[ti].parsed_checks)?
+        check_rows_checks(check_scope, catalog.tables[ti].parsed_checks, prepared)?
     }
     if catalog.tables[ti].fks.len() > 0 {
         let fks_copy: Vec<ForeignKey> = []
@@ -3274,12 +3327,12 @@ priv fn eval_like(cell: Value, pattern: Value, not: bool) -> Tri {
     if not { tri_not(res) } else { res }
 }
 
-priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64) -> Tri fails { Error } {
+priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Tri fails { Error } {
     match cond.nodes[id] {
-        .And { left, right } => tri_and(eval_where(scope, row, cond, col_map, subs, left)?, eval_where(scope, row, cond, col_map, subs, right)?),
-        .Or { left, right } => tri_or(eval_where(scope, row, cond, col_map, subs, left)?, eval_where(scope, row, cond, col_map, subs, right)?),
-        .Not { child } => tri_not(eval_where(scope, row, cond, col_map, subs, child)?),
-        .Pred { col: _, op, value } => pred_tri(row[col_map[id].left], op, value),
+        .And { left, right } => tri_and(eval_where(scope, row, cond, col_map, subs, left, params)?, eval_where(scope, row, cond, col_map, subs, right, params)?),
+        .Or { left, right } => tri_or(eval_where(scope, row, cond, col_map, subs, left, params)?, eval_where(scope, row, cond, col_map, subs, right, params)?),
+        .Not { child } => tri_not(eval_where(scope, row, cond, col_map, subs, child, params)?),
+        .Pred { col: _, op, value } => pred_tri(row[col_map[id].left], op, resolve_value(value, params)?),
         .ColCmp { left: _, op, right: _ } => pred_tri(row[col_map[id].left], op, row[col_map[id].right]),
         .AggCmp { call: _, op: _, value: _ } => .U,
         .IsNull { col: _, not } => {
@@ -3290,13 +3343,13 @@ priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Ve
                 if is { .T } else { .F }
             }
         },
-        .In { col: _, values, not } => eval_in(row[col_map[id].left], values, not),
+        .In { col: _, values, not } => eval_in(row[col_map[id].left], resolve_values(values, params)?, not),
         .Between { col: _, low, high, not } => {
             let cell = row[col_map[id].left]
-            let t = tri_and(pred_tri(cell, .Ge, low), pred_tri(cell, .Le, high))
+            let t = tri_and(pred_tri(cell, .Ge, resolve_value(low, params)?), pred_tri(cell, .Le, resolve_value(high, params)?))
             if not { tri_not(t) } else { t }
         },
-        .Like { col: _, pattern, not } => eval_like(row[col_map[id].left], pattern, not),
+        .Like { col: _, pattern, not } => eval_like(row[col_map[id].left], resolve_like_pattern(pattern, params)?, not),
         .InSub { col: _, sub: _, not } => match subs[id] {
             .Values { values } => eval_in(row[col_map[id].left], values, not),
             _ => .U,
@@ -3312,15 +3365,15 @@ priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Ve
             }
             let no_matched: Vec<Vec<Value>> = []
             let no_group: Vec<u64> = []
-            scalar_truth(eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, ssubs, expr.root)?)
+            scalar_truth(eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, ssubs, expr.root, params)?)
         },
     }
 }
 
-priv fn row_matches_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>) -> bool fails { Error } {
+priv fn row_matches_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, params: Vec<Value>) -> bool fails { Error } {
     match cond.root {
         .None => true,
-        .Some(id) => match eval_where(scope, row, cond, col_map, subs, id)? {
+        .Some(id) => match eval_where(scope, row, cond, col_map, subs, id, params)? {
             .T => true,
             _ => false,
         },
@@ -3364,50 +3417,51 @@ priv fn resolve_where_cols(cols: Vec<Column>, cond: Where) -> Vec<ResolvedCols> 
     col_map
 }
 
-priv fn collect_conjuncts(nodes: Vec<ExprNode>, id: u64, mut out: Vec<Pred>) {
+/// Collects top-level equality/range conjuncts with runtime parameters
+/// resolved once, so planner and index-bound consumers work on concrete values.
+priv fn collect_conjuncts(nodes: Vec<ExprNode>, id: u64, mut out: Vec<Pred>, params: Vec<Value>) -> () fails { Error } {
     match nodes[id] {
         .And { left, right } => {
-            collect_conjuncts(nodes, left, mut out)
-            collect_conjuncts(nodes, right, mut out)
+            collect_conjuncts(nodes, left, mut out, params)?
+            collect_conjuncts(nodes, right, mut out, params)?
         },
         .Pred { col, op, value } => {
-            out.push(Pred { col: col.clone(), op, value: value.clone() })
+            out.push(Pred { col: col.clone(), op, value: resolve_value(value, params)? })
         },
         _ => {},
     }
 }
 
-priv fn conjunct_preds(cond: Where) -> Vec<Pred> {
+priv fn conjunct_preds(cond: Where, params: Vec<Value>) -> Vec<Pred> fails { Error } {
     let out: Vec<Pred> = []
     match cond.root {
-        .Some(id) => collect_conjuncts(cond.nodes, id, mut out),
+        .Some(id) => collect_conjuncts(cond.nodes, id, mut out, params)?,
         .None => {},
     }
     out
 }
 
-priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, move sub: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    run_subquery_ctx(e, mut tx, catalog, move sub, false, empty_scope(), [])?
+priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    run_subquery_ctx(e, mut tx, catalog, sub, false, empty_scope(), [], params)?
 }
 
-priv fn run_subquery_ctx(e: view Engine, mut tx: WriteTx, catalog: Catalog, move sub: Stmt, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    match move sub {
+priv fn run_subquery_ctx(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    match sub {
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } =>
-            exec_select_ctx(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, has_outer, outer_scope, outer_row)?,
+            exec_select_ctx(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, has_outer, outer_scope, outer_row, params)?,
         .SetOp { op, all, left, right, order_by, limit, offset } =>
-            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset)?,
+            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params)?,
         _ => fail Error.Sql { msg: "only SELECT statements are allowed as subqueries" },
     }
 }
 
-priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, expr: ScalarExpr, outer_scope: ColumnScope, outer_row: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, expr: ScalarExpr, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let out: Vec<SubEval> = []
     let i: u64 = 0
     while i < expr.nodes.len() {
         match expr.nodes[i] {
             .Subquery { sub } => {
-                let sub_stmt = sub.clone()
-                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
                 match res {
                     .Rows { columns, rows } => {
                         if columns.len() != 1 { fail Error.Sql { msg: "scalar subquery must return exactly one column" } }
@@ -3418,8 +3472,7 @@ priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, e
                 }
             },
             .InSub { child: _, sub, not: _ } => {
-                let sub_stmt = sub.clone()
-                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
                 match res {
                     .Rows { columns, rows } => {
                         if columns.len() != 1 { fail Error.Sql { msg: "IN subquery must return exactly one column" } }
@@ -3434,8 +3487,7 @@ priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, e
                 }
             },
             .Exists { sub } => {
-                let sub_stmt = sub.clone()
-                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
                 let yes = match res {
                     .Rows { columns: _, rows } => rows.len() > 0,
                     .Changed { .. } => false,
@@ -3449,14 +3501,13 @@ priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, e
     out
 }
 
-priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Where, outer_scope: ColumnScope, outer_row: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Where, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let out: Vec<SubEval> = []
     let i: u64 = 0
     while i < cond.nodes.len() {
         match cond.nodes[i] {
             .InSub { col: _, sub, not: _ } => {
-                let sub_stmt = sub.clone()
-                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
                 match res {
                     .Rows { columns, rows } => {
                         if columns.len() != 1 { fail Error.Sql { msg: "IN subquery must return exactly one column" } }
@@ -3471,8 +3522,7 @@ priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Wh
                 }
             },
             .Exists { sub } => {
-                let sub_stmt = sub.clone()
-                let res = run_subquery_ctx(e, mut tx, catalog, move sub_stmt, true, outer_scope, outer_row)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
                 let yes = match res {
                     .Rows { columns: _, rows } => rows.len() > 0,
                     .Changed { .. } => false,
@@ -3480,7 +3530,7 @@ priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Wh
                 out.push(SubEval.Exists { yes })
             },
             .Scalar { expr } => {
-                let inner = prepare_scalar_subs(e, mut tx, catalog, expr, outer_scope, outer_row)?
+                let inner = prepare_scalar_subs(e, mut tx, catalog, expr, outer_scope, outer_row, params)?
                 out.push(SubEval.ScalarSubs { subs: inner })
             },
             _ => out.push(SubEval.None),
@@ -3490,12 +3540,12 @@ priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Wh
     out
 }
 
-priv fn prepare_projection_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, projections: Vec<ProjItem>, scope: ColumnScope, row: Vec<Value>) -> Vec<Vec<SubEval>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn prepare_projection_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, projections: Vec<ProjItem>, scope: ColumnScope, row: Vec<Value>, params: Vec<Value>) -> Vec<Vec<SubEval>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let out: Vec<Vec<SubEval>> = []
     let j: u64 = 0
     while j < projections.len() {
         match projections[j] {
-            .Expr { expr } => out.push(prepare_scalar_subs(e, mut tx, catalog, expr, scope, row)?),
+            .Expr { expr } => out.push(prepare_scalar_subs(e, mut tx, catalog, expr, scope, row, params)?),
             _ => out.push([]),
         }
         j += 1
@@ -3503,9 +3553,9 @@ priv fn prepare_projection_subs(e: view Engine, mut tx: WriteTx, catalog: Catalo
     out
 }
 
-priv fn prepare_order_key_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, key: OrderKey, scope: ColumnScope, row: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn prepare_order_key_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, key: OrderKey, scope: ColumnScope, row: Vec<Value>, params: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match key {
-        .Expr { expr } => prepare_scalar_subs(e, mut tx, catalog, expr, scope, row)?,
+        .Expr { expr } => prepare_scalar_subs(e, mut tx, catalog, expr, scope, row, params)?,
         _ => [],
     }
 }
@@ -3749,20 +3799,20 @@ priv fn eval_aggregate(matched: Vec<Vec<Value>>, group: Vec<u64>, func: AggFunc,
     }
 }
 
-priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64) -> Tri fails { Error } {
+priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Tri fails { Error } {
     match cond.nodes[id] {
-        .And { left, right } => tri_and(eval_having(scope, matched, group, cond, col_map, subs, left)?, eval_having(scope, matched, group, cond, col_map, subs, right)?),
-        .Or { left, right } => tri_or(eval_having(scope, matched, group, cond, col_map, subs, left)?, eval_having(scope, matched, group, cond, col_map, subs, right)?),
-        .Not { child } => tri_not(eval_having(scope, matched, group, cond, col_map, subs, child)?),
+        .And { left, right } => tri_and(eval_having(scope, matched, group, cond, col_map, subs, left, params)?, eval_having(scope, matched, group, cond, col_map, subs, right, params)?),
+        .Or { left, right } => tri_or(eval_having(scope, matched, group, cond, col_map, subs, left, params)?, eval_having(scope, matched, group, cond, col_map, subs, right, params)?),
+        .Not { child } => tri_not(eval_having(scope, matched, group, cond, col_map, subs, child, params)?),
         .AggCmp { call, op, value } => {
             let ci: u64 = 0
             if !call.star { ci = col_map[id].left }
             let v = eval_aggregate(matched, group, call.func, call.star, call.distinct, ci)?
-            pred_tri(v, op, value)
+            pred_tri(v, op, resolve_value(value, params)?)
         },
         .Pred { col: _, op, value } => {
             if group.len() == 0 { return .U }
-            pred_tri(matched[group[0]][col_map[id].left], op, value)
+            pred_tri(matched[group[0]][col_map[id].left], op, resolve_value(value, params)?)
         },
         .ColCmp { left: _, op, right: _ } => {
             if group.len() == 0 { return .U }
@@ -3779,17 +3829,17 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
         },
         .In { col: _, values, not } => {
             if group.len() == 0 { return .U }
-            eval_in(matched[group[0]][col_map[id].left], values, not)
+            eval_in(matched[group[0]][col_map[id].left], resolve_values(values, params)?, not)
         },
         .Between { col: _, low, high, not } => {
             if group.len() == 0 { return .U }
             let cell = matched[group[0]][col_map[id].left]
-            let t = tri_and(pred_tri(cell, .Ge, low), pred_tri(cell, .Le, high))
+            let t = tri_and(pred_tri(cell, .Ge, resolve_value(low, params)?), pred_tri(cell, .Le, resolve_value(high, params)?))
             if not { tri_not(t) } else { t }
         },
         .Like { col: _, pattern, not } => {
             if group.len() == 0 { return .U }
-            eval_like(matched[group[0]][col_map[id].left], pattern, not)
+            eval_like(matched[group[0]][col_map[id].left], resolve_like_pattern(pattern, params)?, not)
         },
         .InSub { col: _, sub: _, not } => {
             if group.len() == 0 { return .U }
@@ -3809,7 +3859,7 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
                 .ScalarSubs { subs: inner } => inner.clone(),
                 _ => [],
             }
-            let v = eval_scalar_ctx(scope, expr, rep, matched, group, true, ssubs, expr.root)?
+            let v = eval_scalar_ctx(scope, expr, rep, matched, group, true, ssubs, expr.root, params)?
             scalar_truth(v)
         },
     }
@@ -3824,21 +3874,20 @@ priv fn column_index_opt(cols: Vec<Column>, name: str) -> Option<u64> {
     .None
 }
 
-priv fn resolve_limit(v: Value) -> Option<u64> fails { Error } {
-    match v {
+priv fn resolve_limit(v: Value, params: Vec<Value>) -> Option<u64> fails { Error } {
+    match resolve_value(v, params)? {
         .Null => .None,
         .Int(n) => {
             if n < 0 { fail Error.Sql { msg: "LIMIT/OFFSET must be non-negative" } }
             .Some(n.to_u64())
         },
-        .Param(_) => fail Error.Sql { msg: "LIMIT/OFFSET parameters require a prepared statement" },
         _ => fail Error.Sql { msg: "LIMIT/OFFSET must be an integer" },
     }
 }
 
-priv fn apply_limit(move rows: Vec<Vec<Value>>, limit: Option<Value>, offset: Option<Value>) -> Vec<Vec<Value>> fails { Error } {
-    let lim: Option<u64> = match limit { .Some(v) => resolve_limit(v)?, .None => .None }
-    let off: Option<u64> = match offset { .Some(v) => resolve_limit(v)?, .None => .None }
+priv fn apply_limit(move rows: Vec<Vec<Value>>, limit: Option<Value>, offset: Option<Value>, params: Vec<Value>) -> Vec<Vec<Value>> fails { Error } {
+    let lim: Option<u64> = match limit { .Some(v) => resolve_limit(v, params)?, .None => .None }
+    let off: Option<u64> = match offset { .Some(v) => resolve_limit(v, params)?, .None => .None }
     let len = rows.len()
     let start: u64 = match off {
         .Some(n) => n,
@@ -3919,7 +3968,7 @@ priv fn where_covered_by_ipk_range(cond: Where, preds: Vec<Pred>, pred_idx: Vec<
     true
 }
 
-priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<Assignment>, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let pk_col = catalog.tables[ti].pk_col
@@ -3935,13 +3984,12 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
     }
     let set_idx: Vec<u64> = []
     let set_vals: Vec<Value> = []
-    let set_exprs: Vec<ScalarExpr> = []
     let all_const = true
-    for a in move sets {
+    for a in sets {
         let ci = column_index(cols, a.col)?
         validate_scalar_scope(scope, a.expr)?
         if scalar_has_agg(a.expr) { fail Error.Sql { msg: "aggregate functions are not allowed in UPDATE" } }
-        let constant_val: Option<Value> = scalar_const_literal(a.expr)
+        let constant_val: Option<Value> = scalar_const_literal(a.expr, params)?
         match constant_val {
             .Some(v) => {
                 let coerced = coerce_value(v, cols[ci].kind, cols[ci].name)?
@@ -3953,9 +4001,8 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
             },
         }
         set_idx.push(ci)
-        set_exprs.push(a.expr)
     }
-    let preds = conjunct_preds(cond)
+    let preds = conjunct_preds(cond, params)?
     let pred_idx = resolve_pred_cols(cols, preds)?
     if all_const && where_covered_by_ipk_range(cond, preds, pred_idx, pk_col) && pk_col != NO_PK && set_idx.len() > 0 {
         let rk = key_range(pk_col, preds, pred_idx)
@@ -4000,8 +4047,8 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row)?
-        if row_matches_where(scope, row, cond, col_map, row_subs)? {
+        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row, params)?
+        if row_matches_where(scope, row, cond, col_map, row_subs, params)? {
             old_rows.push(PreparedInsert { key, row })
         }
     }
@@ -4019,8 +4066,8 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
             let raw_val = if all_const {
                 set_vals[si].clone()
             } else {
-                let ex_subs = prepare_scalar_subs(e, mut tx, catalog, set_exprs[si], scope, old_row)?
-                eval_scalar_ctx(scope, set_exprs[si], old_row, no_m, no_g, false, ex_subs, set_exprs[si].root)?
+                let ex_subs = prepare_scalar_subs(e, mut tx, catalog, sets[si].expr, scope, old_row, params)?
+                eval_scalar_ctx(scope, sets[si].expr, old_row, no_m, no_g, false, ex_subs, sets[si].expr.root, params)?
             }
             let ci = set_idx[si]
             nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].name)?
@@ -4040,9 +4087,9 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, move sets: Vec<
         new_rows.push(PreparedInsert { key: new_key, row: nr })
         i += 1
     }
-    if catalog.tables[ti].checks.len() > 0 {
-        let parsed_checks = parse_table_checks(scope, catalog.tables[ti].checks.clone())?
-        check_rows_checks(scope, parsed_checks, new_rows)?
+    if catalog.tables[ti].parsed_checks.len() > 0 {
+        validate_table_checks(scope, catalog.tables[ti].parsed_checks)?
+        check_rows_checks(scope, catalog.tables[ti].parsed_checks, new_rows)?
     }
     if catalog.tables[ti].fks.len() > 0 {
         let fks_copy: Vec<ForeignKey> = []
@@ -4389,7 +4436,7 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
     btree_collect(e, mut tx, table_root)?
 }
 
-priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mut catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mut catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
@@ -4402,7 +4449,7 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
         outer_cols_len: 0,
         local_sources_n: 1,
     }
-    let preds = conjunct_preds(cond)
+    let preds = conjunct_preds(cond, params)?
     let pred_idx = resolve_pred_cols(cols, preds)?
     validate_where_scalars(scope, cond)?
     let col_map = resolve_where_cols(cols, cond)?
@@ -4414,8 +4461,8 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row)?
-        if row_matches_where(scope, row, cond, col_map, row_subs)? {
+        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row, params)?
+        if row_matches_where(scope, row, cond, col_map, row_subs, params)? {
             check_parent_refs(e, mut tx, catalog, table_name, row, [], false)?
             if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, row)? {
                 roots_changed = true
@@ -4759,10 +4806,9 @@ priv struct LoadedRef {
     data: SourceData
 }
 
-priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: TableRef) -> LoadedRef needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: TableRef, params: Vec<Value>) -> LoadedRef needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if tr.subs.len() > 0 {
-        let sub_stmt = tr.subs[0].clone()
-        let res = run_subquery(e, mut tx, catalog, move sub_stmt)?
+        let res = run_subquery(e, mut tx, catalog, tr.subs[0], params)?
         match res {
             .Rows { columns, rows } => {
                 let cols: Vec<Column> = []
@@ -4799,7 +4845,7 @@ priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: Ta
             match view_sql_for(catalog, tr.name) {
                 .Some(vsql) => {
                     let vstmt = parse_sql(vsql)?
-                    let res = run_subquery(e, mut tx, catalog, move vstmt)?
+                    let res = run_subquery(e, mut tx, catalog, vstmt, [])?
                     match res {
                         .Rows { columns, rows } => {
                             let cols: Vec<Column> = []
@@ -4826,11 +4872,11 @@ priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: Ta
     }
 }
 
-priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>) -> ScopeBuild needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>, params: Vec<Value>) -> ScopeBuild needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let cols: Vec<Column> = []
     let sources: Vec<JoinSource> = []
     let join_data: Vec<SourceData> = []
-    let base_loaded = load_table_ref(e, mut tx, catalog, table)?
+    let base_loaded = load_table_ref(e, mut tx, catalog, table, params)?
     let base_qual = base_loaded.qualifier
     let base_n = base_loaded.cols.len()
     let bi: u64 = 0
@@ -4842,7 +4888,7 @@ priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: Ta
     sources.push(JoinSource { qualifier: base_qual, start: 0, ncols: base_n })
     let ji: u64 = 0
     while ji < joins.len() {
-        let loaded = load_table_ref(e, mut tx, catalog, joins[ji].table)?
+        let loaded = load_table_ref(e, mut tx, catalog, joins[ji].table, params)?
         let jq = loaded.qualifier
         let jn = loaded.cols.len()
         let start = cols.len()
@@ -5094,19 +5140,19 @@ priv fn base_col_name(name: str) -> str {
     if parts.len() == 2 { parts[1].clone() } else { name.clone() }
 }
 
-priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
+priv fn scalar_label_rec(expr: ScalarExpr, id: u64, params: Vec<Value>) -> str fails { Error } {
     match expr.nodes[id] {
-        .Literal { value } => Value.render(value),
+        .Literal { value } => Value.render(resolve_value(value, params)?),
         .Column { name } => name.clone(),
         .Agg { call } => agg_call_label(call),
         .Neg { child } => {
             let s = "-"
-            s.push(scalar_label_rec(expr, child))
+            s.push(scalar_label_rec(expr, child, params)?)
             s
         },
         .Binary { op, left, right } => {
             let s = "("
-            s.push(scalar_label_rec(expr, left))
+            s.push(scalar_label_rec(expr, left, params)?)
             match op {
                 .Add => s.push(" + "),
                 .Sub => s.push(" - "),
@@ -5115,7 +5161,7 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
                 .Mod => s.push(" % "),
                 .Concat => s.push(" || "),
             }
-            s.push(scalar_label_rec(expr, right))
+            s.push(scalar_label_rec(expr, right, params)?)
             s.push(")")
             s
         },
@@ -5125,7 +5171,7 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
             let i: u64 = 0
             while i < args.len() {
                 if i > 0 { s.push(", ") }
-                s.push(scalar_label_rec(expr, args[i]))
+                s.push(scalar_label_rec(expr, args[i], params)?)
                 i += 1
             }
             s.push(")")
@@ -5133,7 +5179,7 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
         },
         .Cast { child, kind } => {
             let s = "CAST("
-            s.push(scalar_label_rec(expr, child))
+            s.push(scalar_label_rec(expr, child, params)?)
             s.push(" AS ")
             match kind {
                 .Int => s.push("INTEGER"),
@@ -5147,19 +5193,19 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
         .Case { operand, whens, else_child } => {
             let s = "CASE"
             match operand {
-                .Some(o) => { s.push(" "); s.push(scalar_label_rec(expr, o)) },
+                .Some(o) => { s.push(" "); s.push(scalar_label_rec(expr, o, params)?) },
                 .None => {},
             }
             let i: u64 = 0
             while i < whens.len() {
                 s.push(" WHEN ")
-                s.push(scalar_label_rec(expr, whens[i].cond))
+                s.push(scalar_label_rec(expr, whens[i].cond, params)?)
                 s.push(" THEN ")
-                s.push(scalar_label_rec(expr, whens[i].then))
+                s.push(scalar_label_rec(expr, whens[i].then, params)?)
                 i += 1
             }
             match else_child {
-                .Some(e) => { s.push(" ELSE "); s.push(scalar_label_rec(expr, e)) },
+                .Some(e) => { s.push(" ELSE "); s.push(scalar_label_rec(expr, e, params)?) },
                 .None => {},
             }
             s.push(" END")
@@ -5167,7 +5213,7 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
         },
         .Cmp { op, left, right } => {
             let s = "("
-            s.push(scalar_label_rec(expr, left))
+            s.push(scalar_label_rec(expr, left, params)?)
             match op {
                 .Eq => s.push(" = "),
                 .Ne => s.push(" != "),
@@ -5176,45 +5222,45 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
                 .Gt => s.push(" > "),
                 .Ge => s.push(" >= "),
             }
-            s.push(scalar_label_rec(expr, right))
+            s.push(scalar_label_rec(expr, right, params)?)
             s.push(")")
             s
         },
         .And { left, right } => {
             let s = "("
-            s.push(scalar_label_rec(expr, left))
+            s.push(scalar_label_rec(expr, left, params)?)
             s.push(" AND ")
-            s.push(scalar_label_rec(expr, right))
+            s.push(scalar_label_rec(expr, right, params)?)
             s.push(")")
             s
         },
         .Or { left, right } => {
             let s = "("
-            s.push(scalar_label_rec(expr, left))
+            s.push(scalar_label_rec(expr, left, params)?)
             s.push(" OR ")
-            s.push(scalar_label_rec(expr, right))
+            s.push(scalar_label_rec(expr, right, params)?)
             s.push(")")
             s
         },
         .Not { child } => {
             let s = "NOT "
-            s.push(scalar_label_rec(expr, child))
+            s.push(scalar_label_rec(expr, child, params)?)
             s
         },
         .IsNull { child, not } => {
             let s = ""
-            s.push(scalar_label_rec(expr, child))
+            s.push(scalar_label_rec(expr, child, params)?)
             if not { s.push(" IS NOT NULL") } else { s.push(" IS NULL") }
             s
         },
         .InList { child, values, not } => {
             let s = "("
-            s.push(scalar_label_rec(expr, child))
+            s.push(scalar_label_rec(expr, child, params)?)
             if not { s.push(" NOT IN (") } else { s.push(" IN (") }
             let i: u64 = 0
             while i < values.len() {
                 if i > 0 { s.push(", ") }
-                s.push(Value.render(values[i]))
+                s.push(Value.render(resolve_value(values[i], params)?))
                 i += 1
             }
             s.push("))")
@@ -5222,26 +5268,26 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
         },
         .Between { child, low, high, not } => {
             let s = "("
-            s.push(scalar_label_rec(expr, child))
+            s.push(scalar_label_rec(expr, child, params)?)
             if not { s.push(" NOT BETWEEN ") } else { s.push(" BETWEEN ") }
-            s.push(scalar_label_rec(expr, low))
+            s.push(scalar_label_rec(expr, low, params)?)
             s.push(" AND ")
-            s.push(scalar_label_rec(expr, high))
+            s.push(scalar_label_rec(expr, high, params)?)
             s.push(")")
             s
         },
         .Like { child, pattern, not } => {
             let s = "("
-            s.push(scalar_label_rec(expr, child))
+            s.push(scalar_label_rec(expr, child, params)?)
             if not { s.push(" NOT LIKE ") } else { s.push(" LIKE ") }
-            s.push(Value.render(pattern))
+            s.push(Value.render(resolve_value(pattern, params)?))
             s.push(")")
             s
         },
         .Subquery { sub: _ } => "(subquery)",
         .InSub { child, sub: _, not } => {
             let s = "("
-            s.push(scalar_label_rec(expr, child))
+            s.push(scalar_label_rec(expr, child, params)?)
             if not { s.push(" NOT IN (subquery))") } else { s.push(" IN (subquery))") }
             s
         },
@@ -5249,17 +5295,14 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64) -> str {
     }
 }
 
-priv fn scalar_label(expr: ScalarExpr) -> str {
-    scalar_label_rec(expr, expr.root)
+priv fn scalar_label(expr: ScalarExpr, params: Vec<Value>) -> str fails { Error } {
+    scalar_label_rec(expr, expr.root, params)?
 }
 
-priv fn scalar_const_literal(expr: ScalarExpr) -> Option<Value> {
+priv fn scalar_const_literal(expr: ScalarExpr, params: Vec<Value>) -> Option<Value> fails { Error } {
     if expr.nodes.len() != 1 || expr.root != 0 { return .None }
     match expr.nodes[0] {
-        .Literal { value } => match value {
-            .Param(_) => .None,
-            _ => .Some(value.clone()),
-        },
+        .Literal { value } => .Some(resolve_value(value, params)?),
         _ => .None,
     }
 }
@@ -5325,9 +5368,9 @@ priv fn option_u64_equal(a: Option<u64>, b: Option<u64>) -> bool {
     }
 }
 
-priv fn scalar_sub_equal(scope: ColumnScope, a: ScalarExpr, ai: u64, b: ScalarExpr, bi: u64) -> bool {
+priv fn scalar_sub_equal(scope: ColumnScope, a: ScalarExpr, ai: u64, b: ScalarExpr, bi: u64, params: Vec<Value>) -> bool fails { Error } {
     match (a.nodes[ai], b.nodes[bi]) {
-        (.Literal { value: va }, .Literal { value: vb }) => values_equal(va, vb),
+        (.Literal { value: va }, .Literal { value: vb }) => values_equal(resolve_value(va, params)?, resolve_value(vb, params)?),
         (.Column { name: na }, .Column { name: nb }) => {
             match (scope_col_opt(scope, na), scope_col_opt(scope, nb)) {
                 (.Some(ia), .Some(ib)) => ia == ib,
@@ -5336,68 +5379,68 @@ priv fn scalar_sub_equal(scope: ColumnScope, a: ScalarExpr, ai: u64, b: ScalarEx
             }
         },
         (.Agg { call: ca }, .Agg { call: cb }) => agg_calls_equal(ca, cb),
-        (.Neg { child: ca }, .Neg { child: cb }) => scalar_sub_equal(scope, a, ca, b, cb),
+        (.Neg { child: ca }, .Neg { child: cb }) => scalar_sub_equal(scope, a, ca, b, cb, params)?,
         (.Binary { op: oa, left: la, right: ra }, .Binary { op: ob, left: lb, right: rb }) =>
-            oa == ob && scalar_sub_equal(scope, a, la, b, lb) && scalar_sub_equal(scope, a, ra, b, rb),
+            oa == ob && scalar_sub_equal(scope, a, la, b, lb, params)? && scalar_sub_equal(scope, a, ra, b, rb, params)?,
         (.Func { name: na, args: aa }, .Func { name: nb, args: ab }) => {
             if !ci_eq(na, nb) || aa.len() != ab.len() { return false }
             let i: u64 = 0
             while i < aa.len() {
-                if !scalar_sub_equal(scope, a, aa[i], b, ab[i]) { return false }
+                if !scalar_sub_equal(scope, a, aa[i], b, ab[i], params)? { return false }
                 i += 1
             }
             true
         },
         (.Cast { child: ca, kind: ka }, .Cast { child: cb, kind: kb }) =>
-            ka == kb && scalar_sub_equal(scope, a, ca, b, cb),
+            ka == kb && scalar_sub_equal(scope, a, ca, b, cb, params)?,
         (.Case { operand: oa, whens: wa, else_child: ea }, .Case { operand: ob, whens: wb, else_child: eb }) => {
             if !option_u64_equal(oa, ob) || !option_u64_equal(ea, eb) || wa.len() != wb.len() { return false }
             match (oa, ob) {
-                (.Some(ca), .Some(cb)) => { if !scalar_sub_equal(scope, a, ca, b, cb) { return false } },
+                (.Some(ca), .Some(cb)) => { if !scalar_sub_equal(scope, a, ca, b, cb, params)? { return false } },
                 _ => {},
             }
             match (ea, eb) {
-                (.Some(ca), .Some(cb)) => { if !scalar_sub_equal(scope, a, ca, b, cb) { return false } },
+                (.Some(ca), .Some(cb)) => { if !scalar_sub_equal(scope, a, ca, b, cb, params)? { return false } },
                 _ => {},
             }
             let i: u64 = 0
             while i < wa.len() {
-                if !scalar_sub_equal(scope, a, wa[i].cond, b, wb[i].cond) { return false }
-                if !scalar_sub_equal(scope, a, wa[i].then, b, wb[i].then) { return false }
+                if !scalar_sub_equal(scope, a, wa[i].cond, b, wb[i].cond, params)? { return false }
+                if !scalar_sub_equal(scope, a, wa[i].then, b, wb[i].then, params)? { return false }
                 i += 1
             }
             true
         },
         (.Cmp { op: oa, left: la, right: ra }, .Cmp { op: ob, left: lb, right: rb }) =>
-            oa == ob && scalar_sub_equal(scope, a, la, b, lb) && scalar_sub_equal(scope, a, ra, b, rb),
+            oa == ob && scalar_sub_equal(scope, a, la, b, lb, params)? && scalar_sub_equal(scope, a, ra, b, rb, params)?,
         (.And { left: la, right: ra }, .And { left: lb, right: rb }) =>
-            scalar_sub_equal(scope, a, la, b, lb) && scalar_sub_equal(scope, a, ra, b, rb),
+            scalar_sub_equal(scope, a, la, b, lb, params)? && scalar_sub_equal(scope, a, ra, b, rb, params)?,
         (.Or { left: la, right: ra }, .Or { left: lb, right: rb }) =>
-            scalar_sub_equal(scope, a, la, b, lb) && scalar_sub_equal(scope, a, ra, b, rb),
-        (.Not { child: ca }, .Not { child: cb }) => scalar_sub_equal(scope, a, ca, b, cb),
+            scalar_sub_equal(scope, a, la, b, lb, params)? && scalar_sub_equal(scope, a, ra, b, rb, params)?,
+        (.Not { child: ca }, .Not { child: cb }) => scalar_sub_equal(scope, a, ca, b, cb, params)?,
         (.IsNull { child: ca, not: na }, .IsNull { child: cb, not: nb }) =>
-            na == nb && scalar_sub_equal(scope, a, ca, b, cb),
+            na == nb && scalar_sub_equal(scope, a, ca, b, cb, params)?,
         (.InList { child: ca, values: va, not: na }, .InList { child: cb, values: vb, not: nb }) => {
-            if na != nb || va.len() != vb.len() || !scalar_sub_equal(scope, a, ca, b, cb) { return false }
+            if na != nb || va.len() != vb.len() || !scalar_sub_equal(scope, a, ca, b, cb, params)? { return false }
             let i: u64 = 0
             while i < va.len() {
-                if !values_equal(va[i], vb[i]) { return false }
+                if !values_equal(resolve_value(va[i], params)?, resolve_value(vb[i], params)?) { return false }
                 i += 1
             }
             true
         },
         (.Between { child: ca, low: la, high: ha, not: na }, .Between { child: cb, low: lb, high: hb, not: nb }) =>
-            na == nb && scalar_sub_equal(scope, a, ca, b, cb) && scalar_sub_equal(scope, a, la, b, lb) && scalar_sub_equal(scope, a, ha, b, hb),
+            na == nb && scalar_sub_equal(scope, a, ca, b, cb, params)? && scalar_sub_equal(scope, a, la, b, lb, params)? && scalar_sub_equal(scope, a, ha, b, hb, params)?,
         (.Like { child: ca, pattern: pa, not: na }, .Like { child: cb, pattern: pb, not: nb }) =>
-            na == nb && scalar_sub_equal(scope, a, ca, b, cb) && values_equal(pa, pb),
+            na == nb && scalar_sub_equal(scope, a, ca, b, cb, params)? && values_equal(resolve_value(pa, params)?, resolve_value(pb, params)?),
         _ => false,
     }
 }
 
-priv fn validate_grouped_scalar(scope: ColumnScope, expr: ScalarExpr, id: u64, group_by: Vec<ScalarExpr>, group_idx: Vec<u64>) -> () fails { Error } {
+priv fn validate_grouped_scalar(scope: ColumnScope, expr: ScalarExpr, id: u64, group_by: Vec<ScalarExpr>, group_idx: Vec<u64>, params: Vec<Value>) -> () fails { Error } {
     let gi: u64 = 0
     while gi < group_by.len() {
-        if scalar_sub_equal(scope, expr, id, group_by[gi], group_by[gi].root) { return }
+        if scalar_sub_equal(scope, expr, id, group_by[gi], group_by[gi].root, params)? { return }
         gi += 1
     }
     match expr.nodes[id] {
@@ -5409,48 +5452,48 @@ priv fn validate_grouped_scalar(scope: ColumnScope, expr: ScalarExpr, id: u64, g
                 fail Error.Sql { msg: "column ${scope.cols[ci].name} must appear in GROUP BY or be used in an aggregate" }
             }
         },
-        .Neg { child } => validate_grouped_scalar(scope, expr, child, group_by, group_idx)?,
+        .Neg { child } => validate_grouped_scalar(scope, expr, child, group_by, group_idx, params)?,
         .Binary { op: _, left, right } => {
-            validate_grouped_scalar(scope, expr, left, group_by, group_idx)?
-            validate_grouped_scalar(scope, expr, right, group_by, group_idx)?
+            validate_grouped_scalar(scope, expr, left, group_by, group_idx, params)?
+            validate_grouped_scalar(scope, expr, right, group_by, group_idx, params)?
         },
         .Func { name: _, args } => {
             let i: u64 = 0
             while i < args.len() {
-                validate_grouped_scalar(scope, expr, args[i], group_by, group_idx)?
+                validate_grouped_scalar(scope, expr, args[i], group_by, group_idx, params)?
                 i += 1
             }
         },
-        .Cast { child, kind: _ } => validate_grouped_scalar(scope, expr, child, group_by, group_idx)?,
+        .Cast { child, kind: _ } => validate_grouped_scalar(scope, expr, child, group_by, group_idx, params)?,
         .Case { operand, whens, else_child } => {
             match operand {
-                .Some(c) => validate_grouped_scalar(scope, expr, c, group_by, group_idx)?,
+                .Some(c) => validate_grouped_scalar(scope, expr, c, group_by, group_idx, params)?,
                 .None => {},
             }
             let i: u64 = 0
             while i < whens.len() {
-                validate_grouped_scalar(scope, expr, whens[i].cond, group_by, group_idx)?
-                validate_grouped_scalar(scope, expr, whens[i].then, group_by, group_idx)?
+                validate_grouped_scalar(scope, expr, whens[i].cond, group_by, group_idx, params)?
+                validate_grouped_scalar(scope, expr, whens[i].then, group_by, group_idx, params)?
                 i += 1
             }
             match else_child {
-                .Some(c) => validate_grouped_scalar(scope, expr, c, group_by, group_idx)?,
+                .Some(c) => validate_grouped_scalar(scope, expr, c, group_by, group_idx, params)?,
                 .None => {},
             }
         },
         .Cmp { op: _, left, right } | .And { left, right } | .Or { left, right } => {
-            validate_grouped_scalar(scope, expr, left, group_by, group_idx)?
-            validate_grouped_scalar(scope, expr, right, group_by, group_idx)?
+            validate_grouped_scalar(scope, expr, left, group_by, group_idx, params)?
+            validate_grouped_scalar(scope, expr, right, group_by, group_idx, params)?
         },
         .Not { child } | .IsNull { child, not: _ } | .InList { child, values: _, not: _ } | .Like { child, pattern: _, not: _ } =>
-            validate_grouped_scalar(scope, expr, child, group_by, group_idx)?,
+            validate_grouped_scalar(scope, expr, child, group_by, group_idx, params)?,
         .Between { child, low, high, not: _ } => {
-            validate_grouped_scalar(scope, expr, child, group_by, group_idx)?
-            validate_grouped_scalar(scope, expr, low, group_by, group_idx)?
-            validate_grouped_scalar(scope, expr, high, group_by, group_idx)?
+            validate_grouped_scalar(scope, expr, child, group_by, group_idx, params)?
+            validate_grouped_scalar(scope, expr, low, group_by, group_idx, params)?
+            validate_grouped_scalar(scope, expr, high, group_by, group_idx, params)?
         },
         .Subquery { sub: _ } | .Exists { sub: _ } => {},
-        .InSub { child, sub: _, not: _ } => validate_grouped_scalar(scope, expr, child, group_by, group_idx)?,
+        .InSub { child, sub: _, not: _ } => validate_grouped_scalar(scope, expr, child, group_by, group_idx, params)?,
     }
 }
 
@@ -5477,22 +5520,22 @@ priv fn scalar_as_text(v: Value) -> str {
     Value.render(v)
 }
 
-priv fn eval_scalar(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, id: u64) -> Value fails { Error } {
+priv fn eval_scalar(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, id: u64, params: Vec<Value>) -> Value fails { Error } {
     let no_matched: Vec<Vec<Value>> = []
     let no_group: Vec<u64> = []
     let no_subs: Vec<SubEval> = []
-    eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, no_subs, id)?
+    eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, no_subs, id, params)?
 }
 
-priv fn eval_scalar_plain(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, subs: Vec<SubEval>) -> Value fails { Error } {
+priv fn eval_scalar_plain(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, subs: Vec<SubEval>, params: Vec<Value>) -> Value fails { Error } {
     let no_matched: Vec<Vec<Value>> = []
     let no_group: Vec<u64> = []
-    eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, subs, expr.root)?
+    eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, subs, expr.root, params)?
 }
 
-priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, id: u64) -> Value fails { Error } {
+priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Value fails { Error } {
     match expr.nodes[id] {
-        .Literal { value } => value.clone(),
+        .Literal { value } => resolve_value(value, params)?,
         .Column { name } => {
             let parts = name.split(".")
             if parts.len() == 1 {
@@ -5514,7 +5557,7 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?
         },
         .Neg { child } => {
-            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
+            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child, params)?
             match v {
                 .Null => Value.Null,
                 .Int(n) => Value.Int(0i64.wrapping_sub(n)),
@@ -5523,8 +5566,8 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             }
         },
         .Binary { op, left, right } => {
-            let a = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left)?
-            let b = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right)?
+            let a = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left, params)?
+            let b = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right, params)?
             match op {
                 .Concat => {
                     if value_is_null(a) || value_is_null(b) { Value.Null }
@@ -5582,9 +5625,9 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
                 },
             }
         },
-        .Func { name, args } => eval_scalar_func(scope, expr, row, matched, grp, allow_agg, subs, name, args)?,
+        .Func { name, args } => eval_scalar_func(scope, expr, row, matched, grp, allow_agg, subs, name, args, params)?,
         .Cast { child, kind } => {
-            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
+            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child, params)?
             scalar_cast(v, kind)
         },
         .Case { operand, whens, else_child } => {
@@ -5592,12 +5635,12 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             let chosen: Option<Value> = .None
             match operand {
                 .Some(opid) => {
-                    let opval = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, opid)?
+                    let opval = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, opid, params)?
                     while wi < whens.len() {
                         let cw = whens[wi]
-                        let whenv = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.cond)?
+                        let whenv = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.cond, params)?
                         if pred_tri(opval, .Eq, whenv) is .T {
-                            chosen = .Some(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.then)?)
+                            chosen = .Some(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.then, params)?)
                             break
                         }
                         wi += 1
@@ -5606,9 +5649,9 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
                 .None => {
                     while wi < whens.len() {
                         let cw = whens[wi]
-                        let cond = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.cond)?
+                        let cond = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.cond, params)?
                         if scalar_truth(cond) is .T {
-                            chosen = .Some(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.then)?)
+                            chosen = .Some(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, cw.then, params)?)
                             break
                         }
                         wi += 1
@@ -5618,32 +5661,32 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             match chosen {
                 .Some(v) => v,
                 .None => match else_child {
-                    .Some(e) => eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, e)?,
+                    .Some(e) => eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, e, params)?,
                     .None => Value.Null,
                 },
             }
         },
         .Cmp { op, left, right } => {
-            let a = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left)?
-            let b = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right)?
+            let a = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left, params)?
+            let b = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right, params)?
             tri_to_value(pred_tri(a, op, b))
         },
         .And { left, right } => {
-            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left)?)
-            let b = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right)?)
+            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left, params)?)
+            let b = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right, params)?)
             tri_to_value(tri_and(a, b))
         },
         .Or { left, right } => {
-            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left)?)
-            let b = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right)?)
+            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, left, params)?)
+            let b = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, right, params)?)
             tri_to_value(tri_or(a, b))
         },
         .Not { child } => {
-            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?)
+            let a = scalar_truth(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child, params)?)
             tri_to_value(tri_not(a))
         },
         .IsNull { child, not } => {
-            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
+            let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child, params)?
             let is = value_is_null(v)
             if not {
                 Value.Int(if is { 0 } else { 1 })
@@ -5652,19 +5695,19 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             }
         },
         .InList { child, values, not } => {
-            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
-            tri_to_value(eval_in(cell, values, not))
+            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child, params)?
+            tri_to_value(eval_in(cell, resolve_values(values, params)?, not))
         },
         .Between { child, low, high, not } => {
-            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
-            let lo = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, low)?
-            let hi = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, high)?
+            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child, params)?
+            let lo = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, low, params)?
+            let hi = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, high, params)?
             let t = tri_and(pred_tri(cell, .Ge, lo), pred_tri(cell, .Le, hi))
             tri_to_value(if not { tri_not(t) } else { t })
         },
         .Like { child, pattern, not } => {
-            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
-            tri_to_value(eval_like(cell, pattern, not))
+            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child, params)?
+            tri_to_value(eval_like(cell, resolve_like_pattern(pattern, params)?, not))
         },
         .Subquery { sub: _ } => {
             match subs[id] {
@@ -5673,9 +5716,9 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
             }
         },
         .InSub { child, sub: _, not } => {
-            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child)?
+            let cell = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child, params)?
             match subs[id] {
-                .Values { values } => tri_to_value(eval_in(cell, values, not)),
+                .Values { values } => tri_to_value(eval_in(cell, resolve_values(values, params)?, not)),
                 _ => Value.Null,
             }
         },
@@ -5729,11 +5772,11 @@ priv fn scalar_cast(v: Value, kind: ColKind) -> Value {
     }
 }
 
-priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, name: str, args: Vec<u64>) -> Value fails { Error } {
+priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, name: str, args: Vec<u64>, params: Vec<Value>) -> Value fails { Error } {
     let vals: Vec<Value> = []
     let i: u64 = 0
     while i < args.len() {
-        vals.push(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, args[i])?)
+        vals.push(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, args[i], params)?)
         i += 1
     }
     if ci_eq(name, "lower") || ci_eq(name, "upper") || ci_eq(name, "trim") || ci_eq(name, "ltrim") || ci_eq(name, "rtrim") ||
@@ -5958,7 +6001,7 @@ priv fn validate_nonagg_order(scope: ColumnScope, projections: Vec<ProjItem>, ou
     }
 }
 
-priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, out_names: Vec<str>, key: OrderKey, row: Vec<Value>, proj_subs: Vec<Vec<SubEval>>, key_subs: Vec<SubEval>) -> Value fails { Error } {
+priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, out_names: Vec<str>, key: OrderKey, row: Vec<Value>, proj_subs: Vec<Vec<SubEval>>, key_subs: Vec<SubEval>, params: Vec<Value>) -> Value fails { Error } {
     match key {
         .Column { name } => {
             match scope_col_opt(scope, name) {
@@ -5972,7 +6015,7 @@ priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, o
                             match projections[k] {
                                 .Col { idx } => { val = row[idx].clone(); found = true; break },
                                 .Merge { left, right } => { val = coalesced_value(row, left, right); found = true; break },
-                                .Expr { expr } => { val = eval_scalar_plain(scope, expr, row, proj_subs[k])?; found = true; break },
+                                .Expr { expr } => { val = eval_scalar_plain(scope, expr, row, proj_subs[k], params)?; found = true; break },
                                 .Agg { call: _, ci: _ } => {},
                             }
                         }
@@ -5983,12 +6026,12 @@ priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, o
                 },
             }
         },
-        .Expr { expr } => eval_scalar_plain(scope, expr, row, key_subs)?,
+        .Expr { expr } => eval_scalar_plain(scope, expr, row, key_subs, params)?,
         .Aggregate { call: _ } => fail Error.Sql { msg: "aggregate in ORDER BY requires GROUP BY or aggregate query" },
     }
 }
 
-priv fn validate_agg_order(scope: ColumnScope, out_names: Vec<str>, group_by: Vec<ScalarExpr>, group_idx: Vec<u64>, key: OrderKey) -> () fails { Error } {
+priv fn validate_agg_order(scope: ColumnScope, out_names: Vec<str>, group_by: Vec<ScalarExpr>, group_idx: Vec<u64>, key: OrderKey, params: Vec<Value>) -> () fails { Error } {
     match key {
         .Column { name } => {
             let in_out = false
@@ -6010,12 +6053,12 @@ priv fn validate_agg_order(scope: ColumnScope, out_names: Vec<str>, group_by: Ve
         .Aggregate { call } => validate_agg_call_scope(scope, call)?,
         .Expr { expr } => {
             validate_scalar_scope(scope, expr)?
-            validate_grouped_scalar(scope, expr, expr.root, group_by, group_idx)?
+            validate_grouped_scalar(scope, expr, expr.root, group_by, group_idx, params)?
         },
     }
 }
 
-priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: Vec<u64>, projections: Vec<ProjItem>, out_names: Vec<str>, out_row: Vec<Value>, key: OrderKey, expr_subs: Vec<SubEval>) -> Value fails { Error } {
+priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: Vec<u64>, projections: Vec<ProjItem>, out_names: Vec<str>, out_row: Vec<Value>, key: OrderKey, expr_subs: Vec<SubEval>, params: Vec<Value>) -> Value fails { Error } {
     match key {
         .Column { name } => {
             let alias_found = false
@@ -6065,7 +6108,7 @@ priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: V
         .Expr { expr } => {
             if grp.len() == 0 && scalar_has_column(expr) { return Value.Null }
             let rep: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
-            eval_scalar_ctx(scope, expr, rep, matched, grp, true, expr_subs, expr.root)?
+            eval_scalar_ctx(scope, expr, rep, matched, grp, true, expr_subs, expr.root, params)?
         },
     }
 }
@@ -6108,22 +6151,20 @@ priv fn find_out_col(out_names: Vec<str>, name: str) -> Option<u64> {
     .None
 }
 
-priv fn run_compound_arm(e: view Engine, mut tx: WriteTx, catalog: Catalog, move arm: Stmt) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    match move arm {
+priv fn run_compound_arm(e: view Engine, mut tx: WriteTx, catalog: Catalog, arm: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    match arm {
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } =>
-            exec_select(e, mut tx, table, joins, move cols, distinct, cond, group_by, having, order_by, limit, offset, catalog)?,
+            exec_select(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, params)?,
         .SetOp { op, all, left, right, order_by, limit, offset } =>
-            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset)?,
+            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params)?,
         _ => fail Error.Sql { msg: "compound SELECT arms must be SELECT" },
     }
 }
 
-priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp, all: bool, left: Vec<Stmt>, right: Vec<Stmt>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp, all: bool, left: Vec<Stmt>, right: Vec<Stmt>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if left.len() == 0 || right.len() == 0 { fail Error.Sql { msg: "empty compound SELECT arm" } }
-    let larm = left[0].clone()
-    let rarm = right[0].clone()
-    let lres = run_compound_arm(e, mut tx, catalog, move larm)?
-    let rres = run_compound_arm(e, mut tx, catalog, move rarm)?
+    let lres = run_compound_arm(e, mut tx, catalog, left[0], params)?
+    let rres = run_compound_arm(e, mut tx, catalog, right[0], params)?
     let lcols: Vec<str> = []
     let lrows: Vec<Vec<Value>> = []
     match lres {
@@ -6206,7 +6247,7 @@ priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp,
         },
     }
     if order_by.len() == 0 {
-        let sliced = apply_limit(move final_rows, limit, offset)?
+        let sliced = apply_limit(move final_rows, limit, offset, params)?
         return .Rows { columns: out_names, rows: sliced }
     }
     // Build a one-source result scope for ordering expressions.
@@ -6236,7 +6277,7 @@ priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp,
             },
             .Expr { expr } => {
                 let ordinal: Option<i64> = .None
-                match scalar_const_literal(expr) {
+                match scalar_const_literal(expr, params)? {
                     .Some(v) => match v {
                         .Int(n) => ordinal = .Some(n),
                         _ => {},
@@ -6277,7 +6318,7 @@ priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp,
                 },
                 .Expr { expr } => {
                     let ordinal: Option<i64> = .None
-                    match scalar_const_literal(expr) {
+                    match scalar_const_literal(expr, params)? {
                         .Some(v) => match v {
                             .Int(n) => ordinal = .Some(n),
                             _ => {},
@@ -6287,8 +6328,8 @@ priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp,
                     match ordinal {
                         .Some(n) => keys.push(row[(n - 1).to_u64()].clone()),
                         .None => {
-                            let subs = prepare_scalar_subs(e, mut tx, catalog, expr, rscope, row)?
-                            keys.push(eval_scalar_plain(rscope, expr, row, subs)?)
+                            let subs = prepare_scalar_subs(e, mut tx, catalog, expr, rscope, row, params)?
+                            keys.push(eval_scalar_plain(rscope, expr, row, subs, params)?)
                         },
                     }
                 },
@@ -6303,7 +6344,7 @@ priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp,
     });
     let ordered: Vec<Vec<Value>> = []
     for sr in move sort_rows { ordered.push(sr.row) }
-    let sliced = apply_limit(move ordered, limit, offset)?
+    let sliced = apply_limit(move ordered, limit, offset, params)?
     .Rows { columns: out_names, rows: sliced }
 }
 
@@ -6470,11 +6511,11 @@ priv fn explain_range_op(rk: KeyRange) -> str {
     if rk.has_lo && rk.has_hi && rk.lo == rk.hi { "=?" } else if rk.has_lo && rk.has_hi { " range" } else if rk.has_lo { ">=?" } else { "<=?" }
 }
 
-priv fn explain_base_access(catalog: Catalog, ti: u64, label: str, scope: ColumnScope, cond: Where) -> str {
+priv fn explain_base_access(catalog: Catalog, ti: u64, label: str, scope: ColumnScope, cond: Where, params: Vec<Value>) -> str fails { Error } {
     let cols = catalog.tables[ti].cols
     let bs = scope.sources[0].start
     let base_ncols = cols.len()
-    let preds_all = conjunct_preds(cond)
+    let preds_all = conjunct_preds(cond, params)?
     let got: Result<Vec<u64>, Error> = try {
         .Ok(resolve_pred_cols_scope(scope, preds_all)?)
     } catch { err => .Err(err) }
@@ -6526,7 +6567,7 @@ priv fn explain_base_access(catalog: Catalog, ti: u64, label: str, scope: Column
     "SCAN ${label}"
 }
 
-priv fn explain_select_details(catalog: Catalog, table: TableRef, joins: Vec<JoinClause>, cond: Where, group_by: Vec<ScalarExpr>, order_by: Vec<OrderTerm>, distinct: bool) -> Vec<str> fails { Error } {
+priv fn explain_select_details(catalog: Catalog, table: TableRef, joins: Vec<JoinClause>, cond: Where, group_by: Vec<ScalarExpr>, order_by: Vec<OrderTerm>, distinct: bool, params: Vec<Value>) -> Vec<str> fails { Error } {
     let details: Vec<str> = []
     let base_label: str = if table.alias.len() > 0 { table.alias.clone() } else { table.name.clone() }
     let base_ti_opt = explain_table_ti(catalog, table)
@@ -6543,7 +6584,7 @@ priv fn explain_select_details(catalog: Catalog, table: TableRef, joins: Vec<Joi
         },
         .Some(scope) => {
             let base_ti = match base_ti_opt { .Some(t) => t, .None => fail Error.Sql { msg: "no such table: ${table.name}" } }
-            details.push(explain_base_access(catalog, base_ti, base_label, scope, cond))
+            details.push(explain_base_access(catalog, base_ti, base_label, scope, cond, params)?)
             let ji: u64 = 0
             while ji < joins.len() {
                 let jt = match explain_table_ti(catalog, joins[ji].table) { .Some(t) => t, .None => fail Error.Corrupt }
@@ -6568,7 +6609,7 @@ priv fn explain_select_details(catalog: Catalog, table: TableRef, joins: Vec<Joi
                 ji += 1
             }
             if order_by.len() > 0 {
-                match order_index_plan_for(scope, base_ti, catalog, cond, order_by) {
+                match order_index_plan_for(scope, base_ti, catalog, cond, order_by, params)? {
                     .Some(plan) => details.push("USE INDEX ${plan.idx_name} FOR ORDER BY"),
                     .None => details.push("USE TEMP B-TREE FOR ORDER BY"),
                 }
@@ -6580,10 +6621,10 @@ priv fn explain_select_details(catalog: Catalog, table: TableRef, joins: Vec<Joi
     details
 }
 
-priv fn explain_stmt_details(catalog: Catalog, move stmt: Stmt) -> Vec<str> fails { Error } {
-    match move stmt {
+priv fn explain_stmt_details(catalog: Catalog, stmt: Stmt, params: Vec<Value>) -> Vec<str> fails { Error } {
+    match stmt {
         .Select { table, joins, cols: _, distinct, cond, group_by, having: _, order_by, limit: _, offset: _ } => {
-            explain_select_details(catalog, table, joins, cond, group_by, order_by, distinct)?
+            explain_select_details(catalog, table, joins, cond, group_by, order_by, distinct, params)?
         },
         .SetOp { op, all, left, right, order_by, limit: _, offset: _ } => {
             let details: Vec<str> = []
@@ -6596,15 +6637,13 @@ priv fn explain_stmt_details(catalog: Catalog, move stmt: Stmt) -> Vec<str> fail
             details.push("COMPOUND ${opname}${all_txt}")
             let li: u64 = 0
             while li < left.len() {
-                let sub = left[li].clone()
-                let sd = explain_stmt_details(catalog, move sub)?
+                let sd = explain_stmt_details(catalog, left[li], params)?
                 for d in move sd { details.push(d) }
                 li += 1
             }
             let ri: u64 = 0
             while ri < right.len() {
-                let sub = right[ri].clone()
-                let sd = explain_stmt_details(catalog, move sub)?
+                let sd = explain_stmt_details(catalog, right[ri], params)?
                 for d in move sd { details.push(d) }
                 ri += 1
             }
@@ -6617,7 +6656,7 @@ priv fn explain_stmt_details(catalog: Catalog, move stmt: Stmt) -> Vec<str> fail
             let tr = TableRef { name: table.clone(), alias: "", subs: [] }
             match explain_scope(catalog, tr, []) {
                 .Some(scope) => match explain_table_ti(catalog, TableRef { name: table.clone(), alias: "", subs: [] }) {
-                    .Some(ti) => details.push(explain_base_access(catalog, ti, table, scope, cond)),
+                    .Some(ti) => details.push(explain_base_access(catalog, ti, table, scope, cond, params)?),
                     .None => details.push("SCAN ${table}"),
                 },
                 .None => details.push("SCAN ${table}"),
@@ -6630,7 +6669,7 @@ priv fn explain_stmt_details(catalog: Catalog, move stmt: Stmt) -> Vec<str> fail
             let tr = TableRef { name: table.clone(), alias: "", subs: [] }
             match explain_scope(catalog, tr, []) {
                 .Some(scope) => match explain_table_ti(catalog, TableRef { name: table.clone(), alias: "", subs: [] }) {
-                    .Some(ti) => details.push(explain_base_access(catalog, ti, table, scope, cond)),
+                    .Some(ti) => details.push(explain_base_access(catalog, ti, table, scope, cond, params)?),
                     .None => details.push("SCAN ${table}"),
                 },
                 .None => details.push("SCAN ${table}"),
@@ -6684,8 +6723,8 @@ priv fn explain_stmt_details(catalog: Catalog, move stmt: Stmt) -> Vec<str> fail
     }
 }
 
-priv fn explain_stmt(catalog: Catalog, move stmt: Stmt) -> ExecResult fails { Error } {
-    let details = explain_stmt_details(catalog, move stmt)?
+priv fn explain_stmt(catalog: Catalog, stmt: Stmt, params: Vec<Value>) -> ExecResult fails { Error } {
+    let details = explain_stmt_details(catalog, stmt, params)?
     let rows: Vec<Vec<Value>> = []
     let i: u64 = 0
     while i < details.len() {
@@ -6700,8 +6739,8 @@ priv fn explain_stmt(catalog: Catalog, move stmt: Stmt) -> ExecResult fails { Er
     .Rows { columns: ["id", "parent", "notused", "detail"], rows }
 }
 
-priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    exec_select_ctx(e, mut tx, table, joins, move sel, distinct, cond, group_by, having, order_by, limit, offset, catalog, false, empty_scope(), [])?
+priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    exec_select_ctx(e, mut tx, table, joins, sel, distinct, cond, group_by, having, order_by, limit, offset, catalog, false, empty_scope(), [], params)?
 }
 
 priv struct OrderByIndexPlan {
@@ -6743,7 +6782,7 @@ priv fn order_terms_match_index(scope: ColumnScope, bs: u64, base_ncols: u64, ci
 
 /// Walks a nested ordered index tree in key order (or reverse) and emits table
 /// rows that pass WHERE, stopping once the LIMIT+OFFSET cap is reached.
-priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64, desc: bool, table_root: u64, outer_row: Vec<Value>, local_start: u64, cond: Where, scope: ColumnScope, col_map: Vec<ResolvedCols>, catalog: Catalog, cap_opt: Option<u64>, mut matched: Vec<Vec<Value>>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64, desc: bool, table_root: u64, outer_row: Vec<Value>, local_start: u64, cond: Where, scope: ColumnScope, col_map: Vec<ResolvedCols>, catalog: Catalog, cap_opt: Option<u64>, mut matched: Vec<Vec<Value>>, params: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match cap_opt {
         .Some(0) => return true,
         _ => {},
@@ -6763,8 +6802,8 @@ priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_lis
                         let cell = std.bytes.Bytes.from_vec(move cell_v)
                         let row = decode_row(cell)?
                         let full_row = prepend_outer(outer_row, row, local_start)
-                        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, full_row)?
-                        if row_matches_where(scope, full_row, cond, col_map, row_subs)? {
+                        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, full_row, params)?
+                        if row_matches_where(scope, full_row, cond, col_map, row_subs, params)? {
                             matched.push(full_row)
                             match cap_opt {
                                 .Some(cap) => if matched.len() >= cap { return true },
@@ -6778,7 +6817,7 @@ priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_lis
             }
         } else {
             let child = index_inner_root(value)?
-            if order_scan_index_tree(e, mut tx, child, ci_list, depth + 1, desc, table_root, outer_row, local_start, cond, scope, col_map, catalog, cap_opt, mut matched)? {
+            if order_scan_index_tree(e, mut tx, child, ci_list, depth + 1, desc, table_root, outer_row, local_start, cond, scope, col_map, catalog, cap_opt, mut matched, params)? {
                 return true
             }
         }
@@ -6787,13 +6826,13 @@ priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_lis
     false
 }
 
-priv fn order_index_plan_for(scope: ColumnScope, base_ti: u64, catalog: Catalog, cond: Where, order_by: Vec<OrderTerm>) -> Option<OrderByIndexPlan> {
+priv fn order_index_plan_for(scope: ColumnScope, base_ti: u64, catalog: Catalog, cond: Where, order_by: Vec<OrderTerm>, params: Vec<Value>) -> Option<OrderByIndexPlan> fails { Error } {
     if order_by.len() == 0 { return .None }
     let cols = catalog.tables[base_ti].cols
     let base_ncols = cols.len()
     let bs = scope.sources[0].start
     if scope.joined { return .None }
-    let preds_all = conjunct_preds(cond)
+    let preds_all = conjunct_preds(cond, params)?
     let got: Result<Vec<u64>, Error> = try {
         .Ok(resolve_pred_cols_scope(scope, preds_all)?)
     } catch { err => .Err(err) }
@@ -6884,8 +6923,8 @@ priv fn order_index_plan_for(scope: ColumnScope, base_ti: u64, catalog: Catalog,
     .None
 }
 
-priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, move sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let built = build_scope(e, mut tx, catalog, table, joins)?
+priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let built = build_scope(e, mut tx, catalog, table, joins, params)?
     let ScopeBuild { scope: local_scope, base_data, join_data } = built
     let scope = if has_outer {
         scope_with_outer(local_scope, outer_scope)
@@ -6896,7 +6935,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
     let all_cols: Vec<Column> = scope.cols.clone()
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let star_select = false
-    let raw_items: Vec<SelectItem> = match move sel {
+    let raw_items: Vec<SelectItem> = match sel {
         .All => {
             star_select = true
             []
@@ -6981,7 +7020,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             i += 1
         }
     } else {
-    for item in move raw_items {
+    for item in raw_items {
         match item {
             .Column { name, alias } => {
                 let ci = scope_col_index(scope, name)?
@@ -6989,7 +7028,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                     fail Error.Sql { msg: "column ${all_cols[ci].name} must appear in GROUP BY or be used in an aggregate" }
                 }
                 let oname: str = match alias {
-                    .Some(a) => a,
+                    .Some(a) => a.clone(),
                     .None => base_col_name(name),
                 }
                 out_names.push(oname)
@@ -7026,23 +7065,23 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                     }
                 }
                 let oname: str = match alias {
-                    .Some(a) => a,
+                    .Some(a) => a.clone(),
                     .None => agg_call_label(call),
                 }
                 out_names.push(oname)
-                projections.push(ProjItem.Agg { call, ci })
+                projections.push(ProjItem.Agg { call: call.clone(), ci })
             },
             .Expr { expr, alias } => {
                 validate_scalar_scope(scope, expr)?
                 if aggregate_query {
-                    validate_grouped_scalar(scope, expr, expr.root, group_by, group_idx)?
+                    validate_grouped_scalar(scope, expr, expr.root, group_by, group_idx, params)?
                 }
                 let oname: str = match alias {
-                    .Some(a) => a,
-                    .None => scalar_label(expr),
+                    .Some(a) => a.clone(),
+                    .None => scalar_label(expr, params)?,
                 }
                 out_names.push(oname)
-                projections.push(ProjItem.Expr { expr })
+                projections.push(ProjItem.Expr { expr: expr.clone() })
             },
         }
     }
@@ -7083,7 +7122,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             },
             .Scalar { expr } => {
                 validate_scalar_scope(scope, expr)?
-                validate_grouped_scalar(scope, expr, expr.root, group_by, group_idx)?
+                validate_grouped_scalar(scope, expr, expr.root, group_by, group_idx, params)?
             },
             _ => {},
         }
@@ -7107,7 +7146,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
         let plan_opt: Option<OrderByIndexPlan> = if aggregate_query || distinct || has_outer || order_by.len() == 0 {
             .None
         } else {
-            order_index_plan_for(scope, base_ti, catalog, cond, order_by)
+            order_index_plan_for(scope, base_ti, catalog, cond, order_by, params)?
         }
         let plan_used = match plan_opt { .Some(_) => true, .None => false }
         if plan_used {
@@ -7115,10 +7154,10 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             let plan = match plan_opt { .Some(p) => p, .None => fail Error.Corrupt }
             let table_root = catalog.tables[base_ti].root
             let cap_opt: Option<u64> = match limit {
-                .Some(lv) => match resolve_limit(lv)? {
+                .Some(lv) => match resolve_limit(lv, params)? {
                     .Some(l) => {
                         let off: u64 = match offset {
-                            .Some(ov) => match resolve_limit(ov)? { .Some(o) => o, .None => 0 },
+                            .Some(ov) => match resolve_limit(ov, params)? { .Some(o) => o, .None => 0 },
                             .None => 0,
                         }
                         .Some(off + l)
@@ -7145,11 +7184,11 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                 d += 1
             }
             if found_prefix {
-                let stop = order_scan_index_tree(e, mut tx, cur_root, plan.ci_list, plan.prefix_len, plan.desc, table_root, outer_row, local_start, cond, scope, col_map, catalog, cap_opt, mut matched)?
+                let stop = order_scan_index_tree(e, mut tx, cur_root, plan.ci_list, plan.prefix_len, plan.desc, table_root, outer_row, local_start, cond, scope, col_map, catalog, cap_opt, mut matched, params)?
                 let _ = stop
             }
         } else {
-        let preds_all = conjunct_preds(cond)
+        let preds_all = conjunct_preds(cond, params)?
         let pred_idx_all = resolve_pred_cols_scope(scope, preds_all)?
         let preds: Vec<Pred> = []
         let pred_idx: Vec<u64> = []
@@ -7168,8 +7207,8 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             let row = decode_row(cell)?
             if row.len() != base_ncols { fail Error.Corrupt }
             let full_row = prepend_outer(outer_row, row, local_start)
-            let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, full_row)?
-            if row_matches_where(scope, full_row, cond, col_map, row_subs)? {
+            let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, full_row, params)?
+            if row_matches_where(scope, full_row, cond, col_map, row_subs, params)? {
                 matched.push(full_row)
             }
         }
@@ -7188,7 +7227,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                 // Push predicates that reference only the base table into its
                 // scan/index lookup before joining (core single-table planner
                 // already does this; joins previously scanned the full table).
-                let preds_all = conjunct_preds(cond)
+                let preds_all = conjunct_preds(cond, params)?
                 let pred_idx_all = resolve_pred_cols_scope(scope, preds_all)?
                 let preds: Vec<Pred> = []
                 let pred_idx: Vec<u64> = []
@@ -7214,7 +7253,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                     if row.len() != base_ncols { fail Error.Corrupt }
                     let full_row = prepend_outer(outer_row, row, local_start)
                     let keep = if base_cond.root is .Some(_) {
-                        row_matches_where(scope, full_row, base_cond, base_col_map, [])?
+                        row_matches_where(scope, full_row, base_cond, base_col_map, [], params)?
                     } else {
                         true
                     }
@@ -7351,8 +7390,8 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                         let ok = if kind is .Cross {
                             true
                         } else {
-                            let row_subs = prepare_subs(e, mut tx, catalog, join_cond, scope, ext)?
-                            row_matches_where(scope, ext, join_cond, join_col_map, row_subs)?
+                            let row_subs = prepare_subs(e, mut tx, catalog, join_cond, scope, ext, params)?
+                            row_matches_where(scope, ext, join_cond, join_col_map, row_subs, params)?
                         }
                         if ok {
                             any_match = true
@@ -7407,8 +7446,8 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             ji += 1
         }
         for row in move cur_rows {
-            let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row)?
-            if row_matches_where(scope, row, cond, col_map, row_subs)? {
+            let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row, params)?
+            if row_matches_where(scope, row, cond, col_map, row_subs, params)? {
                 matched.push(row)
             }
         }
@@ -7435,11 +7474,11 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             let sort_rows: Vec<SortRow> = []
             for row in move matched {
                 let keys: Vec<Value> = []
-                let proj_subs = prepare_projection_subs(e, mut tx, catalog, projections, scope, row)?
+                let proj_subs = prepare_projection_subs(e, mut tx, catalog, projections, scope, row, params)?
                 let kt: u64 = 0
                 while kt < order_by.len() {
-                    let key_subs = prepare_order_key_subs(e, mut tx, catalog, order_by[kt].key, scope, row)?
-                    keys.push(nonagg_order_key_value(scope, projections, out_names, order_by[kt].key, row, proj_subs, key_subs)?)
+                    let key_subs = prepare_order_key_subs(e, mut tx, catalog, order_by[kt].key, scope, row, params)?
+                    keys.push(nonagg_order_key_value(scope, projections, out_names, order_by[kt].key, row, proj_subs, key_subs, params)?)
                     kt += 1
                 }
                 sort_rows.push(SortRow { keys, row })
@@ -7454,21 +7493,21 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
         let rows: Vec<Vec<Value>> = []
         for row in move sorted_rows {
             let out_row: Vec<Value> = []
-            let proj_subs = prepare_projection_subs(e, mut tx, catalog, projections, scope, row)?
+            let proj_subs = prepare_projection_subs(e, mut tx, catalog, projections, scope, row, params)?
             let j: u64 = 0
             while j < projections.len() {
                 match projections[j] {
                     .Col { idx } => out_row.push(row[idx].clone()),
                     .Merge { left, right } => out_row.push(coalesced_value(row, left, right)),
                     .Agg { call: _, ci: _ } => fail Error.Corrupt,
-                    .Expr { expr } => out_row.push(eval_scalar_plain(scope, expr, row, proj_subs[j])?),
+                    .Expr { expr } => out_row.push(eval_scalar_plain(scope, expr, row, proj_subs[j], params)?),
                 }
                 j += 1
             }
             rows.push(out_row)
         }
         let deduped: Vec<Vec<Value>> = if distinct { dedupe_rows(move rows) } else { rows }
-        let sliced = apply_limit(move deduped, limit, offset)?
+        let sliced = apply_limit(move deduped, limit, offset, params)?
         .Rows { columns: out_names, rows: sliced }
     } else {
         let groups: Vec<Vec<u64>> = []
@@ -7487,8 +7526,8 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                 let keyv: Vec<Value> = []
                 let gi: u64 = 0
                 while gi < group_by.len() {
-                    let gsubs = prepare_scalar_subs(e, mut tx, catalog, group_by[gi], scope, matched[ri])?
-                    keyv.push(eval_scalar_plain(scope, group_by[gi], matched[ri], gsubs)?)
+                    let gsubs = prepare_scalar_subs(e, mut tx, catalog, group_by[gi], scope, matched[ri], params)?
+                    keyv.push(eval_scalar_plain(scope, group_by[gi], matched[ri], gsubs, params)?)
                     gi += 1
                 }
                 let found = false
@@ -7514,7 +7553,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
         }
         let ot: u64 = 0
         while ot < order_by.len() {
-            validate_agg_order(scope, out_names, group_by, group_idx, order_by[ot].key)?
+            validate_agg_order(scope, out_names, group_by, group_idx, order_by[ot].key, params)?
             ot += 1
         }
         let desc_flags: Vec<bool> = []
@@ -7531,8 +7570,8 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             match having.root {
                 .Some(hid) => {
                     let grp_row: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
-                    let having_subs_g = prepare_subs(e, mut tx, catalog, having, scope, grp_row)?
-                    match eval_having(scope, matched, grp, having, having_col_map, having_subs_g, hid)? {
+                    let having_subs_g = prepare_subs(e, mut tx, catalog, having, scope, grp_row, params)?
+                    match eval_having(scope, matched, grp, having, having_col_map, having_subs_g, hid, params)? {
                         .T => {},
                         _ => { keep = false },
                     }
@@ -7542,7 +7581,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             if keep {
                 let out_row: Vec<Value> = []
                 let grp_row: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
-                let proj_subs = prepare_projection_subs(e, mut tx, catalog, projections, scope, grp_row)?
+                let proj_subs = prepare_projection_subs(e, mut tx, catalog, projections, scope, grp_row, params)?
                 let pi: u64 = 0
                 while pi < projections.len() {
                     match projections[pi] {
@@ -7562,7 +7601,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                                 fail Error.Sql { msg: "non-aggregate column in empty group" }
                             }
                             let rep: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
-                            out_row.push(eval_scalar_ctx(scope, expr, rep, matched, grp, true, proj_subs[pi], expr.root)?)
+                            out_row.push(eval_scalar_ctx(scope, expr, rep, matched, grp, true, proj_subs[pi], expr.root, params)?)
                         },
                     }
                     pi += 1
@@ -7570,8 +7609,8 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                 let keys: Vec<Value> = []
                 let kt: u64 = 0
                 while kt < order_by.len() {
-                    let key_subs = prepare_order_key_subs(e, mut tx, catalog, order_by[kt].key, scope, grp_row)?
-                    keys.push(agg_order_key_value(scope, matched, grp, projections, out_names, out_row, order_by[kt].key, key_subs)?)
+                    let key_subs = prepare_order_key_subs(e, mut tx, catalog, order_by[kt].key, scope, grp_row, params)?
+                    keys.push(agg_order_key_value(scope, matched, grp, projections, out_names, out_row, order_by[kt].key, key_subs, params)?)
                     kt += 1
                 }
                 sort_result.push(SortRow { keys, row: out_row })
@@ -7588,7 +7627,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             result_rows.push(sr.row)
         }
         let deduped: Vec<Vec<Value>> = if distinct { dedupe_rows(move result_rows) } else { result_rows }
-        let sliced = apply_limit(move deduped, limit, offset)?
+        let sliced = apply_limit(move deduped, limit, offset, params)?
         .Rows { columns: out_names, rows: sliced }
     }
 }

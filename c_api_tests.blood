@@ -77,6 +77,26 @@ test "stateful C ABI: open exec prepare bind step columns tx errors close" {
         assert c_step(one_stmt) == CSQL_DONE
         assert c_stmt_close(one_stmt) == CSQL_OK
 
+        // Prepared bindings remain intact across reset and repeated steps
+        // (runtime parameter resolution borrows st.params without consuming it).
+        let pstmt: u64 = 0
+        let psel = "SELECT id FROM users WHERE id = ?"
+        assert c_prepare(conn, psel, mut pstmt) == CSQL_OK
+        assert c_bind_i64(pstmt, 1, 2) == CSQL_OK
+        assert c_step(pstmt) == CSQL_ROW
+        assert c_column_i64(pstmt, 0) == 2
+        assert c_step(pstmt) == CSQL_DONE
+        assert c_reset(pstmt) == CSQL_OK
+        assert c_step(pstmt) == CSQL_ROW
+        assert c_column_i64(pstmt, 0) == 2
+        assert c_step(pstmt) == CSQL_DONE
+        assert c_reset(pstmt) == CSQL_OK
+        assert c_bind_i64(pstmt, 1, 1) == CSQL_OK
+        assert c_step(pstmt) == CSQL_ROW
+        assert c_column_i64(pstmt, 0) == 1
+        assert c_step(pstmt) == CSQL_DONE
+        assert c_stmt_close(pstmt) == CSQL_OK
+
         let bad: u64 = 0
         let bad_sql = "SELECT FROM nowhere"
         assert c_prepare(conn, bad_sql, mut bad) < 0

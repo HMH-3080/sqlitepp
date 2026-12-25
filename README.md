@@ -98,18 +98,25 @@ total; 55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order
 transactions with balance+stock updates and insert), `--warmup 20` rolled back
 behind a ready/go barrier so interpreter startup/import/connect/shutdown are
 excluded from timing; Python driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE`
-+ `busy_timeout=5000`, median of 2 alternating-order runs (`--seed 42`; measured
-wall 6,761 ms for Sqlite++ and 1,542 ms for SQLite3, repeat spread <0.1% and ~9%):
++ `busy_timeout=5000`, median of 4 alternating-order pairs per build
+(`--seed 42`; measured wall median 7,004 ms for Sqlite++ and 1,619 ms for
+SQLite3 on the current branch; baseline `58ececc` median 2,955 req/s / 6,767 ms,
+spread 2,725–3,044, branch spread 2,820–2,898 — within shared-host noise):
 
-| engine | req/s (median of 2) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
+| engine | req/s (median of 4) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **2,959** | 11,007 | 8,993 | 76 | 0.80 / 8.08 ms | 0.33 / 0.50 ms | 0.37 / 6.60 / 13.58 ms | OK |
-| SQLite3 WAL | 14,151 | 11,007 | 8,993 | 0 | 0.02 / 2.11 ms | 0.04 / 1.13 ms | 0.03 / 1.83 / 53.59 ms | OK |
-| ratio | **0.21×** | | | | | | | |
+| Sqlite++ | **2,855** | 11,007 | 8,993 | 82 | 0.80 / 8.1 ms | 0.34 / 0.5 ms | ~0.38 / 6.5 / 14 ms | OK |
+| SQLite3 WAL | 12,955 | 11,007 | 8,993 | 0 | 0.02 / 2.2 ms | 0.04 / 1.1 ms | ~0.03 / 1.9 / 17 ms | OK |
+| ratio | **0.22×** | | | | | | | |
 
 Cross-engine final tables identical on every repeat. At this scale the
 correlated-subquery read scans a growing `orders` table (8,993 inserted orders),
-so read p95 dominates Sqlite++ latency. On tmpfs, SQLite3 wins tiny-query reads
+so read p95 dominates Sqlite++ latency. Core prepared/read microbenchmarks
+improved 8–32% on the same host (borrowed AST + runtime `?` resolution, parsed
+CHECK cache, borrowed catalog on read-only SELECT); the mixed workload above
+remains dominated by Python ctypes/page reads/retries, so its ~3% difference is
+not a claimed speedup — see [BENCHMARKS.md](BENCHMARKS.md) for full before/after
+numbers and variance. On tmpfs, SQLite3 wins tiny-query reads
 because fsync is nearly free and its native driver avoids ctypes overhead; on
 durable NVMe FULL-fsync workloads Sqlite++ wins throughput and tail latency
 (historical pre-fix NVMe numbers: 924 vs 383 req/s / 2.41×, startup time
@@ -185,13 +192,13 @@ blood build sqlpp.main -o sqlpp
 # Run all checks
 blood check
 blood lint *.blood
-blood test          # 119 Blood tests
+blood test          # 126 Blood tests
 
 # Stateful C ABI library + header
 blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
 ```
 
-**Drivers** (tests: 14 Python + 7 Node + 8 Go):
+**Drivers** (tests: 20 Python + 7 Node + 8 Go):
 
 ```sh
 # Python DB-API 2.0
@@ -220,7 +227,7 @@ node --test node/test/sqlpp.test.mjs
 - **Explicit cross-process leader/follower WAL group commit**: writers register WAL ends under the publish lock; one elected process fsyncs for all pending writers and wakes followers via a shm futex; sync failures poison callers; checkpoints flush pending WAL durability before rotating the WAL inode. Dead-owner recovery treats zombie PIDs as dead (`/proc/<pid>/stat` state `Z`). Sync modes are configurable via Engine/Db/C ABI/Python (`FULL` default, `NORMAL` skips per-commit WAL fsync, `OFF` skips commit fsyncs; checkpoints still sync main/WAL/sum); `--bench-profile` reports per-stage commit breakdown (lane write/sync, lock, refresh, publish, WAL sync).
 
 ### SQL layer
-- B+tree tables keyed by hidden rowid / `INTEGER PRIMARY KEY`; per-table/per-index `TMET` root metadata pages; overflow chains; leaf merges; freelist reuse; `VACUUM`. **Ordered single/composite secondary indexes** use nested B-trees (one level per indexed column) with leading-column equality/range scans, full-tuple equality/UNIQUE, and ordered `ORDER BY` scans for all-INT indexes (same direction) with LIMIT early stop; `EXPLAIN QUERY PLAN` is supported via CLI/SQL, prepared statements and drivers (columns `id,parent,notused,detail`).
+- B+tree tables keyed by hidden rowid / `INTEGER PRIMARY KEY`; per-table/per-index `TMET` root metadata pages; overflow chains; leaf merges; freelist reuse; `VACUUM`. **Ordered single/composite secondary indexes** use nested B-trees (one level per indexed column) with leading-column equality/range scans, full-tuple equality/UNIQUE, and ordered `ORDER BY` scans for all-INT indexes (same direction) with LIMIT early stop; `EXPLAIN QUERY PLAN` is supported via CLI/SQL, prepared statements and drivers (columns `id,parent,notused,detail`). Prepared statements keep the parsed AST immutable and resolve `?` values at runtime (no AST clone/bind per execution); `Prepared.bind` remains available for API compatibility.
 - SQL DDL: `CREATE TABLE` with `NOT NULL`/`UNIQUE`/`DEFAULT`/`AUTOINCREMENT`/column & table `CHECK`/`REFERENCES` and table `FOREIGN KEY`, `CREATE [UNIQUE] INDEX` (with `IF NOT EXISTS`), `CREATE VIEW`/`DROP VIEW` (`IF NOT EXISTS`/`IF EXISTS`), `DROP TABLE/INDEX` (`IF EXISTS`), `ALTER ADD COLUMN`, `ALTER RENAME TO`, `ALTER RENAME [COLUMN] ... TO ...`, `VACUUM`, session `BEGIN/COMMIT/ROLLBACK`.
 - Scalar expressions across WHERE/JOIN ON/HAVING/GROUP BY/ORDER BY/SELECT projections/UPDATE SET (M7a-4): arithmetic `+ - * / %`, unary `-`, string concat `||`, parentheses, searched and simple-form `CASE [expr] WHEN ... THEN ... ELSE ... END`, `CAST(expr AS INTEGER|TEXT|REAL|BLOB)`, `COALESCE`/`IFNULL`/`NULLIF`, and functions `lower/upper/length/substr/trim/ltrim/rtrim/abs/round`; aggregate expressions like `SUM(x) + 1` in SELECT/HAVING/ORDER BY; `IN`/`BETWEEN`/`LIKE` with scalar left operands; `?` parameters bind inside expressions; arithmetic/string/comparison SQL NULL semantics (division/modulo by zero → NULL).
 - Queries: `SELECT [DISTINCT]`, `INNER/LEFT/RIGHT/FULL/CROSS JOIN`, comma joins and `USING(...)`, `WHERE` with three-valued NULL logic, uncorrelated & correlated `IN`/`EXISTS` and scalar subqueries (arbitrary scalar left sides), derived tables, non-recursive CTEs (`WITH`, multiple, column lists), views, `UNION`/`INTERSECT`/`EXCEPT` (`ALL`/`DISTINCT`), `GROUP BY`/`HAVING` over expressions, `COUNT/SUM/AVG/MIN/MAX` plus aggregate expressions, `ORDER BY` expressions/aggregates/aliases/ordinals and `LIMIT/OFFSET`, aliases/qualified columns.
@@ -328,7 +335,7 @@ sqlpp_close(conn);
 | `python/`, `node/`, `go/sqlpp/` | Python DB-API, Node N-API/addon JS wrapper, Go cgo package |
 | `examples/`, `examples/web/` | CLI/demo scripts, comparison harnesses, FastAPI/Express samples, k6 load tests + SQLite equivalents |
 | `site/` | Astro landing page and benchmark explorer (deployed to GitHub Pages, built by `.github/workflows/deploy-pages.yml`) |
-| `*_tests.blood` | 119 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API) |
+| `*_tests.blood` | 126 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API/prepared runtime) |
 | `.github/` | CI workflow (`ci.yml`), issue templates, pull request template, Pages deploy |
 | `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `RELEASING.md`, `CODE_OF_CONDUCT.md` | License, release history, contribution workflow, vulnerability disclosure, release process, community standards |
 | `DESIGN.md`, `BENCHMARKS.md` | architecture/file formats/limits and full benchmark history/methodology |

@@ -48,6 +48,19 @@ releases.
 - Engine/scalar read path: zero-parameter prepared statements skip `bind_stmt`
   traversal, auto-commit SELECTs avoid a redundant AST clone and carry a
   version-validated per-`Db` page cache across read transactions.
+- Prepared execution no longer clones or binds the AST per execution: `Prepared`
+  keeps the immutable parsed statement, `Db.exec_prepared`, `SqlTx.exec_prepared`
+  and the C API step path borrow it and resolve `?` values at runtime at every
+  AST `Value` consumption point (parameter count validated at entry with the
+  existing error message). `Prepared.bind` remains available for API
+  compatibility but is not used by execution. Parsed table CHECK expressions are
+  cached transiently on `TableInfo` (rebuilt when the catalog loads, so DDL and
+  shared-peer schema changes refresh them; page-0 format is unchanged), and the
+  auto-commit read-only SELECT path borrows the version-validated cached catalog
+  instead of cloning it. Core microbenchmarks improved 8–32%; the fixed 20k
+  mixed workload was within run-to-run noise (median 2,955 → 2,855 req/s on the
+  same host; see `BENCHMARKS.md`). LIKE pattern text/NULL validation happens at
+  predicate evaluation time rather than once for the whole AST at bind time.
 
 ## [0.1.0] - 2026-12-25
 
@@ -104,9 +117,9 @@ database for single-server applications, written in Blood.
 - **CLI/REPL:** `sqlpp <db> [sql]`, interactive shell, and dot commands
   (`.tables`, `.schema`, `.dump`, `.backup`, `.restore`, `.checkpoint`,
   `.stats`, `.integrity_check`, `.help`, `.quit`) plus benchmark flags.
-- **Testing and verification:** 119 Blood tests across engine, SQL, B-tree,
-  storage, cache, shared, crash, fault, model, CLI, and C API suites; 14 Python,
-  7 Node, and 8 Go driver tests; a 72-statement differential SQL test against
+- **Testing and verification:** 126 Blood tests across engine, SQL, B-tree,
+  storage, cache, shared, crash, fault, model, CLI, C API, and prepared-runtime
+  suites; 20 Python, 7 Node, and 8 Go driver tests; a 72-statement differential SQL test against
   SQLite3 over four seeds; SimFs fault-injection and model checks; and
   kill/respawn soak harnesses.
 - **Benchmarks and samples:** paired SQLite3 WAL benchmarks (engine, realistic

@@ -63,19 +63,25 @@ python3 examples/real_workload_bench.py --workers 4 --requests 5000 --warmup 20 
 
 For a real-disk run pass `--dir /path/on/your/SSD` (the script creates/removes its temp
 dir there). Latest local **`/tmp` tmpfs** steady-state run (4 workers × 5000 requests =
-20,000 requests, 11,007 reads + 8,993 writes; median of 2 alternating-order runs,
-`seed=42`, `warmup=20`; identical RNG workload and cross-engine final table comparison):
+20,000 requests, 11,007 reads + 8,993 writes; median of 4 alternating-order pairs
+per build, `seed=42`, `warmup=20`; identical RNG workload and cross-engine final
+table comparison; PR #3 branch `perf/core-prepared-plan`):
 
-| engine | req/s (median of 2) | measured wall | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
+| engine | req/s (median of 4) | measured wall | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **Sqlite++** | **2,959** (2,958 / 2,959) | 6,761 ms | 11,007 | 8,993 | 76 | 0.80 / 8.08 ms | 0.33 / 0.50 ms | 0.37 / 6.60 / 13.58 ms | OK |
-| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 14,151 (14,151 / 12,974) | 1,542 ms | 11,007 | 8,993 | 0 | 0.02 / 2.11 ms | 0.04 / 1.13 ms | 0.03 / 1.83 / 53.59 ms | OK |
-| ratio | **0.21×** | | | | | | | | |
+| **Sqlite++** | **2,855** (2,898 / 2,857 / 2,820 / 2,853) | 7,004 ms | 11,007 | 8,993 | 82 | ~0.80 / 8.1 ms | ~0.34 / 0.5 ms | ~0.38 / 6.5 / 14 ms | OK |
+| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 12,955 | 1,619 ms | 11,007 | 8,993 | 0 | ~0.02 / 2.2 ms | ~0.04 / 1.1 ms | ~0.03 / 1.9 / 17 ms | OK |
+| ratio | **0.22×** | | | | | | | | |
 
 Measured wall is `max(end_ns) - min(start_ns)` across the 4 workers; Sqlite++ spread
-across repeats is <0.1% and SQLite3 ~9% on this shared host. At this longer horizon
-the correlated-subquery read shape scans a growing `orders` table (8,993 new orders),
-which dominates Sqlite++ read p95 (8.08 ms) while write transactions stay ~0.33/0.50 ms.
+across repeats was 2,820–2,898 req/s (~2.8%) and baseline `58ececc` measured
+2,725–3,044 req/s (median 2,955, ~12% spread) on the same host, so the ~3.4%
+median difference is within shared-host noise. At this horizon the
+correlated-subquery read shape scans a growing `orders` table (8,993 new orders),
+which dominates Sqlite++ read p95 while write transactions stay ~0.34/0.50 ms.
+Core prepared/read microbenchmarks improved 8–32% on the same machine (see
+[../BENCHMARKS.md](../BENCHMARKS.md)); this mixed workload is dominated by Python
+ctypes/page reads/retries and was not sped up measurably.
 
 Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
 after every repeat and must be identical; all repeats passed (+ parent balance/stock/order-total invariants).
