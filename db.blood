@@ -1029,7 +1029,19 @@ priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResu
                 result = .Some(out)
                 break
             },
-            .Conflict => { attempts += 1 },
+            .Conflict => {
+                attempts += 1
+                if attempts < 16 {
+                    // Unified retry policy: exponential backoff (50us,
+                    // doubling, capped at 2ms) plus jitter from the
+                    // monotonic clock, so synchronized contenders spread
+                    // their retries instead of colliding in lockstep.
+                    let backoff: u64 = if attempts > 6 { 2000u64 } else { 50u64 << (attempts - 1) }
+                    let span = backoff / 2
+                    let jitter = (ShmLockSys.now_ns() ^ (attempts * 2654435761u64)) % (span + 1)
+                    let _ = ShmLockSys.sleep_us(backoff + jitter)
+                }
+            },
         }
     }
     match result {

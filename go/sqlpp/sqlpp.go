@@ -48,7 +48,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -95,6 +97,16 @@ func ErrorCode(err error) int32 {
 		return e.Code
 	}
 	return 0
+}
+
+// IsRetryable reports whether err carries a typed conflict/busy/stale
+// code that is safe to retry from scratch.
+func IsRetryable(err error) bool {
+	switch ErrorCode(err) {
+	case CodeConflict, CodeBusy, CodeStale:
+		return true
+	}
+	return false
 }
 
 func fail(code int32, msg string) error {
@@ -323,6 +335,42 @@ func (c *Conn) Rollback() error {
 		return c.connErrLocked(rc, "rollback failed")
 	}
 	return nil
+}
+
+// Transact runs work inside a session transaction, retrying the whole
+// work function on typed conflict/busy/stale errors with exponential
+// backoff (50us doubling, capped at 2ms) plus jitter — the same policy
+// as the engine auto-commit loop. work must not manage the transaction
+// itself; it is called again from scratch after each rollback.
+// Non-retryable errors propagate immediately.
+func (c *Conn) Transact(work func() error) error {
+	delay := 50 * time.Microsecond
+	for attempt := 1; ; attempt++ {
+		err := func() error {
+			if err := c.Begin(); err != nil {
+				return err
+			}
+			if err := work(); err != nil {
+				_ = c.Rollback()
+				return err
+			}
+			return c.Commit()
+		}()
+		if err == nil {
+			return nil
+		}
+		if attempt >= 16 || !IsRetryable(err) {
+			return err
+		}
+		jitter := time.Duration(rand.Int63n(int64(delay/2) + 1))
+		time.Sleep(delay + jitter)
+		if delay < 2*time.Millisecond {
+			delay *= 2
+			if delay > 2*time.Millisecond {
+				delay = 2 * time.Millisecond
+			}
+		}
+	}
 }
 
 // InTransaction reports whether an explicit session transaction is active.

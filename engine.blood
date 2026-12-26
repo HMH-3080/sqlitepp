@@ -54,6 +54,7 @@ pub shareable extern service ShmLockSys {
     fn sync_wait(ptr: u64, seq: u32, ms: i32) -> i32 = "sqlpp_shm_sync_wait";
     fn pid_alive(pid: u32) -> i32 = "sqlpp_pid_alive";
     fn now_ns() -> u64 = "sqlpp_now_ns";
+    fn sleep_us(us: u64) -> i32 = "sqlpp_sleep_us";
 }
 
 /// File-backed snapshot registry geometry (slots of 24 bytes: active u32,

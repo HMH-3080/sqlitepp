@@ -397,3 +397,11 @@ uint64_t sqlpp_now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+int32_t sqlpp_sleep_us(uint64_t us) {
+    if (us == 0) return 0;
+    struct timespec req, rem;
+    req.tv_sec = (time_t)(us / 1000000ULL);
+    req.tv_nsec = (long)((us % 1000000ULL) * 1000ULL);
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) req = rem;
+    return 0;
+}

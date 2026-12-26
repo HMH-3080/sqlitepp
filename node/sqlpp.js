@@ -24,6 +24,16 @@ const SQLPP_NULL = 5;
 const OPEN_EXCLUSIVE = 0;
 const OPEN_SHARED = 1;
 
+function sleepSyncMs(ms) {
+  if (ms <= 0) return;
+  if (ms < 1) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+    return;
+  }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 class SqlppError extends Error {
   constructor(code, message) {
     super(message || `sqlpp error ${code}`);
@@ -341,15 +351,26 @@ class Database {
     return this;
   }
   inTransaction() { this._checkOpen(); return this._api.inTransaction(this._handle); }
-  transaction(fn) {
-    this.begin();
-    try {
-      const out = fn(this);
-      this.commit();
-      return out;
-    } catch (err) {
-      try { this.rollback(); } catch (_) {}
-      throw err;
+  transaction(fn, opts = {}) {
+    const maxAttempts = opts.maxAttempts ?? 16;
+    const baseDelayMs = opts.baseDelayMs ?? 0.05;
+    const maxDelayMs = opts.maxDelayMs ?? 2;
+    let attempt = 0;
+    for (;;) {
+      attempt += 1;
+      try {
+        this.begin();
+        const out = fn(this);
+        this.commit();
+        return out;
+      } catch (err) {
+        try { this.rollback(); } catch (_) {}
+        const code = err && err.code;
+        const retryable = code === SQLPP_CONFLICT || code === SQLPP_BUSY || code === SQLPP_STALE;
+        if (!retryable || attempt >= maxAttempts) throw err;
+        const backoff = Math.min(baseDelayMs * 2 ** (attempt - 1), maxDelayMs);
+        sleepSyncMs(backoff * (1 + Math.random() * 0.5));
+      }
     }
   }
   checkpoint() {

@@ -115,6 +115,11 @@ releases.
   API maps them to the existing `SQLPP_CONFLICT`/`SQLPP_BUSY` codes by
   variant (no more `msg.contains("conflict")`); header unchanged. The
   unified backoff/jitter retry policy is the next E1 slice.
+- Unified retry policy (Pass 4 E1b): engine auto-commit retries now
+  sleep with exponential backoff (50µs doubling, 2ms cap) plus jitter
+  over 16 attempts; Python (`transact`/`is_retryable`), Node
+  (`transaction(fn, opts)`), and Go (`Transact`/`IsRetryable`) classify
+  by typed code only and retry whole transactions on the same schedule.
 - Shm v2 (Pass 4 C2): append-only layout growth (4096 → 40960 bytes,
   extended at open, offsets preserved) carrying a published
   `(last_txid, wal_end)` frontier for zero-syscall refresh, the snapshot

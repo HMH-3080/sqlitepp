@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-135%20Blood%20%2B%2035%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-135%20Blood%20%2B%2038%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="CI" src="https://github.com/HMH-3080/sqlitepp/actions/workflows/ci.yml/badge.svg">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
@@ -198,7 +198,7 @@ blood test          # 135 Blood tests
 blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
 ```
 
-**Drivers** (tests: 20 Python + 7 Node + 8 Go):
+**Drivers** (tests: 21 Python + 8 Node + 9 Go):
 
 ```sh
 # Python DB-API 2.0

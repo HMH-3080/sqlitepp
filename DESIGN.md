@@ -262,6 +262,16 @@ error matches gained the two arms (compiler-enumerated). Verified via
 Python driver: session COMMIT conflict surfaces code -6. Details in
 `BENCHMARKS.md` (Pass 4 phase E1a).
 
+Pass 4 E1b (unified retry policy): auto-commit retries sleep with
+exponential backoff (50µs doubling, 2ms cap) plus clock jitter (16
+attempts, via new `sqlpp_sleep_us` in the ShmLockSys service); drivers
+classify by typed code only (`CONFLICT`/`BUSY`/`STALE`) and expose
+transaction helpers on the same schedule — Python
+`Connection.transact` + `is_retryable`, Node `transaction(fn, opts)`
+(Atomics.wait sync sleep), Go `Conn.Transact` + `IsRetryable`.
+Explicit-transaction caller loops are unchanged by design. Driver
+tests: 21 Python + 8 Node + 9 Go. E1 complete; E2 (rowid API) next.
+
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 
 - `Db` tracks `shared` mode; `Engine.close_in_place(mut e)` closes OS descriptors in place (without consuming the Engine) so `restore_from` can swap storage under an open Db handle.

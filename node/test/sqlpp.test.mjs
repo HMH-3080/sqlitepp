@@ -179,3 +179,37 @@ test('multiple databases can write disjoint tables', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('transaction retries typed conflicts with backoff', () => {
+  const dir = tmpDir();
+  const dbPath = path.join(dir, 'main.db');
+  try {
+    const db = sqlpp.connect(dbPath);
+    db.exec('CREATE TABLE tr (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);');
+    let calls = 0;
+    const out = db.transaction((c) => {
+      calls += 1;
+      if (calls < 3) {
+        const e = new Error('synthetic conflict');
+        e.code = -6; // SQLPP_CONFLICT
+        throw e;
+      }
+      c.run('INSERT INTO tr VALUES (?, ?)', [1, 7]);
+      return 42;
+    });
+    assert.equal(out, 42);
+    assert.equal(calls, 3);
+    assert.deepEqual(db.get('SELECT v FROM tr WHERE id = 1'), { v: 7 });
+    let badCalls = 0;
+    assert.throws(() => db.transaction(() => {
+      badCalls += 1;
+      const e = new Error('syntax error');
+      e.code = -1; // SQLPP_SQL: not retryable
+      throw e;
+    }));
+    assert.equal(badCalls, 1);
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -994,6 +994,29 @@ E1 slice. Verification L0–L4 green: 135 Blood tests (commit-conflict
 test now asserts the `Conflict` variant), lint 0, differential
 11 seeds × 72, header identical, drivers/C examples, soak balances.
 
+### Pass 4 phase E1b (2026-12-26): unified retry policy (engine + drivers)
+
+One retry policy everywhere: exponential backoff 50µs doubling capped
+at 2ms plus clock-based jitter, 16 attempts. Engine auto-commit
+(`exec_auto_commit`) sleeps between conflict retries via the new
+`sqlpp_sleep_us` C service (nanosleep) instead of 16 immediate
+retries. Drivers gained typed-classification helpers on the same
+policy: Python `Connection.transact(work)` + `is_retryable(exc)`,
+Node `transaction(fn, {maxAttempts, baseDelayMs, maxDelayMs})`
+(sync sleep via `Atomics.wait`, busy-wait sub-ms), Go
+`Conn.Transact(work)` + `IsRetryable(err)` — classification is by
+typed code (`CONFLICT`/`BUSY`/`STALE`) only, never message text.
+Explicit-transaction paths (bench-writers, session commits) keep
+their caller-owned retry loops by design; the policy governs
+auto-commit statements and driver transaction helpers.
+
+Spot checks show no regression (explicit paths untouched):
+`--bench-writers 16 2000` and `perf_gate` (2,695 req/s) within prior
+spreads. Verification L0–L4 green: 135 Blood tests, Python 21 / Node 8
+/ Go 9 driver tests (+1 typed-retry test each), lint 0, differential
+11 seeds × 72, header identical, C examples, soak balances preserved.
+E1 is complete (E1a types/mapping + E1b policy); E2 (rowid API) is next.
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200
