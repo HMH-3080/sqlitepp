@@ -358,3 +358,46 @@ func TestExplainQueryPlanAndCompositeOrder(t *testing.T) {
 		t.Fatalf("ordered rows=%v", rows.Data)
 	}
 }
+
+func TestTransactRetriesTypedConflictsOnly(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE tr (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	err := c.Transact(func() error {
+		calls++
+		if calls < 3 {
+			return &Error{Code: CodeConflict, Message: "synthetic conflict"}
+		}
+		_, err := c.Exec("INSERT INTO tr VALUES (1, 7)")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 {
+		t.Fatalf("calls=%d, want 3", calls)
+	}
+	if !IsRetryable(&Error{Code: CodeBusy}) || IsRetryable(&Error{Code: CodeSQL}) {
+		t.Fatal("IsRetryable classification wrong")
+	}
+	badCalls := 0
+	err = c.Transact(func() error {
+		badCalls++
+		return &Error{Code: CodeSQL, Message: "syntax error"}
+	})
+	if err == nil || badCalls != 1 {
+		t.Fatalf("non-retryable: err=%v calls=%d, want immediate propagation", err, badCalls)
+	}
+	n, ok, err := c.QueryInt64("SELECT COUNT(*) FROM tr")
+	if err != nil || !ok {
+		t.Fatalf("count query: ok=%v err=%v", ok, err)
+	}
+	if n != 1 {
+		t.Fatalf("rows=%d, want 1", n)
+	}
+}

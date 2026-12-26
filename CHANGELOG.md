@@ -28,6 +28,22 @@ releases.
 - `main` branch protection: direct pushes and force pushes blocked for everyone
   including admins, PR required with resolved conversations, and all four CI
   checks required (`strict` up-to-date checks, 0 approvals for solo maintainer).
+- Multi-writer workload benchmark `sqlpp --bench-mw2 [WORKERS] [TXNS]` (default
+  16 × 300, 8 rows per transaction): explicit-id inserts, automatic-rowid
+  inserts, automatic-rowid inserts with a secondary index, a steady-state
+  insert+delete queue, and a mixed run of writers plus point-select readers
+  (with a writers-only variant for comparison).
+- `examples/mw_probe.py` (conflicts per transaction for the same workloads plus
+  `AUTOINCREMENT`, row-count verification, optional `--max-conflicts` gate) and
+  `examples/ckpt_probe.py` (checkpoint time versus database size).
+- `--busy-timeout MS` option for `examples/compare_sqlite3.py` and
+  `examples/compare_heavy.py`; the default `0` keeps the behavior behind the
+  recorded results.
+- `--bench-profile` commit breakdown reports `crc`, `wal_write` and `idx_write`
+  time spent inside the publish lock (WAL batch checksum/assembly, WAL append,
+  WAL-index append).
+- `BENCHMARKS.md`: same-host baseline matrix for the multi-writer work
+  ("Pass 4 baseline", 2026-12-25).
 
 ### Changed
 
@@ -61,6 +77,70 @@ releases.
   mixed workload was within run-to-run noise (median 2,955 → 2,855 req/s on the
   same host; see `BENCHMARKS.md`). LIKE pattern text/NULL validation happens at
   predicate evaluation time rather than once for the whole AST at bind time.
+- Shared-mode automatic rowids (plain `INTEGER PRIMARY KEY` NULL, hidden
+  rowids, and `AUTOINCREMENT`) are now drawn from per-connection reservation
+  batches of 512 against a new `seq_hw` high-water mark in the table meta
+  page (`TMET` v2, offset 16; legacy pages decode as 0). Batches are adopted
+  only when the reserving transaction commits; conflicts/rollbacks restore
+  the pre-transaction batch snapshot. `AUTOINCREMENT` no longer writes
+  page-0 `autoinc_next` in shared mode. Shared automatic ids stay unique and
+  are never reused, but may have gaps across connections. Non-shared mode
+  keeps SQLite-style `max+1` ids. See `BENCHMARKS.md` (Pass 4 phase B1):
+  `ins_auto` conflicts/tx 6.44 → 0.21 at 16 writers, `ins_indexed`
+  6.52 → 0.33, with no change to explicit-id insert throughput.
+- Shared `extend_alloc_page` reserves page ids in batches of 32 per
+  transaction (one `<path>-alloc` counter advance under the main lock,
+  handed out lock-free within the transaction, discarded when the shared
+  epoch moves). Measured neutral within noise on the Phase A/B1
+  workloads; 32× fewer lock acquisitions per allocated page in
+  growth-heavy transactions. Non-shared allocation is unchanged.
+- Freelist batching: `btree_alloc_page` pulls up to 8 free pages per
+  batch (page 0's head advances past the consumed prefix only at
+  flush/commit, so unconsumed remainders stay linked), and frees are
+  deferred in `WriteTx.free_pending`, stamped/linked in one page-0
+  update at 32 pending, on allocation demand, at `VACUUM` entry, and at
+  commit. Measured neutral on the B1 workloads: `queue` conflicts are
+  driven by the once-per-commit page-0 publish itself, so moving the
+  freelist head into lock-published shared state is deferred to the C2
+  shm-v2 work (see `BENCHMARKS.md`, Pass 4 phase B3).
+- Shared commit path (Pass 4 C1): the merged-publish path recomputes CRC
+  only for pages leaf-merge rewrote (staged CRCs reused elsewhere), and
+  shared `refresh_locked` skips the WAL `fstat` + header pread when the
+  epoch and WAL-index size are unchanged under the main lock. Measured
+  `crc32` ≤ ~0.5 µs per 4 KiB page; profile effect small and within
+  noise (remaining begin/commit cost is lock wait — C2/C3).
+- Typed errors (Pass 4 E1a): `Error.Conflict` and `Error.Busy` replace
+  message-text classification for optimistic-commit conflicts,
+  auto-commit retry exhaustion, and snapshot-capacity failures. The C
+  API maps them to the existing `SQLPP_CONFLICT`/`SQLPP_BUSY` codes by
+  variant (no more `msg.contains("conflict")`); header unchanged. The
+  unified backoff/jitter retry policy is the next E1 slice.
+- Unified retry policy (Pass 4 E1b): engine auto-commit retries now
+  sleep with exponential backoff (50µs doubling, 2ms cap) plus jitter
+  over 16 attempts; Python (`transact`/`is_retryable`), Node
+  (`transaction(fn, opts)`), and Go (`Transact`/`IsRetryable`) classify
+  by typed code only and retry whole transactions on the same schedule.
+- Shm v2 (Pass 4 C2): append-only layout growth (4096 → 40960 bytes,
+  extended at open, offsets preserved) carrying a published
+  `(last_txid, wal_end)` frontier for zero-syscall refresh, the snapshot
+  registry in shm (1024 slots; file registry remains the no-mmap
+  fallback), and reserved FIFO ticket words for C3. The freelist-head
+  move is deferred to a separate C2b step pending its crash-recovery
+  rebuild design.
+
+### Fixed
+
+- A CRC-valid WAL header written by an unsupported WAL version, page size or
+  format stamp is refused with an explicit `unsupported WAL format ...` error
+  instead of being treated as a torn header and reset to the main file, which
+  silently discarded every not-yet-checkpointed transaction. WAL headers now
+  carry a format stamp in the reserved header area; headers written before the
+  stamp (zero) still open.
+- Shared-mode `AUTOINCREMENT` writer starvation: a writer could lose 1,000
+  consecutive commit races on hot catalog page 0 and fail with
+  `too many conflicts` while fresh connections succeeded immediately. The
+  page-0 `autoinc_next` write per transaction is gone (see the batched
+  allocator under Changed); the starvation did not reproduce in B1 testing.
 
 ## [0.1.0] - 2026-12-25
 

@@ -20,6 +20,9 @@ pub const NODE_LEAF: u8 = 1
 pub const NODE_INTERNAL: u8 = 2
 pub const NODE_HEADER: u64 = 16
 /// Prototype fanout: a valid B+tree order with 17 children per internal page.
+/// (Raising it to 64/250 was evaluated in Pass 4 B4 and rejected: fewer,
+/// fuller internal pages concentrate separator updates and multiply
+/// optimistic page conflicts on insert-growth workloads.)
 pub const MAX_INTERNAL_KEYS: u64 = 16
 
 pub struct LeafEntry {
@@ -388,49 +391,133 @@ priv fn extend_btree_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sy
     WriteTx.extend_alloc_page(e, mut tx)?
 }
 
-/// Allocates a page for a B+tree node: pops the catalog freelist head when
-/// one exists, otherwise extends the transaction's page range. Updating the
-/// catalog free head dirties page 0, so concurrent allocations from the same
-/// freelist page conflict at commit (first committer wins).
-pub fn btree_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let cat_opt: Option<Vec<u8>> = try {
-        .Some(tx.read(e, 0)?)
-    } catch {
-        Error.NotFound => .None,
-        _ => ?,
+/// Free pages pulled from the catalog freelist per batch.
+priv const FREELIST_PULL: u64 = 8
+/// Deferred frees flushed to the freelist once this many accumulate
+/// (also flushed on allocation demand and at commit; a crash before the
+/// flush loses only the uncommitted transaction's writes, never linkage).
+priv const FREELIST_FLUSH_AT: u64 = 32
+
+/// The freelist head this transaction must end up publishing: page 0's
+/// head, unless a batch pull already consumed a prefix of the chain
+/// (page 0 not yet advanced), in which case the first unconsumed batch
+/// page — still `FREE`-stamped with its successor intact — or the stored
+/// chain successor when the batch is exhausted.
+priv fn effective_free_head(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if tx.free_batch_active {
+        if tx.free_batch_pos < tx.free_batch.len() {
+            return tx.free_batch[tx.free_batch_pos]
+        }
+        return tx.free_batch_succ
     }
-    match cat_opt {
-        .None => return extend_btree_page(e, mut tx)?,
-        .Some(v) => {
-            let cat = std.bytes.Bytes.from_vec(move v)
-            let head = catalog_free_head(cat)?
-            if head == NONE_PAGE {
-                return extend_btree_page(e, mut tx)?
-            }
-            if head == 0 { fail Error.Corrupt }
-            let fv = tx.read(e, head)?
-            let fp = std.bytes.Bytes.from_vec(move fv)
-            let next = decode_free_page(fp)?
-            catalog_set_free_head(mut cat, next)?
-            tx.write(0, cat.view_of())?
-            head
-        },
-    }
+    let cv = tx.read(e, 0)?
+    catalog_free_head(std.bytes.Bytes.from_vec(move cv))?
 }
 
-/// Frees `page_id` by stamping it as a free page pointing at the old freelist
-/// head and making it the new head in catalog page 0. Writing both pages keeps
-/// validation aware of the freed page so concurrent writers conflict instead
-/// of silently resurrecting/merging stale references.
-priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    if page_id == 0 { fail Error.Corrupt }
+/// Publishes the transaction's freelist state to page 0 in one update:
+/// stamps every deferred free in `tx.free_pending` as a `FREE` page linked
+/// onto the effective head, and advances the head past any pulled batch
+/// prefix. Called when the pending batch fills, before a freelist
+/// allocation needs the pages, and at `Engine.commit` so committed frees
+/// and pulls are never orphaned. No-op when nothing is pending or pulled.
+pub fn btree_flush_free_pending(e: view Engine, mut tx: WriteTx) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if tx.free_pending.len() == 0 && !tx.free_batch_active { return }
+    let old_head = effective_free_head(e, mut tx)?
     let cv = tx.read(e, 0)?
     let cat = std.bytes.Bytes.from_vec(move cv)
-    let old_head = catalog_free_head(cat)?
-    let fp = encode_free_page(old_head)
-    tx.write(page_id, fp.view_of())?
-    catalog_set_free_head(mut cat, page_id)?
+    let new_head: u64 = if tx.free_pending.len() == 0 {
+        old_head
+    } else {
+        let i: u64 = 0
+        while i < tx.free_pending.len() {
+            let pid = tx.free_pending[i]
+            if pid == 0 { fail Error.Corrupt }
+            let next = if i + 1 < tx.free_pending.len() { tx.free_pending[i + 1] } else { old_head }
+            tx.write(pid, encode_free_page(next).view_of())?
+            i += 1
+        }
+        tx.free_pending[0]
+    }
+    if tx.free_pending.len() > 0 {
+        tx.free_pending = []
+    }
+    catalog_set_free_head(mut cat, new_head)?
     tx.write(0, cat.view_of())?
+    tx.free_batch = []
+    tx.free_batch_pos = 0
+    tx.free_batch_succ = 0
+    tx.free_batch_active = false
+}
+
+/// Allocates a page for a B+tree node: hands out pages pulled from the
+/// catalog freelist in batches of `FREELIST_PULL` (cached in the
+/// transaction; page 0's head advances past the consumed prefix only at
+/// flush/commit, so an unconsumed remainder stays linked and a
+/// conflicted transaction loses nothing), otherwise extends the
+/// transaction's page range. Publishing a pulled prefix dirties page 0,
+/// so concurrent allocations from the same freelist head conflict at
+/// commit (first committer wins).
+pub fn btree_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if tx.free_batch_active && tx.free_batch_pos < tx.free_batch.len() {
+        let id = tx.free_batch[tx.free_batch_pos]
+        tx.free_batch_pos += 1
+        return id
+    }
+    if tx.free_pending.len() > 0 {
+        btree_flush_free_pending(e, mut tx)?
+    }
+    let head: u64 = if tx.free_batch_active {
+        tx.free_batch_succ
+    } else {
+        let cat_opt: Option<Vec<u8>> = try {
+            .Some(tx.read(e, 0)?)
+        } catch {
+            Error.NotFound => .None,
+            _ => ?,
+        }
+        match cat_opt {
+            .None => return extend_btree_page(e, mut tx)?,
+            .Some(v) => catalog_free_head(std.bytes.Bytes.from_vec(move v))?,
+        }
+    }
+    if head == NONE_PAGE {
+        return extend_btree_page(e, mut tx)?
+    }
+    if head == 0 { fail Error.Corrupt }
+    let ids: Vec<u64> = []
+    let cur: u64 = head
+    while ids.len() < FREELIST_PULL && cur != NONE_PAGE {
+        if cur == 0 { fail Error.Corrupt }
+        let dup: u64 = 0
+        while dup < ids.len() {
+            if ids[dup] == cur { fail Error.Corrupt }
+            dup += 1
+        }
+        let fv = tx.read(e, cur)?
+        let fp = std.bytes.Bytes.from_vec(move fv)
+        let next = decode_free_page(fp)?
+        ids.push(cur)
+        cur = next
+    }
+    tx.free_batch = ids
+    tx.free_batch_pos = 1
+    tx.free_batch_succ = cur
+    tx.free_batch_active = true
+    tx.free_batch[0]
+}
+
+/// Defers freeing `page_id` into the transaction's pending list; the page
+/// is stamped and linked onto the freelist by `btree_flush_free_pending`
+/// (at 32 pending, on allocation demand, or at commit). Writing the stamp
+/// and page 0 at flush time keeps validation aware of the freed page so
+/// concurrent writers conflict instead of silently resurrecting stale
+/// references.
+priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if page_id == 0 { fail Error.Corrupt }
+    tx.free_pending.push(page_id)
+    if tx.free_pending.len() >= FREELIST_FLUSH_AT {
+        btree_flush_free_pending(e, mut tx)?
+    }
 }
 
 /// Public wrapper for freeing an arbitrary page (e.g. a per-table metadata

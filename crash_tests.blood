@@ -198,6 +198,91 @@ test "crash injection over MemFs: partial checkpoint, stale WAL tail and torn he
     }
 }
 
+/// Copies the real WAL header and patches one identity field (0 = version,
+/// 1 = page size, 2 = format stamp), refreshing the header CRC so the header
+/// stays readable and only the format identity differs.
+priv fn fmt_patched_header(wal: Vec<u8>, pick: u64, value: u64) -> Vec<u8> {
+    let src = std.bytes.Bytes.from_vec(move wal.clone())
+    let h = std.bytes.Bytes.with_capacity(WAL_HEADER_SIZE)
+    h.push_bytes(src.view_range(0, WAL_HEADER_SIZE))
+    if pick == 0 { h.put_u32_le(8, value.to_u32()) }
+    if pick == 1 { h.put_u32_le(12, value.to_u32()) }
+    if pick == 2 { h.put_u64_le(44, value) }
+    let crc: u32 = std.hash.crc32(h.view_range(0, 40))
+    h.put_u32_le(40, crc)
+    h.into_vec()
+}
+
+priv fn fmt_wal_with_header(move wal: Vec<u8>, move header: Vec<u8>) -> Vec<u8> {
+    let body = std.bytes.Bytes.from_vec(move wal)
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let hb = std.bytes.Bytes.from_vec(move header)
+    out.push_bytes(hb.view_of())
+    out.push_bytes(body.view_range(WAL_HEADER_SIZE, body.len()))
+    out.into_vec()
+}
+
+test "readable WAL header from an unsupported version, page size or format is refused, not reset" {
+    provide { std.sys.MemFs, ShmLockSys } {
+        let path = "/crash-fmt.db"
+        let wal_path = "$path-wal"
+        let page = cr_page(61)
+        let e = Engine.open(path)?
+        let tx = e.begin_write(.Snapshot)?
+        tx.write(1, page.view_of())?
+        check_no_conflict(e.commit(move tx)?)
+        Engine.close(move e)
+        let wal = std.sys.Fs.read(wal_path)?
+        assert wal.len() > WAL_HEADER_SIZE
+
+        // Headers this build writes carry the current format stamp.
+        let written = std.bytes.Bytes.from_vec(move wal.clone())
+        assert get_u64_le(written.view_of(), 44) == WAL_FORMAT_VERSION
+
+        // A valid header with a legacy (zero) stamp still opens and replays.
+        let legacy = fmt_wal_with_header(move wal.clone(), fmt_patched_header(wal, 2, 0))
+        std.sys.Fs.write(wal_path, legacy)?
+        let e0 = Engine.open(path)?
+        assert e0.latest_txid() == 1
+        let r0 = e0.begin_read()?
+        assert r0.read(e0, 1)? == page
+        e0.end_read(move r0)
+        Engine.close(move e0)
+
+        // WAL version 3, 8192-byte pages and format stamp 99 are all readable
+        // headers this build cannot interpret: refuse the open and leave every
+        // record byte untouched (nothing is truncated or reset).
+        let pick: u64 = 0
+        while pick < 3 {
+            let value: u64 = if pick == 0 { 3 } else if pick == 1 { 8192 } else { 99 }
+            let refused = fmt_wal_with_header(move wal.clone(), fmt_patched_header(wal, pick, value))
+            std.sys.Fs.write(wal_path, refused)?
+            let opened: Result<Engine, Error> = try { .Ok(Engine.open(path)?) } catch { err => .Err(err) }
+            match opened {
+                .Ok(unexpected) => {
+                    Engine.close(move unexpected)
+                    assert false
+                },
+                .Err(Error.Sql { msg }) => assert msg.contains("unsupported WAL format"),
+                .Err(_) => assert false,
+            }
+            let after = std.sys.Fs.read(wal_path)?
+            assert after.len() == refused.len()
+            assert after == refused
+            pick += 1
+        }
+
+        // A torn header (bad CRC) keeps the documented recovery: reset to main.
+        let torn = std.bytes.Bytes.from_vec(fmt_patched_header(wal, 2, 0))
+        torn.set(20, torn.byte(20) ^ 0xffu8)
+        std.sys.Fs.write(wal_path, torn.into_vec())?
+        let e1 = Engine.open(path)?
+        assert e1.latest_txid() == 0
+        Engine.close(move e1)
+        assert std.sys.Fs.stat(wal_path)?.len == WAL_HEADER_SIZE
+    }
+}
+
 test "main-file checksum sidecar detects corrupted checkpointed pages" {
     provide { std.sys.MemFs, ShmLockSys } {
         let path = "/checksum.db"

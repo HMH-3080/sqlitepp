@@ -297,6 +297,34 @@ class SqlppDBAPITest(unittest.TestCase):
             again = conn.execute("EXPLAIN QUERY PLAN SELECT id FROM ep WHERE a = ? ORDER BY b DESC", (2,)).fetchall()
             self.assertIn("USE INDEX ep_ab FOR ORDER BY", again[1][3])
 
+    def test_transact_retries_typed_conflicts_only(self):
+        with sqlpp.connect(self.db, shared=True) as conn:
+            conn.execute("CREATE TABLE tr (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            calls = {"n": 0}
+
+            def flaky(c):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise sqlpp.OperationalError("synthetic conflict", sqlpp.SQLPP_CONFLICT)
+                c.execute("INSERT INTO tr VALUES (1, 7)")
+                return 42
+
+            self.assertEqual(conn.transact(flaky), 42)
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(conn.execute("SELECT v FROM tr WHERE id = 1").fetchone(), (7,))
+            self.assertTrue(sqlpp.is_retryable(sqlpp.OperationalError("x", sqlpp.SQLPP_BUSY)))
+            self.assertFalse(sqlpp.is_retryable(sqlpp.OperationalError("x", sqlpp.SQLPP_SQL)))
+
+            calls2 = {"n": 0}
+
+            def bad(c):
+                calls2["n"] += 1
+                raise sqlpp.DatabaseError("syntax error", sqlpp.SQLPP_SQL)
+
+            with self.assertRaises(sqlpp.DatabaseError):
+                conn.transact(bad)
+            self.assertEqual(calls2["n"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

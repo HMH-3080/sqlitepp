@@ -240,7 +240,7 @@ test "prepared runtime params: aggregates, HAVING, GROUP/ORDER, subqueries, CTE,
         // Explicit transaction handle with parameter reuse.
         let txupd = prepare_sql("UPDATE a SET val = ? WHERE id = ?")?
         let tx = db.begin_tx(.Snapshot)?
-        assert pr_affected(tx.exec_prepared(db, txupd, [Value.Int(777), Value.Int(1)])?)? == 1
+        assert pr_affected(tx.exec_prepared(mut db, txupd, [Value.Int(777), Value.Int(1)])?)? == 1
         db.rollback_tx(move tx)
         let rafter = pr_rows(db.exec("SELECT val FROM a WHERE id = 1")?)?
         assert rafter.len() == 1 && pr_is_int(rafter[0][0], 10)

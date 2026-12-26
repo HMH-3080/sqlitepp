@@ -135,6 +135,33 @@ Tmpfs historical headline (`16 × 2000` on `/tmp`): 39,279 / 42,118 / 33,043 tx/
 SQLite3 26,220 / 24,738 / 23,118 (1.50×/1.70×/1.43×); full history/caveats in
 [../BENCHMARKS.md](../BENCHMARKS.md).
 
+### Multi-writer conflict probes: `--bench-mw2`, `mw_probe.py`, `ckpt_probe.py`
+
+The sections above use UPDATE-only phases that rarely conflict. These probes
+exercise the workloads that do — inserts that let the engine pick the rowid,
+indexed inserts, a steady-state insert+delete queue (freelist traffic), and
+writers sharing the global lock with readers:
+
+```sh
+/tmp/sqlpp --bench-mw2 16 300        # ids / auto / indexed / queue / mixed phases
+python3 examples/mw_probe.py --workers 16 --txns 300 --per-tx 8
+python3 examples/ckpt_probe.py       # checkpoint ms vs database size
+```
+
+`mw_probe.py` runs explicit transactions per worker process and retries a
+transaction whose COMMIT aborts with a conflict, reporting conflicts/tx,
+throughput, and a row-count check per workload (`upd_disjoint`, `ins_explicit`,
+`ins_auto`, `ins_autoinc`, `ins_indexed`, `queue`); a writer that loses
+`RETRY_LIMIT` (1000) commits in a row on one transaction is reported as
+`FAIL errors=['too many conflicts']` (writer starvation, see the Pass 4
+baseline in [../BENCHMARKS.md](../BENCHMARKS.md)). `--max-conflicts RATE` turns
+it into a gate (exit 1 above that median conflicts/tx). `ckpt_probe.py` grows
+one table in batches and times an explicit checkpoint after every second
+batch, showing whether checkpoint time tracks database size or only the pages
+changed. The comparison scripts (`compare_sqlite3.py`, `compare_heavy.py`)
+also accept `--busy-timeout MS` for SQLite's `busy_timeout`; the default `0`
+keeps the behavior behind the recorded results.
+
 ## 5) Realistic read-modify-write app test vs SQLite3 WAL
 
 Each worker owns a row, runs `SELECT → sleep think_us → UPDATE balance+1 → COMMIT`,

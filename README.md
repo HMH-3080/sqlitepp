@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-119%20Blood%20%2B%2029%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-135%20Blood%20%2B%2038%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="CI" src="https://github.com/HMH-3080/sqlitepp/actions/workflows/ci.yml/badge.svg">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
@@ -192,13 +192,13 @@ blood build sqlpp.main -o sqlpp
 # Run all checks
 blood check
 blood lint *.blood
-blood test          # 126 Blood tests
+blood test          # 135 Blood tests
 
 # Stateful C ABI library + header
 blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
 ```
 
-**Drivers** (tests: 20 Python + 7 Node + 8 Go):
+**Drivers** (tests: 21 Python + 8 Node + 9 Go):
 
 ```sh
 # Python DB-API 2.0
@@ -219,7 +219,7 @@ node --test node/test/sqlpp.test.mjs
 ## 🧩 What works today
 
 ### Engine & storage
-- 4096-byte pages, WAL v2 with per-record CRC-32 + commit records, torn-tail/header recovery, snapshot reads.
+- 4096-byte pages, WAL v2 with per-record CRC-32 + commit records, torn-tail/header recovery, snapshot reads; a readable WAL header from an unsupported WAL version, page size or format stamp is refused with an explicit error instead of being reset.
 - Optimistic multi-writer commits (`Snapshot` / `Serializable`), first-committer page validation, Snapshot leaf merge for disjoint inline row updates on a shared leaf.
 - Main-file checksum sidecar (`-sum`, per-page CRC), poisoned-handle state on IO failures, directory fsync on open.
 - Online/incremental checkpoint at the oldest active snapshot horizon, compact WAL tail + consolidated lane file, snapshot-epoch lane GC, lane quota with automatic checkpoint (default 64 MiB).
@@ -232,7 +232,7 @@ node --test node/test/sqlpp.test.mjs
 - Scalar expressions across WHERE/JOIN ON/HAVING/GROUP BY/ORDER BY/SELECT projections/UPDATE SET (M7a-4): arithmetic `+ - * / %`, unary `-`, string concat `||`, parentheses, searched and simple-form `CASE [expr] WHEN ... THEN ... ELSE ... END`, `CAST(expr AS INTEGER|TEXT|REAL|BLOB)`, `COALESCE`/`IFNULL`/`NULLIF`, and functions `lower/upper/length/substr/trim/ltrim/rtrim/abs/round`; aggregate expressions like `SUM(x) + 1` in SELECT/HAVING/ORDER BY; `IN`/`BETWEEN`/`LIKE` with scalar left operands; `?` parameters bind inside expressions; arithmetic/string/comparison SQL NULL semantics (division/modulo by zero → NULL).
 - Queries: `SELECT [DISTINCT]`, `INNER/LEFT/RIGHT/FULL/CROSS JOIN`, comma joins and `USING(...)`, `WHERE` with three-valued NULL logic, uncorrelated & correlated `IN`/`EXISTS` and scalar subqueries (arbitrary scalar left sides), derived tables, non-recursive CTEs (`WITH`, multiple, column lists), views, `UNION`/`INTERSECT`/`EXCEPT` (`ALL`/`DISTINCT`), `GROUP BY`/`HAVING` over expressions, `COUNT/SUM/AVG/MIN/MAX` plus aggregate expressions, `ORDER BY` expressions/aggregates/aliases/ordinals and `LIMIT/OFFSET`, aliases/qualified columns.
 - DML: `INSERT` with column defaults/explicit `DEFAULT` and `ON CONFLICT ... DO NOTHING` / `DO UPDATE SET ... [WHERE ...]` using `excluded.col`; `UPDATE` supports expressions/IPK moves; `DELETE` supports scalar/correlated predicates; constraints (`CHECK`, immediate `FOREIGN KEY` restrict, `NOT NULL`, `UNIQUE`) enforced on writes.
-- Prepared statements with `?` bind parameters in values (including `DEFAULT`), `UPDATE`/UPSERT assignments/WHERE, `DELETE`/`SELECT` predicates, `IN`/`BETWEEN`, correlated/scalar subqueries, CTEs/views, JOIN `ON`, `LIKE` patterns and `LIMIT`/`OFFSET` (currently binds by cloning the AST per execution — plan cache is roadmap; identifiers/DDL remain literal-only).
+- Prepared statements with `?` bind parameters in values (including `DEFAULT`), `UPDATE`/UPSERT assignments/WHERE, `DELETE`/`SELECT` predicates, `IN`/`BETWEEN`, correlated/scalar subqueries, CTEs/views, JOIN `ON`, `LIKE` patterns and `LIMIT`/`OFFSET`; parameters are resolved at runtime against the borrowed parsed AST (identifiers/DDL remain literal-only; a cost-based plan cache is roadmap).
 - Constraints: `NOT NULL`, `UNIQUE` (auto single-column indexes), `DEFAULT`, `AUTOINCREMENT` (persistent monotonic sequence), column/table `CHECK`, immediate `FOREIGN KEY`/`REFERENCES` restrict enforcement.
 
 ### Embedding & tooling
@@ -335,7 +335,7 @@ sqlpp_close(conn);
 | `python/`, `node/`, `go/sqlpp/` | Python DB-API, Node N-API/addon JS wrapper, Go cgo package |
 | `examples/`, `examples/web/` | CLI/demo scripts, comparison harnesses, FastAPI/Express samples, k6 load tests + SQLite equivalents |
 | `site/` | Astro landing page and benchmark explorer (deployed to GitHub Pages, built by `.github/workflows/deploy-pages.yml`) |
-| `*_tests.blood` | 126 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API/prepared runtime) |
+| `*_tests.blood` | 135 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API/prepared runtime) |
 | `.github/` | CI workflow (`ci.yml`), issue templates, pull request template, Pages deploy |
 | `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `RELEASING.md`, `CODE_OF_CONDUCT.md` | License, release history, contribution workflow, vulnerability disclosure, release process, community standards |
 | `DESIGN.md`, `BENCHMARKS.md` | architecture/file formats/limits and full benchmark history/methodology |

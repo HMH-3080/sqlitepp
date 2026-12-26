@@ -159,3 +159,17 @@ test "free page codec records next pointer and rejects bad magic" {
     } catch { err => .Some(err) }
     assert t_is_corrupt(res)
 }
+
+test "meta page v2 round-trips seq_hw and legacy pages decode as zero" {
+    let p = encode_meta_page_seq(42, 513)
+    match decode_meta_page_full(p) {
+        .Some((root, seq)) => assert root == 42 && seq == 513,
+        .None => assert false,
+    }
+    assert decode_meta_page(p) == .Some(42)
+    let legacy = encode_meta_page(7)
+    match decode_meta_page_full(legacy) {
+        .Some((root, seq)) => assert root == 7 && seq == 0,
+        .None => assert false,
+    }
+}

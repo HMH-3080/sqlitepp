@@ -127,8 +127,8 @@ test "SQL explicit transactions: disjoint tables both commit" {
 
         let tx1 = db.begin_tx(.Snapshot)?
         let tx2 = db.begin_tx(.Snapshot)?
-        t_changed(tx1.exec(db, "INSERT INTO a VALUES (2, 'a2')")?)?
-        t_changed(tx2.exec(db, "INSERT INTO b VALUES (2, 'b2')")?)?
+        t_changed(tx1.exec(mut db, "INSERT INTO a VALUES (2, 'a2')")?)?
+        t_changed(tx2.exec(mut db, "INSERT INTO b VALUES (2, 'b2')")?)?
         let id1 = t_committed(db.commit_tx(move tx1)?)?
         let id2 = t_committed(db.commit_tx(move tx2)?)?
         assert id2 == id1 + 1
@@ -155,8 +155,8 @@ test "SQL writers on the same table conflict, then auto-commit retries" {
 
         let tx1 = db.begin_tx(.Snapshot)?
         let tx2 = db.begin_tx(.Snapshot)?
-        t_changed(tx1.exec(db, "INSERT INTO t VALUES (2)")?)?
-        t_changed(tx2.exec(db, "INSERT INTO t VALUES (3)")?)?
+        t_changed(tx1.exec(mut db, "INSERT INTO t VALUES (2)")?)?
+        t_changed(tx2.exec(mut db, "INSERT INTO t VALUES (3)")?)?
         let _ = t_committed(db.commit_tx(move tx1)?)?
         assert t_conflict(db.commit_tx(move tx2)?)
 
@@ -266,8 +266,8 @@ test "SQL concurrent UPDATE/DELETE on disjoint tables commit, same table conflic
 
         let tx1 = db.begin_tx(.Snapshot)?
         let tx2 = db.begin_tx(.Snapshot)?
-        assert t_affected(tx1.exec(db, "UPDATE p SET id = 2 WHERE id = 1")?)? == 1
-        assert t_affected(tx2.exec(db, "UPDATE q SET id = 5 WHERE id = 1")?)? == 1
+        assert t_affected(tx1.exec(mut db, "UPDATE p SET id = 2 WHERE id = 1")?)? == 1
+        assert t_affected(tx2.exec(mut db, "UPDATE q SET id = 5 WHERE id = 1")?)? == 1
         let _ = t_committed(db.commit_tx(move tx1)?)?
         let _ = t_committed(db.commit_tx(move tx2)?)?
         let (_, rp) = t_rows(db.exec("SELECT id FROM p")?)?
@@ -277,8 +277,8 @@ test "SQL concurrent UPDATE/DELETE on disjoint tables commit, same table conflic
 
         let tx3 = db.begin_tx(.Snapshot)?
         let tx4 = db.begin_tx(.Snapshot)?
-        assert t_affected(tx3.exec(db, "DELETE FROM p WHERE id = 2")?)? == 1
-        assert t_affected(tx4.exec(db, "UPDATE p SET id = 9 WHERE id = 2")?)? == 1
+        assert t_affected(tx3.exec(mut db, "DELETE FROM p WHERE id = 2")?)? == 1
+        assert t_affected(tx4.exec(mut db, "UPDATE p SET id = 9 WHERE id = 2")?)? == 1
         let _ = t_committed(db.commit_tx(move tx3)?)?
         assert t_conflict(db.commit_tx(move tx4)?)
         let (_, rp2) = t_rows(db.exec("SELECT id FROM p")?)?
@@ -354,7 +354,7 @@ test "SQL B-tree tables order by INTEGER PRIMARY KEY, reject duplicates and spli
         let i: u64 = 0
         while i < 160 {
             let sql: str = "INSERT INTO kv VALUES (${1000 + i}, '${long}')"
-            t_changed(tx.exec(db, sql)?)?
+            t_changed(tx.exec(mut db, sql)?)?
             i += 1
         }
         let _ = t_committed(db.commit_tx(move tx)?)?
@@ -450,8 +450,8 @@ test "SQL rollback hides buffered writes that were visible inside the tx" {
 
         t_changed(db.exec("CREATE TABLE r (id INTEGER, v TEXT)")?)?
         let tx = db.begin_tx(.Snapshot)?
-        t_changed(tx.exec(db, "INSERT INTO r VALUES (1, 'one')")?)?
-        let (_, inside) = t_rows(tx.exec(db, "SELECT * FROM r")?)?
+        t_changed(tx.exec(mut db, "INSERT INTO r VALUES (1, 'one')")?)?
+        let (_, inside) = t_rows(tx.exec(mut db, "SELECT * FROM r")?)?
         assert inside.len() == 1
         assert t_is_int(inside[0][0], 1) && t_is_text(inside[0][1], "one")
         db.rollback_tx(move tx)
@@ -477,7 +477,7 @@ test "SQL DELETE merges leaves, freelist reuses pages and VACUUM compacts" {
         let i: u64 = 0
         while i < 100 {
             let sql: str = "INSERT INTO big VALUES (${i + 1}, '${long}')"
-            t_changed(tx.exec(db, sql)?)?
+            t_changed(tx.exec(mut db, sql)?)?
             i += 1
         }
         let _ = t_committed(db.commit_tx(move tx)?)?
@@ -499,7 +499,7 @@ test "SQL DELETE merges leaves, freelist reuses pages and VACUUM compacts" {
         let j: u64 = 0
         while j < 60 {
             let sql: str = "INSERT INTO big VALUES (${101 + j}, '${long}')"
-            t_changed(tx2.exec(db, sql)?)?
+            t_changed(tx2.exec(mut db, sql)?)?
             j += 1
         }
         let _ = t_committed(db.commit_tx(move tx2)?)?
@@ -564,9 +564,9 @@ test "SQL VACUUM conflicts with a concurrent writer on old pages" {
         t_changed(db.exec("INSERT INTO cv VALUES (1, 'old')")?)?
 
         let tv = db.begin_tx(.Snapshot)?
-        t_changed(tv.exec(db, "VACUUM")?)?
+        t_changed(tv.exec(mut db, "VACUUM")?)?
         let tu = db.begin_tx(.Snapshot)?
-        assert t_affected(tu.exec(db, "UPDATE cv SET v = 'new' WHERE id = 1")?)? == 1
+        assert t_affected(tu.exec(mut db, "UPDATE cv SET v = 'new' WHERE id = 1")?)? == 1
         // Vacuum commits first; the concurrent update touched a pre-vacuum
         // page that VACUUM rewrote/touched, so it must conflict and retry.
         let _ = t_committed(db.commit_tx(move tv)?)?
@@ -827,7 +827,7 @@ test "SQL secondary index B-trees split, merge and compact under bulk writes and
             let val = "v"
             val.push_i64(kk)
             let sql: str = "INSERT INTO big VALUES (${i}, ${kk}, '${val}')"
-            t_changed(tx.exec(db, sql)?)?
+            t_changed(tx.exec(mut db, sql)?)?
             i += 1
         }
         let _ = t_committed(db.commit_tx(move tx)?)?
@@ -867,7 +867,7 @@ test "SQL secondary index B-trees split, merge and compact under bulk writes and
             let val = "v"
             val.push_i64(kk)
             let sql: str = "INSERT INTO big VALUES (${j}, ${kk}, '${val}')"
-            t_changed(tx2.exec(db, sql)?)?
+            t_changed(tx2.exec(mut db, sql)?)?
             j += 1
         }
         let _ = t_committed(db.commit_tx(move tx2)?)?
@@ -1066,7 +1066,7 @@ test "SQL large secondary index rowid list overflows, shrinks and reuses pages" 
         let i: u64 = 1
         while i <= 520 {
             let sql: str = "INSERT INTO dups VALUES (${i}, 1)"
-            t_changed(tx.exec(db, sql)?)?
+            t_changed(tx.exec(mut db, sql)?)?
             i += 1
         }
         let _ = t_committed(db.commit_tx(move tx)?)?
@@ -1088,7 +1088,7 @@ test "SQL large secondary index rowid list overflows, shrinks and reuses pages" 
         let j: u64 = 521
         while j <= 1020 {
             let sql: str = "INSERT INTO dups VALUES (${j}, 1)"
-            t_changed(tx2.exec(db, sql)?)?
+            t_changed(tx2.exec(mut db, sql)?)?
             j += 1
         }
         let _ = t_committed(db.commit_tx(move tx2)?)?
@@ -1237,7 +1237,14 @@ test "SQL COMMIT conflict reports an error and clears the session" {
         assert t_affected(db2.exec("UPDATE t SET v = 'two' WHERE id = 1")?)? == 1
         t_changed(db1.exec("COMMIT")?)?
         // db2's session commit sees the conflict, consumes the transaction and clears it.
-        assert t_sql_fails(mut db2, "COMMIT")?
+        let commit_err: Option<Error> = try {
+            let _ = db2.exec("COMMIT")?
+            .None
+        } catch { err => .Some(err) }
+        match commit_err {
+            .Some(Error.Conflict) => {},
+            _ => assert false,
+        }
         assert t_sql_fails(mut db2, "ROLLBACK")?
         let (_, r_after) = t_rows(db2.exec("SELECT v FROM t WHERE id = 1")?)?
         assert r_after.len() == 1 && t_is_text(r_after[0][0], "one")
@@ -2179,13 +2186,13 @@ test "prepared statements bind parameters across DML, WHERE, subqueries and reus
 
         // Reuse inside an explicit transaction and rollback.
         let tx = db.begin_tx(.Snapshot)?
-        let tx_ins = tx.exec_prepared(db, ins, [Value.Int(3), Value.Text("cc"), Value.Null])?
+        let tx_ins = tx.exec_prepared(mut db, ins, [Value.Int(3), Value.Text("cc"), Value.Null])?
         t_changed(tx_ins)?
-        let tx_upd = tx.exec_prepared(db, upd, [Value.Text("rolled"), Value.Int(99), Value.Int(1)])?
+        let tx_upd = tx.exec_prepared(mut db, upd, [Value.Text("rolled"), Value.Int(99), Value.Int(1)])?
         assert t_affected(tx_upd)? == 1
         t_committed(db.commit_tx(move tx)?)?
         let tx2 = db.begin_tx(.Snapshot)?
-        let tx_upd2 = tx2.exec_prepared(db, upd, [Value.Text("gone"), Value.Int(98), Value.Int(1)])?
+        let tx_upd2 = tx2.exec_prepared(mut db, upd, [Value.Text("gone"), Value.Int(98), Value.Int(1)])?
         assert t_affected(tx_upd2)? == 1
         db.rollback_tx(move tx2)
 
@@ -2228,7 +2235,7 @@ test "prepared statements bind parameters across DML, WHERE, subqueries and reus
         let begin_prep = prepare_sql("BEGIN")?
         let tx3 = db.begin_tx(.Snapshot)?
         let rejected: bool = try {
-            let _ = tx3.exec_prepared(db, begin_prep, [])?
+            let _ = tx3.exec_prepared(mut db, begin_prep, [])?
             false
         } catch { Error.Sql { .. } => true, err => fail err }
         assert rejected
@@ -2270,12 +2277,12 @@ test "zero-parameter prepared statements reuse the AST across auto-commit and tr
 
         // Explicit transaction commit + rollback reuse the same prepared statements.
         let tx = db.begin_tx(.Snapshot)?
-        let (_, tx_rows) = t_rows(tx.exec_prepared(db, sel, [])?)?
+        let (_, tx_rows) = t_rows(tx.exec_prepared(mut db, sel, [])?)?
         assert tx_rows.len() == 2
         let _ = t_committed(db.commit_tx(move tx)?)?
 
         let tx2 = db.begin_tx(.Snapshot)?
-        let (_, tx2_rows) = t_rows(tx2.exec_prepared(db, sel, [])?)?
+        let (_, tx2_rows) = t_rows(tx2.exec_prepared(mut db, sel, [])?)?
         assert tx2_rows.len() == 2
         db.rollback_tx(move tx2)
         let (_, after) = t_rows(db.exec_prepared(sel, [])?)?
@@ -2303,8 +2310,8 @@ test "Snapshot leaf merge commits disjoint row updates on one leaf and conflicts
         // Both snapshot the same single leaf page, then update different rows.
         let tx1 = db1.begin_tx(.Snapshot)?
         let tx2 = db2.begin_tx(.Snapshot)?
-        assert t_affected(tx1.exec(db1, "UPDATE lm SET v = 'one' WHERE id = 1")?)? == 1
-        assert t_affected(tx2.exec(db2, "UPDATE lm SET v = 'two' WHERE id = 2")?)? == 1
+        assert t_affected(tx1.exec(mut db1, "UPDATE lm SET v = 'one' WHERE id = 1")?)? == 1
+        assert t_affected(tx2.exec(mut db2, "UPDATE lm SET v = 'two' WHERE id = 2")?)? == 1
         let _ = t_committed(db1.commit_tx(move tx1)?)?
         // Row-level leaf merge keeps tx1's row 1 change and applies tx2's row 2.
         let _ = t_committed(db2.commit_tx(move tx2)?)?
@@ -2326,16 +2333,16 @@ test "Snapshot leaf merge commits disjoint row updates on one leaf and conflicts
         // Updating the same key concurrently must still conflict.
         let tx3 = db1.begin_tx(.Snapshot)?
         let tx4 = db2.begin_tx(.Snapshot)?
-        assert t_affected(tx3.exec(db1, "UPDATE lm SET v = 'a' WHERE id = 1")?)? == 1
-        assert t_affected(tx4.exec(db2, "UPDATE lm SET v = 'b' WHERE id = 1")?)? == 1
+        assert t_affected(tx3.exec(mut db1, "UPDATE lm SET v = 'a' WHERE id = 1")?)? == 1
+        assert t_affected(tx4.exec(mut db2, "UPDATE lm SET v = 'b' WHERE id = 1")?)? == 1
         let _ = t_committed(db1.commit_tx(move tx3)?)?
         assert t_conflict(db2.commit_tx(move tx4)?)
 
         // Serializable transactions stay page-level strict even for disjoint keys.
         let tx5 = db1.begin_tx(.Serializable)?
         let tx6 = db2.begin_tx(.Snapshot)?
-        assert t_affected(tx6.exec(db2, "UPDATE lm SET v = 'three' WHERE id = 3")?)? == 1
-        assert t_affected(tx5.exec(db1, "UPDATE lm SET v = 'two-b' WHERE id = 2")?)? == 1
+        assert t_affected(tx6.exec(mut db2, "UPDATE lm SET v = 'three' WHERE id = 3")?)? == 1
+        assert t_affected(tx5.exec(mut db1, "UPDATE lm SET v = 'two-b' WHERE id = 2")?)? == 1
         let _ = t_committed(db2.commit_tx(move tx6)?)?
         assert t_conflict(db1.commit_tx(move tx5)?)
     }
@@ -2355,7 +2362,7 @@ test "multi-row UPDATE batches leaf replacement and keeps secondary indexes in s
         let i: u64 = 1
         while i <= 30 {
             let sql: str = "INSERT INTO bt VALUES (${i}, 'v_${i}')"
-            t_changed(tx.exec(db, sql)?)?
+            t_changed(tx.exec(mut db, sql)?)?
             i += 1
         }
         t_committed(db.commit_tx(move tx)?)?
@@ -2405,11 +2412,11 @@ test "explicit SqlTx catalog cache invalidates across splits and DDL" {
         let i: u64 = 1
         while i <= 260 {
             let sql: str = "INSERT INTO cache_t VALUES (${i}, 'row_${i}')"
-            t_changed(tx.exec(db, sql)?)?
+            t_changed(tx.exec(mut db, sql)?)?
             i += 1
         }
         // DDL/DML inside the same explicit transaction after the cache is warm.
-        t_changed(tx.exec(db, "UPDATE cache_t SET v = 'changed' WHERE id >= 100 AND id <= 150")?)? 
+        t_changed(tx.exec(mut db, "UPDATE cache_t SET v = 'changed' WHERE id >= 100 AND id <= 150")?)? 
         // commit explicit tx
         t_committed(db.commit_tx(move tx)?)?
         let (_, rc) = t_rows(db.exec("SELECT COUNT(*) FROM cache_t")?)?
@@ -2419,8 +2426,8 @@ test "explicit SqlTx catalog cache invalidates across splits and DDL" {
 
         // DDL inside an explicit transaction invalidates cache and changes schema.
         let tx2 = db.begin_tx(.Snapshot)?
-        t_changed(tx2.exec(db, "CREATE TABLE cache_extra (id INTEGER PRIMARY KEY, x TEXT)")?)? 
-        t_changed(tx2.exec(db, "INSERT INTO cache_extra VALUES (1, 'a')")?)? 
+        t_changed(tx2.exec(mut db, "CREATE TABLE cache_extra (id INTEGER PRIMARY KEY, x TEXT)")?)? 
+        t_changed(tx2.exec(mut db, "INSERT INTO cache_extra VALUES (1, 'a')")?)? 
         t_committed(db.commit_tx(move tx2)?)?
         let (_, re) = t_rows(db.exec("SELECT x FROM cache_extra WHERE id = 1")?)?
         assert re.len() == 1 && t_is_text(re[0][0], "a")
@@ -3390,8 +3397,8 @@ test "Snapshot leaf merge combines disjoint inserts on one leaf and conflicts du
         // Both snapshot the same leaf and append different new keys.
         let tx1 = db1.begin_tx(.Snapshot)?
         let tx2 = db2.begin_tx(.Snapshot)?
-        t_changed(tx1.exec(db1, "INSERT INTO li VALUES (10, 'ten')")?)?
-        t_changed(tx2.exec(db2, "INSERT INTO li VALUES (11, 'eleven')")?)?
+        t_changed(tx1.exec(mut db1, "INSERT INTO li VALUES (10, 'ten')")?)?
+        t_changed(tx2.exec(mut db2, "INSERT INTO li VALUES (11, 'eleven')")?)?
         let _ = t_committed(db1.commit_tx(move tx1)?)?
         let _ = t_committed(db2.commit_tx(move tx2)?)?
         let (_, rows) = t_rows(db1.exec("SELECT id, v FROM li ORDER BY id")?)?
@@ -3403,8 +3410,8 @@ test "Snapshot leaf merge combines disjoint inserts on one leaf and conflicts du
         // New duplicate keys on the same leaf must still conflict (even if values match).
         let tx3 = db1.begin_tx(.Snapshot)?
         let tx4 = db2.begin_tx(.Snapshot)?
-        t_changed(tx3.exec(db1, "INSERT INTO li VALUES (20, 'same')")?)?
-        t_changed(tx4.exec(db2, "INSERT INTO li VALUES (20, 'same')")?)?
+        t_changed(tx3.exec(mut db1, "INSERT INTO li VALUES (20, 'same')")?)?
+        t_changed(tx4.exec(mut db2, "INSERT INTO li VALUES (20, 'same')")?)?
         let _ = t_committed(db1.commit_tx(move tx3)?)?
         assert t_conflict(db2.commit_tx(move tx4)?)
         let (_, rows2) = t_rows(db1.exec("SELECT COUNT(*) FROM li WHERE id = 20")?)?
@@ -3413,8 +3420,8 @@ test "Snapshot leaf merge combines disjoint inserts on one leaf and conflicts du
         // A concurrent update to a base key plus a new key also merges.
         let tx5 = db1.begin_tx(.Snapshot)?
         let tx6 = db2.begin_tx(.Snapshot)?
-        t_changed(tx5.exec(db1, "UPDATE li SET v = 'updated' WHERE id = 1")?)?
-        t_changed(tx6.exec(db2, "INSERT INTO li VALUES (30, 'new')")?)?
+        t_changed(tx5.exec(mut db1, "UPDATE li SET v = 'updated' WHERE id = 1")?)?
+        t_changed(tx6.exec(mut db2, "INSERT INTO li VALUES (30, 'new')")?)?
         let _ = t_committed(db1.commit_tx(move tx5)?)?
         let _ = t_committed(db2.commit_tx(move tx6)?)?
         let (_, rows3) = t_rows(db1.exec("SELECT v FROM li WHERE id IN (1, 30) ORDER BY id")?)?
@@ -3436,8 +3443,8 @@ test "Snapshot leaf merge conflicts when both writers change the same key to the
         match Db.checkpoint(mut db1)? { .Done { .. } => {}, .Busy => assert false }
         let tx1 = db1.begin_tx(.Snapshot)?
         let tx2 = db2.begin_tx(.Snapshot)?
-        t_changed(tx1.exec(db1, "UPDATE sv SET bal = 99 WHERE id = 1")?)?
-        t_changed(tx2.exec(db2, "UPDATE sv SET bal = 99 WHERE id = 1")?)?
+        t_changed(tx1.exec(mut db1, "UPDATE sv SET bal = 99 WHERE id = 1")?)?
+        t_changed(tx2.exec(mut db2, "UPDATE sv SET bal = 99 WHERE id = 1")?)?
         let _ = t_committed(db1.commit_tx(move tx1)?)?
         assert t_conflict(db2.commit_tx(move tx2)?)
         let (_, rows) = t_rows(db1.exec("SELECT bal FROM sv WHERE id = 1")?)?

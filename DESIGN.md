@@ -183,6 +183,95 @@ Done in M4zh (per-table root metadata pages off catalog page 0):
 - Result: root splits on separate tables no longer write shared catalog page 0; heavy `batch_insert` conflicts go 56 → **0**. Fresh M4zh: heavy `16×300×32` batch_tables 26,162 vs SQLite 28,982 (0.90×), batch_shared 21,529 vs 23,896 (0.90×), batch_insert 10,500 vs 10,040 (1.05× ahead), all 0 conflicts vs 68k/88k/299k SQLite busy retries. Short `16×2000`: disjoint 27,063 vs 26,410 (1.02×), ranges 27,585 vs 25,141 (1.10×), hot 24,906 vs 24,713 (1.01×), all 0 conflicts.
 - Test: shared concurrent inserts into two tables (80 rows each, force root splits) commit together with 0 conflicts and exact counts; suite **90 tests**.
 
+Done in Pass 4 B1 (batched shared rowid allocator):
+
+- Table meta pages are `TMET` v2: root at offset 8 (unchanged), reserved u32 = 2, `seq_hw` (next unreserved rowid) at offset 16. Legacy pages decode with `seq_hw = 0` and upgrade on first reservation; old readers ignore the new fields. `write_catalog_roots` preserves `seq_hw` when rewriting a table root (`meta_seq_of`), and `exec_vacuum` carries each table's `seq_hw` into its newly allocated meta page (captured before the bulk build reuses page ids).
+- Shared mode only: automatic rowids (IPK NULL and hidden-rowid tables, plain and UPSERT inserts) draw from a per-connection batch of 512 reserved against `seq_hw` (`lo = max(seq_hw, max_rowid + 1)`, `seq_hw = lo + 512`). The reservation is written inside the reserving transaction and adopted into `Db.rowid_batches` only on successful commit; `SqlTx.batches_at_begin` / `Db.session_batches` snapshots restore the pre-transaction batches on conflict or rollback, so a discarded reservation is never reused by its own connection while another connection may safely reserve the same range. Draws skip ids already taken by explicit inserts. `AUTOINCREMENT` tables in shared mode no longer write page-0 `autoinc_next`, so `seq_hw` alone guarantees no reuse (this removes the Phase A page-0 starvation). Non-shared mode is unchanged (`max+1`, page-0 `autoinc_next`).
+- Shared-mode automatic ids are unique and never reused but may have batch gaps; seed values are not consecutive across connections.
+- Tests: meta v2 round-trip + legacy decode; interleaved multi-connection auto/AUTOINCREMENT inserts unique; explicit id inside a reserved batch skipped; `seq_hw` survives VACUUM + reopen (deleted tail ids are not reused); suite **132 tests**. Measurements in `BENCHMARKS.md` (Pass 4 phase B1).
+
+Done in Pass 4 B2 (batched shared page-id allocation):
+
+- `WriteTx` carries an alloc batch (`alloc_next`/`alloc_end`/`alloc_epoch`). Shared `extend_alloc_page` refills it by advancing the `<path>-alloc` counter by 32 under one main-lock acquisition (epoch captured inside the lock via `shm_epoch`), then hands ids out lock-free; a batch whose epoch no longer matches the shared epoch is discarded, so ids from a pre-checkpoint/pre-rebuild reservation are never handed out against a reset counter. Unused batch ids at transaction end become sparse gaps, as with the previous per-id reservations. Non-shared engines keep snapshot-relative `next_page` unchanged.
+- Measured neutral within noise on the B1 workloads (alloc lock hold is short); the gain is structural — 32× fewer lock acquisitions and counter round-trips in growth-heavy transactions. Test: solo-transaction batch hand-out is consecutive across refills and racing extenders never share an id; suite **133 tests**. Measurements in `BENCHMARKS.md` (Pass 4 phase B2).
+
+Done in Pass 4 B3 (batched freelist pull + deferred frees):
+
+- `btree_alloc_page` pulls up to 8 freelist pages per batch into `WriteTx.free_batch` (chain successor kept in `free_batch_succ`); page 0's head is advanced past the consumed prefix only at flush/commit via `effective_free_head`, so an unconsumed remainder stays linked through its untouched `FREE` stamps and a conflicted/rolled-back transaction loses nothing. `btree_free_page` defers into `WriteTx.free_pending`; `btree_flush_free_pending` stamps and links the batch in one page-0 update at 32 pending, on allocation demand, at `VACUUM` entry, and at `Engine.commit` before lane staging. Within a transaction the catalog freelist head reflects flushed frees only (allocation demand flushes first).
+- Measured neutral and the `queue` acceptance target (≤0.4 conflicts/tx) was **not** met: every queue transaction still publishes freelist state to page 0 once at commit, and that single validated page write is the conflict source. The structural fix — freelist head in lock-published shared state instead of a page-0 write — is deferred to the C2 shm-v2 work. Tests: freed pages reused without file growth incl. the sub-batch commit-flush case; suite **134 tests**. Measurements in `BENCHMARKS.md` (Pass 4 phase B3).
+
+Pass 4 B4 (fanout raise) was evaluated and rejected: raising
+`MAX_INTERNAL_KEYS` from 16 to 64 or 250 multiplies insert-growth
+conflicts in `--bench-mw2` (ids conflicts ~116 → ~394 → ~1,362) because
+separator updates concentrate on fewer shared internal pages under
+page-level optimistic validation. The constant stays 16; revisit only
+if the conflict model changes (e.g. row-level Serializable). Details in
+`BENCHMARKS.md` (Pass 4 phase B4).
+
+Done in Pass 4 C1 (commit-path hygiene):
+
+- Merged-publish CRC: `resolve_conflicts` records rewritten leaf pages in
+  `WriteTx.merged_pages`; the WAL-pages publish path in `publish_lane_tx`
+  recomputes CRC only for those pages and reuses staged CRCs elsewhere
+  (WAL-direct mode has no staged CRCs and still computes each page once).
+  Measured `std.hash.crc32` at ≤~0.5 µs per 4 KiB page (temporary probe).
+- Shared `refresh_locked` fast path: callers hold the main lock and
+  committers append WAL-index entries under the same lock, so unchanged
+  shared epoch + unchanged index size proves no commit landed since the
+  last refresh and skips the WAL `fstat` + header pread. Remaining
+  begin/commit cost at 16 writers is lock wait + snapshot registration
+  (C2/C3). Measurements in `BENCHMARKS.md` (Pass 4 phase C1).
+
+Done in Pass 4 C2 (shm v2 published frontier + registry in shm):
+
+- Append-only shm layout growth in `shm_lock.c` (4096 → 40960 file,
+  extended in place at open; every pre-C2 offset preserved): published
+  `(pub_last_txid, pub_wal_end)` frontier updated under the commit lock
+  (`shm_publish` from both publish paths, open recovery, and full
+  refresh), a zero-syscall `refresh_locked` fast path on a stable
+  matching pair at the same epoch, `fifo_next_ticket`/`fifo_now_serving`
+  words reserved for C3, and the snapshot registry moved into shm
+  (1024 slots, hint-first claim with dead-owner reclaim, per-slot epoch
+  arrays split `snap_epochs[256]` + `snap_epochs_hi[768]`; the 256-slot
+  `<path>-snaps` file remains the no-mmap fallback). Moving the
+  freelist head into shm is deferred to a separate C2b step: it needs a
+  crash-recovery rebuild of the head (a stale head can point at a live
+  page after a lost WAL transaction), unlike the registry/frontier
+  fields which are safe to republish from recovered state.
+- Tests: 300 simultaneous snapshots (impossible under the file registry),
+  dead-owner shm test updated to the 40960 mapping; suite **135 tests**.
+  Measurements in `BENCHMARKS.md` (Pass 4 phase C2).
+
+Pass 4 C3 (FIFO ticket lock) was evaluated and rejected: strict ticket
+order collapsed profile throughput at 16 writers from ~41K to
+14–19K tx/s (spin phase: 11–13K) because every handoff must wake one
+specific sleeper under oversubscription, while the previous unfair
+spin-then-futex lock lets any running waiter barge in with no wakeup
+latency. The original lock is restored; retained residue is the
+starttime-aware `/proc/<pid>/stat` liveness parser (`sqlpp_pid_dead2`,
+pid-only behavior for existing callers) and the reserved FIFO words in
+the layout. Details in `BENCHMARKS.md` (Pass 4 phase C3).
+
+Pass 4 E1a (typed errors + C API mapping; retry policy is the next
+slice): `Error` gains `Conflict` and `Busy` variants. Session-COMMIT
+conflicts and auto-commit retry exhaustion fail `Error.Conflict`;
+snapshot-registry capacity fails `Error.Busy`. C API `map_error` maps
+by variant (`SQLPP_CONFLICT`/`SQLPP_BUSY`), deleting the
+`msg.contains("conflict")` text match; header unchanged. Exhaustive
+error matches gained the two arms (compiler-enumerated). Verified via
+Python driver: session COMMIT conflict surfaces code -6. Details in
+`BENCHMARKS.md` (Pass 4 phase E1a).
+
+Pass 4 E1b (unified retry policy): auto-commit retries sleep with
+exponential backoff (50µs doubling, 2ms cap) plus clock jitter (16
+attempts, via new `sqlpp_sleep_us` in the ShmLockSys service); drivers
+classify by typed code only (`CONFLICT`/`BUSY`/`STALE`) and expose
+transaction helpers on the same schedule — Python
+`Connection.transact` + `is_retryable`, Node `transaction(fn, opts)`
+(Atomics.wait sync sleep), Go `Conn.Transact` + `IsRetryable`.
+Explicit-transaction caller loops are unchanged by design. Driver
+tests: 21 Python + 8 Node + 9 Go. E1 complete; E2 (rowid API) next.
+
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 
 - `Db` tracks `shared` mode; `Engine.close_in_place(mut e)` closes OS descriptors in place (without consuming the Engine) so `restore_from` can swap storage under an open Db handle.

@@ -53,7 +53,14 @@ python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tm
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 
 # Compare the same short multi-writer phases against SQLite3 WAL
+# (--busy-timeout MS changes only SQLite's busy_timeout; 0 = recorded behavior)
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+
+# Multi-writer workloads that do produce conflicts (16 workers x 300 tx):
+#   ids / auto / indexed / queue / mixed (writers + point-select readers)
+/tmp/sqlpp --bench-mw2 16 300
+python3 examples/mw_probe.py --workers 16 --txns 300   # conflicts per tx
+python3 examples/ckpt_probe.py                        # checkpoint time vs size
 ```
 
 ## 3. Single-process benchmark (`sqlpp --bench`)
@@ -412,7 +419,10 @@ layers inside each worker:
 - `exec_prepared`: `SqlTx.exec_prepared` (AST bind + SQL UPDATE execution)
 - `commit_tx`: `Db.commit_tx` (shared lock wait + refresh/validate + WAL append/sync + publish)
 
-Parent output also reports total wall time/tx/s. Fresh observed runs (after M4za: compact WAL-index sidecar `<path>-idx` for
+Parent output also reports total wall time/tx/s and the `commit breakdown` line
+(`lock`, `refresh`, `publish`, `wal_sync`, plus `crc`/`wal_write`/`idx_write`:
+final page checksums with WAL batch assembly, the WAL append and the WAL-index
+append, all inside the publish lock). Fresh observed runs (after M4za: compact WAL-index sidecar `<path>-idx` for
 shared refresh + 512-try adaptive lock + snapshot registry under main lock):
 
 ```text
@@ -645,6 +655,367 @@ Sqlite++ **771** (771/744/861) req/s, p50 7.02 ms, p95 18.99 ms, max 275.46 ms,
 85 retries vs SQLite3 WAL **418** (418/369/439) req/s, p50 0.31 ms, p95 5.14 ms,
 max 2,140.59 ms (ratio 1.84×); another pass measured 924 vs 383 req/s (2.41×).
 On the same pre-fix harness, tmpfs `8 × 100` gave 5,852 vs 1,523 req/s (0.26×).
+
+### Pass 4 baseline (2026-12-25): multi-writer matrix for `b99f513` + new probes
+
+Same host (tmpfs `/tmp`, `/dev/shm`; NVMe = local LUKS/btrfs `/home` scratch dir).
+Baseline binary built from `b99f513`; branch binary (`perf/pass4-baseline`) adds
+benchmark phases/probes and the WAL format gate only — no engine execution-path
+change. Protocol: median of 5 runs on tmpfs, median of 3 on NVMe (`16 × 200`
+per NVMe matrix run unless noted); a metric is flagged only outside
+`max(5%, baseline spread)` on tmpfs or 15% on NVMe. Raw outputs were kept
+outside the repo for this pass.
+
+**`--bench-writers <w> 2000` (tmpfs, tx/s, 0 conflicts in every run):**
+
+| workers | disjoint | ranges | hot |
+|---:|---:|---:|---:|
+| 1 | 53,870 | 45,636 | 53,735 |
+| 2 | 59,823 | 54,354 | 60,464 |
+| 4 | 57,850 | 54,998 | 52,342 |
+| 8 | 49,933 | 50,332 | 46,713 |
+| 16 | 43,669 | 48,143 | 41,497 |
+
+`--bench-scaling 300` (disjoint): 46,379 / 52,420 / 56,556 / 49,771 / 41,743 tx/s
+at 1/2/4/8/16 workers — throughput peaks at 4 workers and then declines.
+
+**`--bench-profile <w> 300` (tmpfs):** 45,565 / 55,778 / 46,085 / 42,098 tx/s at
+1/4/8/16 workers; `begin_tx` avg 3 / 23 / 48 / 107 µs and `commit_tx` avg
+9 / 29 / 64 / 144 µs (the commit path, mostly lock wait, is the scaling cost).
+
+**Heavy / app / compare (tmpfs medians):** `--bench-heavy 16 300 32`:
+tables 37,288 / shared 29,247 / insert 10,502 tx/s. `--bench-app 8 50 2000`:
+3,578 tx/s (avg 2,177 µs, max 2,671 µs). `compare_sqlite3.py` (`16 × 2000`):
+Sqlite++ disjoint/ranges/hot 41,532 / 46,296 / 41,641 tx/s vs SQLite3 WAL
+26,663 / 25,029 / 24,780 tx/s, 0 conflicts vs ~480–550k busy retries.
+`real_workload_bench.py` (4 × 5000, repeat 4): Sqlite++ 3,039 req/s (read p95
+8.20 ms, write p95 0.54 ms, 90 retries) vs SQLite3 13,599 req/s; invariants OK,
+final tables identical. `perf_gate.py`: PASS, Sqlite++ 3,047 req/s (floor 600).
+
+**Measured vs previously recorded (same host class, older samples):**
+
+| family | recorded | measured on `b99f513` |
+|---|---|---|
+| `--bench-writers 16 2000` disjoint/ranges/hot | 39,279 / 42,118 / 33,043 | 43,669 / 48,143 / 41,497 |
+| `--bench-heavy` tables/shared/insert | 29,268 / 24,505 / 7,510 | 37,288 / 29,247 / 10,502 |
+| `--bench-app 8 50 2000` | 3,593 | 3,578 |
+| `--bench-profile` w=1 / w=16 | 52,804 / 27,681 | 45,565 / 42,098 |
+| `real_workload_bench` | 2,855 | 3,039 |
+| NVMe `--bench-writers 16` (16×2000 recorded) | 788 / 668 / 698 | see below (16×200 matrix) |
+
+NVMe matrix (`16 × 200`, median of 3): disjoint 1,644 / ranges 1,575 / hot
+1,614 tx/s (one hot run outliers at 307 tx/s; spreads are wide, well above the
+15% band for single runs). NVMe `--bench-profile 16 200`: 1,338 tx/s,
+`begin_tx` 733 µs, `commit_tx` 9,032 µs (`wal_sync` 8,348 µs dominates).
+
+**New conflict-producing workloads (`--bench-mw2`, branch tool on this engine;
+16 writers × 300 tx, 8 rows/tx):** `ids` 23,244 tx/s (0.03 conflicts/tx);
+`auto` 2,853 (5.74); `indexed` 2,233 (6.48); `queue` 10,924 (0.70); `mixed`
+(8 writers + 8 point-select readers) 17,980 tx/s with 36,687 sel/s, vs
+writers-only 37,344 tx/s — concurrent readers roughly halve writer throughput.
+At 8 writers: `ids` 25,975 / `auto` 4,270 (3.72) / `indexed` 3,182 (4.29) /
+`queue` 11,486 (0.33).
+
+**`examples/mw_probe.py` like-for-like rerun (median of 5, conflicts/tx; tx/s):**
+16 writers — `upd_disjoint` 0.00 (12,107 base / 12,827 branch), `ins_explicit`
+0.33 (13,236 / 13,277), `ins_auto` 6.38/6.44 (1,949 / 1,929), `ins_autoinc`
+8.73/8.26 (2,100 / 2,093), `ins_indexed` 7.16/6.52 (1,326 / 1,278), `queue`
+0.95/0.88 (6,317 / 6,228). 8 writers — same workloads 0.00 / 0.17–0.18 /
+3.55–3.40 / 3.84–3.88 / 4.07–3.93 / 0.36–0.39 conflicts/tx, all within noise.
+(No `probe_*` comparison is made against the earlier one-off prototype numbers:
+upd_disjoint 12,799 / ins_explicit 13,772 / ins_auto 1,959 / ins_autoinc 2,071 /
+ins_indexed 1,256 / queue 5,788 tx/s at 16 writers — same conclusions.)
+
+**`examples/ckpt_probe.py` like-for-like (median of 5, checkpoint ms at
+40k/80k/120k/160k/200k rows):** baseline 28.9 / 34.7 / 39.5 / 45.2 / 49.6;
+branch (measured earlier in the same session) 34.6 / 44.2 / 45.6 / 52.7 / 58.3.
+Checkpoint time grows with main-file size (≈20 MB WAL tail each time); the
+branch-vs-baseline gap is confounded by host drift between the two windows
+(SQLite controls moved −19…−25% in the branch window) and is re-measured in
+the checkpoint pass (Phase D), not read as a regression here.
+
+**Reader interference (manual probe, 8 writers):** 14,559 tx/s alone →
+10,608 with 4 readers → 8,830 with 8 readers on the branch; baseline
+15,999 / 11,523 / 10,146. Readers share the global lock and slow writers
+roughly linearly.
+
+**Interleaved A/B re-check (branch, then baseline, alternating):**
+`perf_gate` ×3 pairs: branch 2,345 / 2,381 / 2,966 vs baseline
+2,760 / 2,498 / 3,026 req/s — both series trend upward pair over pair (host
+warm-up), so the first-in-pair position is confounded; medians 2,381 vs 2,760.
+`real_workload_bench` ×1 pair (repeat 4, alternate): branch runs
+2,953/3,112/2,990/3,033 vs baseline 3,014/3,062/3,061/3,091 req/s (script
+medians 3,033 vs 3,062, −0.9%; SQLite controls stable at 13.1–13.9k) — neutral.
+NVMe `--bench-writers 16 2000` ×2 pairs: branch disjoint/ranges/hot
+1,641+1,337 / 1,591+1,477 / 1,678+1,200 vs baseline 1,680+1,203 / 1,392+1,216 /
+1,240+1,080 tx/s — branch at or above baseline, all inside the wide NVMe spread.
+
+**Branch vs baseline verdict (full matrix):** 90 neutral / 2 improved /
+22 flagged. The flagged set is explained without an engine change: the branch
+round ran during a slower host window (SQLite-only controls fell 19–25%, e.g.
+`go_stress` SQLite 444 → 332 req/s and `compare_heavy` SQLite rows), several
+flags are 6→7 µs quantization in single-writer profile counters, and the
+checkpoint flags compare against the older prototype script (superseded by the
+like-for-like table above). No correctness failures; invariants and
+cross-engine tables identical everywhere.
+
+**Known issue (pre-existing on `b99f513`, not a Phase A regression):**
+AUTOINCREMENT writer starvation. On an `AUTOINCREMENT` table with 8 writers,
+one writer (usually an early one) loses 1,000 consecutive commit races on hot
+page 0 (≈450 µs per attempt, ≈450 ms) and fails with `too many conflicts`,
+while a fresh connection succeeds within 1–35 attempts. Committed ids stay
+contiguous and the row count always equals exactly what was committed — no
+data loss, a liveness/fairness defect. In the like-for-like rerun it fired in
+5/5 baseline and 4/5 branch 8-writer runs (mostly `ins_autoinc`, occasionally
+`ins_indexed` in the same run). Fix belongs to Phase B (B1 removes the page-0
+write) and E1 (retry policy); `mw_probe.py` reports it as
+`FAIL errors=['too many conflicts']`.
+
+### Pass 4 phase B1 (2026-12-26): batched shared rowid allocator
+
+Shared-mode automatic rowids now come from per-connection reservation
+batches of 512 (`TMET` v2 `seq_hw` at meta offset 16; legacy pages decode as
+0 and upgrade on first reservation). A reservation writes the advanced
+`seq_hw` inside the reserving transaction and the batch is adopted into the
+connection (`Db.rowid_batches`) only when that transaction commits;
+conflicts/rollbacks restore the batch snapshot taken at transaction start,
+so discarded ranges are never handed out by two connections. Explicit ids
+inside a reserved range are skipped at draw time. `AUTOINCREMENT` in shared
+mode no longer updates page-0 `autoinc_next` (`seq_hw` guarantees no reuse);
+non-shared mode keeps SQLite-style `max+1` and `autoinc_next` unchanged.
+`VACUUM` carries each table's `seq_hw` into its new meta page. Shared-mode
+automatic ids are unique and never reused, but are no longer consecutive
+(batch gaps are expected).
+
+**Acceptance (`mw_probe.py`, medians; Phase A branch in parentheses):**
+
+| workload | 16 writers: conflicts/tx (tx/s) | 8 writers: conflicts/tx (tx/s) |
+|---|---|---|
+| `ins_auto` | 0.21 (12,773) — was 6.44 (1,929) | 0.13 (~12,800) — was 3.40 (3,308) |
+| `ins_autoinc` | 0.34 (12,629) — was 8.26 (2,093) | 0.20 (~13,600) — was 3.88 (3,831) + starvation FAIL 4/5 runs |
+| `ins_indexed` | 0.33 (4,669) — was 6.52 (1,278) | 0.32 (~5,000) — was 3.93 (2,182) |
+| `ins_explicit` | 0.31 (14,441) — was 0.33 (13,277) | — |
+| `queue` | 0.92 (6,944) — was 0.88 (6,228) | 0.37 (~8,000) — was 0.39 (8,023) |
+
+`auto` is at ~88% of explicit-insert throughput in `mw_probe` and ~75% in
+`--bench-mw2` (`auto` 21,906 tx/s at 0.157 conflicts/tx vs `ids` 29,159 at
+0.020; `indexed` 14,847 tx/s at 0.270 — was 2,853/5.74 and 2,233/6.48).
+The AUTOINCREMENT starvation from Phase A did not fire in any B1 run
+(16 writers ×7 full runs, 8 writers ×3, queue-only and indexed+queue
+sequences ×3 each). `queue` is unchanged by design (freelist/page-batch
+work is B2/B3). Spot-checks on non-target families show no regression:
+`--bench-writers 16 2000` and `--bench-profile 16 300` within noise of the
+Phase A medians, `perf_gate` PASS at 2,768 req/s. Verification L0–L4 green:
+132 Blood tests (4 new), lint 0, differential 11 seeds × 72 statements,
+header identical, Python 20 / Node 7 / Go 8, C examples, soak on tmpfs and
+NVMe with balances preserved.
+
+**Queue count flake (unresolved, not reproduced after reboot):** on the
+loaded Dec-25 host, 3 of 5 full B1 runs reported a small `queue` row-count
+excess (8–66 rows; deletes partially not taking effect), while queue-only
+runs passed 3/3; after a reboot on an idle host, 7/7 full runs and all
+sequence runs passed, as did 9/9 full runs on the Phase A library. No
+mechanism was isolated; recorded here as an open flake to watch in soak
+testing rather than attributed or dismissed.
+
+### Pass 4 phase B2 (2026-12-26): batched shared page-id allocation
+
+`WriteTx.extend_alloc_page` (shared mode) reserves 32 page ids from the
+`<path>-alloc` counter under one main-lock acquisition and hands them out
+lock-free inside the transaction (`WriteTx.alloc_next/alloc_end/
+alloc_epoch`); the batch is discarded when the shared epoch has moved
+since the reservation, so a rebuilt/reset allocator counter can never
+reissue a batched id. Unused ids at transaction end remain sparse gaps
+(as before). Non-shared engines keep snapshot-relative `next_page`.
+
+Measured effect is neutral within noise on this host (the alloc lock hold
+is a short 8-byte counter read+write, so dominating costs remain the
+commit path): `--bench-heavy 16 300 32` medians of 3 — tables
+34,332 → 35,006 tx/s, shared 30,375 → 29,453, insert 11,271 → 11,438;
+`--bench-writers 16 2000` and `perf_gate` (2,831 req/s) unchanged within
+spread; `mw_probe` queue ×2 clean (0.93–0.94 conflicts/tx, ~6,800 tx/s,
+unchanged — freelist traffic is B3). The structural gain is 32× fewer
+shared-lock acquisitions and counter file round-trips per allocated page
+in growth-heavy transactions, which compounds with B3. Verification
+L0–L4 green: 133 Blood tests (+1 batch-boundary uniqueness), lint 0,
+differential 11 seeds × 72, header identical, drivers/C examples, soak
+tmpfs + NVMe balances preserved.
+
+### Pass 4 phase B3 (2026-12-26): batched freelist pull + deferred frees
+
+`btree_alloc_page` pulls up to 8 free pages per freelist head update
+(cached per transaction; page 0's head is advanced past the consumed
+prefix only at flush/commit, so an unconsumed remainder stays linked and
+a conflicted transaction loses nothing — an earlier draft that advanced
+the head at pull time leaked the unconsumed remainder and was caught by
+the reuse tests). `btree_free_page` defers frees in `WriteTx.free_pending`,
+stamped and linked in one page-0 update at 32 pending, on allocation
+demand, at `VACUUM` entry, and at `Engine.commit` before lane staging
+(so committed frees are never orphaned; a crash before commit loses only
+the uncommitted transaction's writes). Deferred visibility note: within
+a transaction the catalog freelist head reflects flushed frees only;
+allocation demand flushes first, so reuse inside the transaction is
+unaffected.
+
+**Measured effect is neutral, and the `queue` acceptance target was NOT
+met:** `mw_probe` queue at 16 writers stays 0.97–0.99 conflicts/tx at
+~7,000 tx/s (B1: 0.92 at 6,944); at 8 writers 0.36–0.41 at ~7,800–8,500
+(B1: 0.37 at ~8,035). `--bench-mw2` queue: 13,099–13,288 tx/s at
+0.74–0.89 conflicts/tx (B1 median 13,529 at 0.839). Root cause refined:
+every queue transaction still publishes freelist state to page 0 exactly
+once at commit, and optimistic validation conflicts any concurrent
+page-0 writer — the conflict source is the per-commit page-0 publish
+itself, not the number of page-0 writes within the transaction (which
+B3 does cut). The structural fix is to move the freelist head out of
+page 0 into lock-published shared state (candidate for the C2 shm-v2
+work), where publishing happens under the commit lock instead of as a
+validated page write. No regressions elsewhere: writers/heavy/perf_gate
+(2,859 req/s) within noise, `ins_auto`/`ins_indexed` unchanged.
+Verification L0–L4 green: 134 Blood tests (+1 freelist reuse without
+growth, incl. the sub-batch commit-flush case), lint 0, differential
+11 seeds × 72, header identical, drivers/C examples, soak tmpfs + NVMe
+balances preserved.
+
+### Pass 4 phase B4 (2026-12-26): fanout raise evaluated and REJECTED
+
+Raising `MAX_INTERNAL_KEYS` 16 → 250 (and an intermediate 64) was measured
+alone on `--bench-mw2 16 300`. Higher fanout concentrates separator
+updates onto fewer internal pages, multiplying optimistic page-level
+conflicts on insert-growth workloads (medians):
+
+| fanout (separators) | `ids` conflicts / tx/s | `auto` conflicts / tx/s | `indexed` conflicts / tx/s |
+|---:|---|---|---|
+| 16 (current) | ~116 / ~29,200 | ~734 / ~22,200 | ~1,315 / ~15,300 |
+| 64 | ~394 / ~28,800 | ~1,822 / ~20,700 | ~2,209 / ~13,100 |
+| 250 | ~1,362 / ~23,200 | ~2,244 / ~16,200 | ~2,476 / ~10,500 |
+
+Non-growth workloads (writers/heavy) were within noise at every fanout.
+Verdict: **rejected, reverted to 16** — under page-level optimistic
+concurrency, a deeper tree with more, emptier internal pages spreads
+separator writes across more pages and conflicts less; the split-count
+saving of high fanout does not compensate. Revisit only if the conflict
+model changes (e.g. row-level Serializable in E3 makes internal-page
+concentration harmless). No code change shipped for B4 (constant and
+bulk-build layout assertions restored; 134 tests green).
+
+### Pass 4 phase C1 (2026-12-26): CRC once in merged publish + refresh fast path
+
+Measured `std.hash.crc32` cost on a 4 KiB page at ≤ ~0.5 µs with a
+temporary probe test (200k iterations; file removed after measuring), so
+CRC work is a minor commit component next to lock wait. Two structural
+changes shipped: (1) in the merged (WAL-pages) publish path, CRC is
+recomputed only for pages leaf-merge actually rewrote
+(`WriteTx.merged_pages` populated by `resolve_conflicts`) and staged
+CRCs are reused for untouched pages — in WAL-direct mode there is no
+staging CRC, so every page is still computed exactly once; (2) shared
+`refresh_locked` gains a fast path: under the main lock, an unchanged
+shared epoch plus unchanged WAL-index size (committers append index
+entries under the same lock) proves no commit landed since the last
+refresh, skipping the WAL `fstat` and 64-byte header pread (any doubt
+falls through to the full path).
+
+Measured effect is small and within noise, as expected from the cost
+split: `--bench-profile 16 300` begin_tx 79/82/97 µs and commit_tx
+173/184/191 µs (refresh 5–6 µs, crc 1 µs) versus Phase A medians of
+107/144 µs on a busier host window; writers16 unchanged within spread.
+Verification L0–L4 green: 134 Blood tests (existing leaf-merge tests
+cover the merged-CRC path), lint 0, differential 11 seeds × 72, header
+identical, drivers/C examples, soak tmpfs + NVMe balances preserved.
+The remaining begin/commit cost at 16 writers is lock waiting and
+snapshot registration — C2/C3 territory.
+
+### Pass 4 phase C2 (2026-12-26): shm v2 published frontier + snapshot registry in shm
+
+Append-only shm layout extension (no existing offset moves; shm file
+grows 4096 → 40960 bytes at open, zero-filled): `pub_last_txid` /
+`pub_wal_end` published under the commit lock by `publish_lane_tx` /
+`publish_tx`, at open recovery, and at the end of every full refresh.
+Shared `refresh_locked` gains a zero-syscall fast path: a stable
+published pair equal to ours at the same epoch (read via double-read
+guard) proves currency from mmap reads alone, falling back to the C1
+index-size path and then the full header/idx refresh on any doubt.
+The snapshot registry moves into shm when mapped (1024 slots with
+hint-first claim, dead-owner reclaim, and epoch routing in C; the
+256-slot `<path>-snaps` file remains the fallback when mmap is
+unavailable). FIFO ticket words (`fifo_next_ticket` /
+`fifo_now_serving`) are reserved in the layout for C3. The freelist-head
+move deferred from B3 is **not** in C2: publishing the head from shm
+needs a crash-recovery rebuild (a stale head can point at a page a
+lost WAL transaction overwrote), so it is scoped as a separate C2b
+step with that rebuild designed in, rather than rushed here.
+
+Measured effect within noise on this host (lock queueing dominates
+begin/commit at 16 writers): `--bench-profile 16` begin 90–101 µs,
+commit 163–191 µs (refresh 6 µs); writers16 and mw2 at the top of
+their previous spreads with conflicts unchanged. Verification L0–L4
+green: 135 Blood tests (+1: 300 simultaneous snapshots, impossible
+under the 256-slot file registry; dead-owner shm test updated to the
+40960-byte mapping), lint 0, differential 11 seeds × 72, header
+identical, drivers/C examples, soak tmpfs + NVMe balances preserved.
+Existing pre-C2 databases open unchanged (shm file extended in place
+at open; all pre-C2 field offsets preserved).
+
+### Pass 4 phase C3 (2026-12-26): FIFO ticket lock evaluated and REJECTED
+
+A strict FIFO ticket lock (fetch-add ticket, per-ticket futex word +
+owner record with pid+starttime, dead-holder CAS bypass) was measured
+alone and **rejected**: profile at 16 writers collapsed to
+13.8–19.5K tx/s (begin 377–544 µs, commit lock 348–518 µs), and adding
+an 8192-iteration spin phase before sleeping made it worse
+(10.7–12.9K tx/s — spinners starve the holder under oversubscription:
+16 processes on 12 cores). Root cause: ticket order forces every
+handoff to one specific sleeper, so each transfer pays futex wake +
+scheduling latency, while the previous unfair spin-then-futex lock
+lets any already-running waiter barge in instantly. `--bench-writers 16`
+halved correspondingly (disjoint 43K → 18.6K tx/s). The original lock
+algorithm is restored verbatim (profile back to ~41K tx/s); the only
+retained residue is the liveness upgrade: `sqlpp_pid_dead` now parses
+`/proc/<pid>/stat` state **and starttime** (`sqlpp_pid_dead2`), ready
+for pid-reuse-safe owner tagging when a future design needs it, with
+identical behavior for existing callers. The C2-reserved FIFO words
+remain in the layout unused. Revisit FIFO only under a lock redesign
+that keeps a barging fast path (e.g. ticketed wakeup with spin barging
+bounded by queue length) — measured, not assumed. 135 tests green.
+
+### Pass 4 phase E1a (2026-12-26): typed Conflict/Busy errors + C API mapping
+
+`Error` gains `Conflict` (optimistic commit lost validation, or
+auto-commit retries exhausted) and `Busy` (snapshot registry full)
+variants; the two former `Error.Sql` message sites (session COMMIT
+conflict, auto-commit exhaustion, both bequests of text matching) now
+fail with `Error.Conflict`, and both snapshot-capacity sites fail with
+`Error.Busy`. C API `map_error` maps by variant — the
+`msg.contains("conflict")` text match is gone; header unchanged
+(`SQLPP_CONFLICT`/`SQLPP_BUSY` already existed). Verified end-to-end
+through the Python driver: a session COMMIT conflict surfaces code -6
+(`SQLPP_CONFLICT`) with the typed message. The unified backoff/jitter
+retry policy and explicit driver-side classification remain the next
+E1 slice. Verification L0–L4 green: 135 Blood tests (commit-conflict
+test now asserts the `Conflict` variant), lint 0, differential
+11 seeds × 72, header identical, drivers/C examples, soak balances.
+
+### Pass 4 phase E1b (2026-12-26): unified retry policy (engine + drivers)
+
+One retry policy everywhere: exponential backoff 50µs doubling capped
+at 2ms plus clock-based jitter, 16 attempts. Engine auto-commit
+(`exec_auto_commit`) sleeps between conflict retries via the new
+`sqlpp_sleep_us` C service (nanosleep) instead of 16 immediate
+retries. Drivers gained typed-classification helpers on the same
+policy: Python `Connection.transact(work)` + `is_retryable(exc)`,
+Node `transaction(fn, {maxAttempts, baseDelayMs, maxDelayMs})`
+(sync sleep via `Atomics.wait`, busy-wait sub-ms), Go
+`Conn.Transact(work)` + `IsRetryable(err)` — classification is by
+typed code (`CONFLICT`/`BUSY`/`STALE`) only, never message text.
+Explicit-transaction paths (bench-writers, session commits) keep
+their caller-owned retry loops by design; the policy governs
+auto-commit statements and driver transaction helpers.
+
+Spot checks show no regression (explicit paths untouched):
+`--bench-writers 16 2000` and `perf_gate` (2,695 req/s) within prior
+spreads. Verification L0–L4 green: 135 Blood tests, Python 21 / Node 8
+/ Go 9 driver tests (+1 typed-retry test each), lint 0, differential
+11 seeds × 72, header identical, C examples, soak balances preserved.
+E1 is complete (E1a types/mapping + E1b policy); E2 (rowid API) is next.
 
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
@@ -1168,6 +1539,10 @@ blood build sqlpp.main -o /tmp/sqlpp
 python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
 python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+
+/tmp/sqlpp --bench-mw2 16 300
+python3 examples/mw_probe.py --workers 16 --txns 300
+python3 examples/ckpt_probe.py
 ```
 
 Recommended next measurements after engine changes: repeat runs for
@@ -1175,3 +1550,12 @@ median/spread, physical-disk path, prepared plan/bind without AST clone,
 persistent per-connection page/schema cache, shared-memory version directory
 and per-writer WAL lanes to make disjoint throughput scale with workers, and
 RSS/WAL-size tracking.
+
+The verification protocol used for the multi-writer passes (L0–L5) adds on top
+of the commands above: 11 differential seeds
+(`for s in 1 7 42 99 2 3 5 8 13 21 34; do python3 examples/differential_test.py
+--sqlpp /tmp/sqlpp --seed $s; done`), the Python/Node/Go driver suites, both C
+examples, `examples/soak_test.py` on tmpfs and on NVMe, and the benchmark
+matrix as median of 5 runs on tmpfs and 3 on NVMe. A metric counts as a
+regression only when it moves by more than max(5%, baseline spread) on tmpfs
+or 15% on NVMe.

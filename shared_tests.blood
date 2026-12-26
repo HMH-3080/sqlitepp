@@ -201,8 +201,8 @@ test "shared Db handles run SQL transactions across engines" {
 
         let tx1 = db1.begin_tx(.Snapshot)?
         let tx2 = db2.begin_tx(.Snapshot)?
-        t_changed(tx1.exec(db1, "INSERT INTO a VALUES (2, 'a2')")?)?
-        t_changed(tx2.exec(db2, "INSERT INTO b VALUES (2, 'b2')")?)?
+        t_changed(tx1.exec(mut db1, "INSERT INTO a VALUES (2, 'a2')")?)?
+        t_changed(tx2.exec(mut db2, "INSERT INTO b VALUES (2, 'b2')")?)?
         let id1 = t_committed(db1.commit_tx(move tx1)?)?
         let id2 = t_committed(db2.commit_tx(move tx2)?)?
         assert id2 == id1 + 1
@@ -214,17 +214,19 @@ test "shared Db handles run SQL transactions across engines" {
         assert rows_b.len() == 2
         assert t_is_text(rows_b[0][0], "b1") && t_is_text(rows_b[1][0], "b2")
 
-        // Two engines inserting into the same table conflict on its page.
+        // Automatic rowids in shared mode come from per-connection reserved
+        // batches, so concurrent inserters into the same table draw disjoint
+        // ranges and both commit (no shared max+1 collision).
         let tx3 = db1.begin_tx(.Snapshot)?
         let tx4 = db2.begin_tx(.Snapshot)?
-        t_changed(tx3.exec(db1, "INSERT INTO a VALUES (3, 'a3')")?)?
-        t_changed(tx4.exec(db2, "INSERT INTO a VALUES (4, 'a4')")?)?
+        t_changed(tx3.exec(mut db1, "INSERT INTO a VALUES (3, 'a3')")?)?
+        t_changed(tx4.exec(mut db2, "INSERT INTO a VALUES (4, 'a4')")?)?
         let _ = t_committed(db1.commit_tx(move tx3)?)?
-        assert t_conflict(db2.commit_tx(move tx4)?)
+        let _ = t_committed(db2.commit_tx(move tx4)?)?
 
         let (_, rows_final) = t_rows(db1.exec("SELECT id FROM a")?)?
-        assert rows_final.len() == 3
-        assert t_is_int(rows_final[2][0], 3)
+        assert rows_final.len() == 4
+        assert t_is_int(rows_final[2][0], 3) && t_is_int(rows_final[3][0], 4)
     }
 }
 
@@ -356,6 +358,62 @@ test "shared engines allocate unique page ids across processes without conflicts
     }
 }
 
+test "shared page-id batches stay unique across batch boundaries and racing extenders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-allocbatch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        let e2 = Engine.open_shared(path)?
+        // Solo transaction: batch hand-out is consecutive across refills.
+        let solo = e1.begin_write(.Snapshot)?
+        let prev: u64 = 0
+        let i: u64 = 0
+        while i < 70 {
+            let id = WriteTx.extend_alloc_page(e1, mut solo)?
+            if i > 0 { assert id == prev + 1 }
+            prev = id
+            i += 1
+        }
+        let c0 = e1.commit(move solo)?
+        assert c0 is .Committed
+        // Racing extenders: batches are disjoint ranges, never overlapping.
+        let tx1 = e1.begin_write(.Snapshot)?
+        let tx2 = e2.begin_write(.Snapshot)?
+        let ids1: Vec<u64> = []
+        let ids2: Vec<u64> = []
+        let i2: u64 = 0
+        while i2 < 70 {
+            ids1.push(WriteTx.extend_alloc_page(e1, mut tx1)?)
+            ids2.push(WriteTx.extend_alloc_page(e2, mut tx2)?)
+            i2 += 1
+        }
+        // Across transactions no id is ever handed out twice.
+        let seen: Set<u64> = Set.new()
+        let k: u64 = 0
+        while k < ids1.len() {
+            assert !seen.contains(ids1[k])
+            seen.insert(ids1[k])
+            k += 1
+        }
+        let m: u64 = 0
+        while m < ids2.len() {
+            assert !seen.contains(ids2[m])
+            seen.insert(ids2[m])
+            m += 1
+        }
+        let p = t_page(93)
+        tx1.write(ids1[69], p.view_of())?
+        let c1 = e1.commit(move tx1)?
+        let c2 = e2.commit(move tx2)?
+        assert c1 is .Committed && c2 is .Committed
+        let r = e1.begin_read()?
+        assert r.read(e1, ids1[69])? == p
+        e1.end_read(move r)
+        Engine.close(move e2)
+    }
+}
+
 test "shared engines recover from corrupted WAL index and missing allocator sidecars" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-sidecars")?
@@ -459,8 +517,8 @@ test "shared engines: root splits on separate tables write per-table meta pages 
         while n <= 80 {
             let s1: str = "INSERT INTO mt1 VALUES (${n}, '${long}')"
             let s2: str = "INSERT INTO mt2 VALUES (${n}, '${long}')"
-            match tx1.exec(db1, s1)? { .Changed { .. } => {}, .Rows { .. } => assert false }
-            match tx2.exec(db2, s2)? { .Changed { .. } => {}, .Rows { .. } => assert false }
+            match tx1.exec(mut db1, s1)? { .Changed { .. } => {}, .Rows { .. } => assert false }
+            match tx2.exec(mut db2, s2)? { .Changed { .. } => {}, .Rows { .. } => assert false }
             n += 1
         }
         let c1 = db1.commit_tx(move tx1)?
@@ -499,8 +557,8 @@ test "shared engines: index root splits also use per-index meta pages without co
             let k: i64 = n.to_i64() - 40
             let s1: str = "INSERT INTO ix1 VALUES (${n}, ${k}, 'a_${n}')"
             let s2: str = "INSERT INTO ix2 VALUES (${n}, ${k}, 'b_${n}')"
-            match tx1.exec(db1, s1)? { .Changed { .. } => {}, .Rows { .. } => assert false }
-            match tx2.exec(db2, s2)? { .Changed { .. } => {}, .Rows { .. } => assert false }
+            match tx1.exec(mut db1, s1)? { .Changed { .. } => {}, .Rows { .. } => assert false }
+            match tx2.exec(mut db2, s2)? { .Changed { .. } => {}, .Rows { .. } => assert false }
             n += 1
         }
         let c1 = db1.commit_tx(move tx1)?
@@ -783,14 +841,14 @@ test "shm lock recovers from a dead owner pid" {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-dead")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "lock.shm")?
-        let initb = std.bytes.Bytes.zeroed(4096)
+        let initb = std.bytes.Bytes.zeroed(40960)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         let raw = std.os.into_raw(move fd)
         defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, 4096)
+        let ptr = ShmLockSys.map(raw, 40960)
         assert ptr != 0
-        defer { let _ = ShmLockSys.unmap(ptr, 4096) }
+        defer { let _ = ShmLockSys.unmap(ptr, 40960) }
         let _ = ShmLockSys.init(ptr)
         assert ShmLockSys.lock(ptr) == 0
         assert ShmLockSys.unlock(ptr) == 0
@@ -898,5 +956,269 @@ test "shared snapshot registry supports more than 64 active snapshots" {
             .Done { .. } => {},
             .Busy => assert false,
         }
+    }
+}
+
+test "shared shm registry supports more than 256 active snapshots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-snaps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+        // The file registry capped at 256 slots; the shm v2 registry must
+        // hold at least 300 simultaneous snapshots on one engine.
+        let readers: Vec<ReadTx> = []
+        let i: u64 = 0
+        while i < 300 {
+            readers.push(e.begin_read()?)
+            i += 1
+        }
+        assert readers.len() == 300
+        let j: u64 = 0
+        while j < readers.len() {
+            e.end_read(readers[j])
+            j += 1
+        }
+        match e.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+    }
+}
+
+priv fn t_collect_ids(rows: Vec<Vec<Value>>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        match rows[i][0].clone() {
+            .Int(n) => out.push(n),
+            _ => assert false,
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn t_assert_unique(ids: Vec<i64>) {
+    let seen: Set<i64> = Set.new()
+    let i: u64 = 0
+    while i < ids.len() {
+        let id = ids[i]
+        assert !seen.contains(id)
+        seen.insert(id)
+        i += 1
+    }
+}
+
+test "shared batched rowid: interleaved transactions draw unique automatic ids" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-batch-rowid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db2)
+        let db3 = Db.open_shared(path)?
+        defer Db.close(move db3)
+        let db4 = Db.open_shared(path)?
+        defer Db.close(move db4)
+
+        t_changed(db1.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")?)?
+        t_changed(db1.exec("CREATE TABLE ai (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER NOT NULL)")?)?
+        // 16 explicit transactions (4 rounds x 4 connections). Each
+        // connection's first transaction reserves its batch inside the
+        // transaction, so concurrent first transactions serialize on the
+        // meta page: exactly like real writers, a conflicted commit rolls
+        // the batch snapshot back and the transaction is redone.
+        let round: u64 = 0
+        while round < 4 {
+            let c: u64 = 0
+            while c < 4 {
+                let committed: u64 = 0
+                let attempts: u64 = 0
+                while committed == 0 {
+                    attempts += 1
+                    assert attempts < 100
+                    let tx = (match c {
+                        0 => db1.begin_tx(.Snapshot)?,
+                        1 => db2.begin_tx(.Snapshot)?,
+                        2 => db3.begin_tx(.Snapshot)?,
+                        _ => db4.begin_tx(.Snapshot)?,
+                    })
+                    let k: u64 = 0
+                    while k < 4 {
+                        match c {
+                            0 => {
+                                t_changed(tx.exec(mut db1, "INSERT INTO t (v) VALUES (1)")?)?
+                                t_changed(tx.exec(mut db1, "INSERT INTO ai (v) VALUES (1)")?)?
+                            },
+                            1 => {
+                                t_changed(tx.exec(mut db2, "INSERT INTO t (v) VALUES (1)")?)?
+                                t_changed(tx.exec(mut db2, "INSERT INTO ai (v) VALUES (1)")?)?
+                            },
+                            2 => {
+                                t_changed(tx.exec(mut db3, "INSERT INTO t (v) VALUES (1)")?)?
+                                t_changed(tx.exec(mut db3, "INSERT INTO ai (v) VALUES (1)")?)?
+                            },
+                            _ => {
+                                t_changed(tx.exec(mut db4, "INSERT INTO t (v) VALUES (1)")?)?
+                                t_changed(tx.exec(mut db4, "INSERT INTO ai (v) VALUES (1)")?)?
+                            },
+                        }
+                        k += 1
+                    }
+                    let outcome = (match c {
+                        0 => db1.commit_tx(move tx)?,
+                        1 => db2.commit_tx(move tx)?,
+                        2 => db3.commit_tx(move tx)?,
+                        _ => db4.commit_tx(move tx)?,
+                    })
+                    match outcome {
+                        .Committed { .. } => committed = 1,
+                        .Conflict => {},
+                    }
+                }
+                c += 1
+            }
+            round += 1
+        }
+        // Auto-commit inserts reuse each connection's reserved batch.
+        let n: u64 = 0
+        while n < 25 {
+            t_changed(db1.exec("INSERT INTO t (v) VALUES (2)")?)?
+            t_changed(db2.exec("INSERT INTO t (v) VALUES (2)")?)?
+            t_changed(db3.exec("INSERT INTO t (v) VALUES (2)")?)?
+            t_changed(db4.exec("INSERT INTO t (v) VALUES (2)")?)?
+            n += 1
+        }
+        let (_, rows) = t_rows(db1.exec("SELECT id FROM t")?)?
+        assert rows.len() == 164
+        t_assert_unique(t_collect_ids(rows))
+        let (_, arows) = t_rows(db1.exec("SELECT id FROM ai")?)?
+        assert arows.len() == 64
+        t_assert_unique(t_collect_ids(arows))
+    }
+}
+
+test "shared batched rowid: explicit id inside a reserved batch is skipped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-batch-skip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let dba = Db.open_shared(path)?
+        defer Db.close(move dba)
+        let dbb = Db.open_shared(path)?
+        defer Db.close(move dbb)
+
+        t_changed(dba.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")?)?
+        // dbb reserves its first batch; its first automatic id is the batch low.
+        t_changed(dbb.exec("INSERT INTO t (v) VALUES (1)")?)?
+        let (_, first_rows) = t_rows(dbb.exec("SELECT id FROM t")?)?
+        let first_id = match first_rows[0][0].clone() {
+            .Int(n) => n,
+            _ => { assert false; 0i64 }
+        }
+        // dba takes the next id inside dbb's reserved batch explicitly.
+        t_changed(dba.exec("INSERT INTO t VALUES (${first_id + 1}, 99)")?)?
+        let n: u64 = 0
+        while n < 10 {
+            t_changed(dbb.exec("INSERT INTO t (v) VALUES (2)")?)?
+            n += 1
+        }
+        let (_, rows) = t_rows(dba.exec("SELECT id FROM t")?)?
+        assert rows.len() == 12
+        let ids = t_collect_ids(rows)
+        t_assert_unique(ids)
+        let count: u64 = 0
+        let i: u64 = 0
+        while i < ids.len() {
+            if ids[i] == first_id + 1 { count += 1 }
+            i += 1
+        }
+        assert count == 1
+    }
+}
+
+test "shared batched rowid: seq_hw survives VACUUM and reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-batch-vacuum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open_shared(path)?
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER NOT NULL)")?)?
+        let n: u64 = 0
+        while n < 10 {
+            t_changed(db.exec("INSERT INTO t (v) VALUES (1)")?)?
+            n += 1
+        }
+        let (_, rows) = t_rows(db.exec("SELECT id FROM t")?)?
+        let issued = t_collect_ids(rows)
+        assert issued.len() == 10
+        let max_old: i64 = issued[0]
+        let i: u64 = 0
+        while i < issued.len() {
+            if issued[i] > max_old { max_old = issued[i] }
+            i += 1
+        }
+        // Delete the tail so a lost seq_hw would reuse ids via max+1.
+        t_changed(db.exec("DELETE FROM t WHERE id > 5")?)?
+        t_changed(db.exec("VACUUM")?)?
+        Db.close(move db)
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db2)
+        let m: u64 = 0
+        while m < 5 {
+            t_changed(db2.exec("INSERT INTO t (v) VALUES (2)")?)?
+            m += 1
+        }
+        let (_, rows2) = t_rows(db2.exec("SELECT id FROM t WHERE v = 2")?)?
+        let fresh = t_collect_ids(rows2)
+        assert fresh.len() == 5
+        let j: u64 = 0
+        while j < fresh.len() {
+            assert fresh[j] > max_old
+            j += 1
+        }
+    }
+}
+
+test "freelist batches: freed pages are reused without file growth" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-freelist-batch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        // Non-shared: page_count has no allocation-batch gaps, so equality
+        // directly proves reuse (shared mode reserves id ranges in batches).
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")?)?
+        let pad = t_long_text(300)
+        let n: u64 = 1
+        while n <= 200 {
+            t_changed(db.exec("INSERT INTO t VALUES (${n}, '${pad}')")?)?
+            n += 1
+        }
+        let pages1 = Db.page_count(db)
+        t_changed(db.exec("DELETE FROM t")?)?
+        let n2: u64 = 1
+        while n2 <= 200 {
+            t_changed(db.exec("INSERT INTO t VALUES (${n2}, '${pad}')")?)?
+            n2 += 1
+        }
+        assert Db.page_count(db) == pages1
+        // Small delete (< one flush batch): pages freed by this statement
+        // must land on the freelist at commit and be reused next.
+        t_changed(db.exec("DELETE FROM t WHERE id <= 100")?)?
+        let pages2 = Db.page_count(db)
+        let n3: u64 = 1
+        while n3 <= 100 {
+            t_changed(db.exec("INSERT INTO t VALUES (${n3}, '${pad}')")?)?
+            n3 += 1
+        }
+        assert Db.page_count(db) == pages2
+        let (_, rows) = t_rows(db.exec("SELECT COUNT(*) FROM t")?)?
+        assert t_is_int(rows[0][0], 200)
     }
 }

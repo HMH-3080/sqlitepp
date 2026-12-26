@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import ctypes
 import os
+import random
 import threading
+import time
 import weakref
 from typing import Any, Iterable, Optional, Sequence
 
@@ -104,6 +106,15 @@ def _exception_for(code: int, message: str) -> Error:
     if code == SQLPP_UNSUPPORTED:
         return NotSupportedError(msg, code)
     return DatabaseError(msg, code)
+
+
+#: Error codes that mark a failure as safe to retry from scratch.
+RETRYABLE_CODES = frozenset({SQLPP_CONFLICT, SQLPP_BUSY, SQLPP_STALE})
+
+
+def is_retryable(exc: BaseException) -> bool:
+    """True when a typed conflict/busy/stale error is worth retrying."""
+    return getattr(exc, "code", 0) in RETRYABLE_CODES
 
 
 _LIB: Optional[ctypes.CDLL] = None
@@ -351,6 +362,36 @@ class Connection:
             rc = self._lib.sqlpp_rollback(self._conn)
             if rc != SQLPP_OK:
                 self._raise_conn(rc)
+
+    def transact(self, work, *, max_attempts: int = 16,
+                 base_delay: float = 0.00005, max_delay: float = 0.002):
+        """Run ``work(self)`` in a transaction, retrying typed conflicts.
+
+        ``work`` receives this connection and returns a value; it must not
+        manage the transaction itself. On a retryable error
+        (``SQLPP_CONFLICT``/``SQLPP_BUSY``/``SQLPP_STALE``) the transaction
+        is rolled back and ``work`` is called again from scratch after
+        exponential backoff plus jitter (50us doubling, capped at 2ms —
+        the same policy as the engine auto-commit loop). Non-retryable
+        errors propagate immediately.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                self.begin()
+                result = work(self)
+                self.commit()
+                return result
+            except Exception as exc:
+                try:
+                    self.rollback()
+                except Exception:
+                    pass
+                if attempt >= max_attempts or not is_retryable(exc):
+                    raise
+                backoff = min(base_delay * (2 ** (attempt - 1)), max_delay)
+                time.sleep(backoff * (1.0 + random.random() * 0.5))
 
     def checkpoint(self) -> bool:
         """Returns True when checkpoint completed, False when Busy."""

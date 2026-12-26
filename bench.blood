@@ -60,7 +60,7 @@ priv fn bench_run(mut db: Db, rows_input: u64) -> str needs { std.sys.Fs, std.sy
         let grp: u64 = (i % groups) + 1
         let score: u64 = (i * 7) % 100
         let sql: str = "INSERT INTO bench_items VALUES (${i}, ${grp}, 'item_${i}', ${score})"
-        bench_expect_changed(tx.exec(db, sql)?)?
+        bench_expect_changed(tx.exec(mut db, sql)?)?
         i += 1
     }
     let _ = match db.commit_tx(move tx)? {
@@ -256,7 +256,7 @@ priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.
             let i: u64 = 1
             while i <= total {
                 let ins: str = "INSERT INTO bench_mw_shared VALUES (${i}, 0)"
-                match tx.exec(db, ins)? {
+                match tx.exec(mut db, ins)? {
                     .Changed { .. } => {},
                     .Rows { .. } => fail Error.Sql { msg: "multiwriter setup expected write" },
                 }
@@ -272,7 +272,7 @@ priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.
             let i: u64 = 1
             while i <= workers {
                 let ins: str = "INSERT INTO bench_mw_hot VALUES (${i}, 0)"
-                match tx.exec(db, ins)? {
+                match tx.exec(mut db, ins)? {
                     .Changed { .. } => {},
                     .Rows { .. } => fail Error.Sql { msg: "multiwriter setup expected write" },
                 }
@@ -324,7 +324,7 @@ priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str n
             }
             let tx = db.begin_tx(.Snapshot)?
             let res: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, prepared, params)?)
+                .Ok(tx.exec_prepared(mut db, prepared, params)?)
             } catch { err => .Err(err) }
             let out = match res {
                 .Ok(r) => r,
@@ -500,6 +500,340 @@ pub fn multiwriter_report(base_path: str, workers_input: u64, txns_input: u64) -
     out
 }
 
+// ---------------------------------------------------------------------------
+// Allocation and reader phases (`--bench-mw2`): workloads the classic
+// `disjoint`/`ranges`/`hot` UPDATE phases cannot show — INSERTs that let the
+// engine pick the rowid, INSERTs that maintain a secondary index, a
+// steady-state insert+delete queue whose pages flow through the freelist, and
+// writers that share the global lock with concurrent readers.
+// ---------------------------------------------------------------------------
+
+/// Rows written by every transaction of the `ids`/`auto`/`indexed`/`queue`
+/// phases (and updates per transaction in `mixed`).
+pub const MW2_ROWS: u64 = 8
+/// `queue`: a row is deleted `MW2_QUEUE_LAG` transactions after it was
+/// inserted, so the table reaches a steady size and leaves keep merging.
+priv const MW2_QUEUE_LAG: u64 = 60
+/// `mixed`: rows pre-seeded for the readers' point selects.
+pub const MW2_MIX_ROWS: u64 = 20000
+
+@derive(Copy)
+priv struct Mw2Stats {
+    committed: u64
+    conflicts: u64
+    attempts: u64
+    elapsed_ns: u64
+    selects: u64
+}
+
+/// Like `mw_parse_stats` plus a trailing select count (readers).
+priv fn mw2_parse_stats(text: str) -> Option<Mw2Stats> {
+    let at: u64 = 0
+    let committed: u64 = 0
+    let conflicts: u64 = 0
+    let attempts: u64 = 0
+    let elapsed_ns: u64 = 0
+    let selects: u64 = 0
+    if !mw_parse_u64(text, mut at, mut committed) { return .None }
+    if !mw_parse_u64(text, mut at, mut conflicts) { return .None }
+    if !mw_parse_u64(text, mut at, mut attempts) { return .None }
+    if !mw_parse_u64(text, mut at, mut elapsed_ns) { return .None }
+    let _ = mw_parse_u64(text, mut at, mut selects)
+    .Some(Mw2Stats { committed, conflicts, attempts, elapsed_ns, selects })
+}
+
+/// Explicit rowid `k` of transaction `tx_index` (1-based) written by worker
+/// `wid` (1-based): disjoint ascending ranges per worker.
+priv fn mw2_rowid(wid: u64, tx_index: u64, k: u64) -> i64 {
+    (1 + wid * 100_000_000 + (tx_index - 1) * MW2_ROWS + k).to_i64()
+}
+
+/// Every `--bench-mw2` phase writes one table; `mixed` also seeds it.
+priv fn mw2_setup(path: str, mode: str) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let db = Db.open(path)?
+    let res: Result<(), Error> = try {
+        let _ = db.exec("CREATE TABLE bench_mw2_rows (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)")?
+        if mode == "indexed" {
+            let _ = db.exec("CREATE INDEX bench_mw2_rows_val ON bench_mw2_rows (val)")?
+        } else if mode == "mixed" || mode == "wonly" {
+            let tx = db.begin_tx(.Snapshot)?
+            let i: u64 = 1
+            while i <= MW2_MIX_ROWS {
+                let ins: str = "INSERT INTO bench_mw2_rows VALUES (${i}, 0)"
+                match tx.exec(mut db, ins)? {
+                    .Changed { .. } => {},
+                    .Rows { .. } => fail Error.Sql { msg: "mw2 setup expected write" },
+                }
+                i += 1
+            }
+            match db.commit_tx(move tx)? {
+                .Committed { .. } => {},
+                .Conflict => fail Error.Sql { msg: "mw2 setup conflict" },
+            }
+        }
+        .Ok(())
+    } catch { err => .Err(err) }
+    Db.close(move db)
+    match res {
+        .Ok(_) => {},
+        .Err(err) => fail err,
+    }
+}
+
+/// Writer processes of a phase: `mixed` keeps half of the workers as readers.
+/// `wonly` is the same writer workload with the readers removed, so the two
+/// lines differ only by reader interference on the shared lock.
+priv fn mw2_writers(mode: str, workers: u64) -> u64 {
+    if mode == "mixed" || mode == "wonly" { 1 + (workers - 1) / 2 } else { workers }
+}
+
+/// A writer announces completion through a marker file next to the database.
+priv fn mw2_mark_done(path: str, worker_id: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open("${path}.done.${worker_id}", .ReadWriteCreate)?
+        std.sys.close_quiet(move fd)
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+}
+
+priv fn mw2_all_done(path: str, writers: u64) -> bool needs { std.sys.Fs, ShmLockSys } {
+    let w: u64 = 0
+    while w < writers {
+        let there: bool = try {
+            std.sys.Fs.exists("${path}.done.${w}")?
+        } catch { std.sys.IoError { .. } => false }
+        if !there { return false }
+        w += 1
+    }
+    true
+}
+
+priv fn mw2_remove_quiet(path: str) needs { std.sys.Fs, ShmLockSys } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Runs one `--bench-mw2` worker. Writers retry a conflicting transaction with
+/// the same keys until it commits; readers run point selects until every
+/// writer has finished. Stats line: `committed conflicts attempts elapsed_ns
+/// selects`.
+priv fn mw2_worker_run(mut db: Db, path: str, mode: str, worker_id: u64, txns: u64, writers: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
+    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
+    let t0 = bench_now()
+    let conflicts: u64 = 0
+    let attempts: u64 = 0
+    let done: u64 = 0
+    let selects: u64 = 0
+    let wid: u64 = worker_id + 1
+    if mode == "mixed" && worker_id >= writers {
+        let sel = prepare_sql("SELECT val FROM bench_mw2_rows WHERE id = ?")?
+        // Completion is checked once per batch so the loop stays select-bound.
+        while !mw2_all_done(path, writers) {
+            let n: u64 = 0
+            while n < 256 {
+                let id = 1 + (selects * 7919 + wid * 104729) % MW2_MIX_ROWS
+                let _ = bench_expect_rows(db.exec_prepared(sel, [Value.Int(id.to_i64())]))?
+                selects += 1
+                n += 1
+            }
+        }
+    } else {
+        let insert = prepare_sql("INSERT INTO bench_mw2_rows VALUES (?, ?)")?
+        let insert_auto = prepare_sql("INSERT INTO bench_mw2_rows (val) VALUES (?)")?
+        let del = prepare_sql("DELETE FROM bench_mw2_rows WHERE id = ?")?
+        let update = prepare_sql("UPDATE bench_mw2_rows SET val = ? WHERE id = ?")?
+        while done < txns {
+            let tx_index: u64 = done + 1
+            let committed = false
+            while !committed {
+                attempts += 1
+                let tx = db.begin_tx(.Snapshot)?
+                let res: Result<(), Error> = try {
+                    if mode == "ids" {
+                        let k: u64 = 0
+                        while k < MW2_ROWS {
+                            mw_expect_one(tx.exec_prepared(mut db, insert, [Value.Int(mw2_rowid(wid, tx_index, k)), Value.Int(0)]))?
+                            k += 1
+                        }
+                    } else if mode == "auto" || mode == "indexed" {
+                        let k: u64 = 0
+                        while k < MW2_ROWS {
+                            mw_expect_one(tx.exec_prepared(mut db, insert_auto, [Value.Int(((tx_index * MW2_ROWS + k) % 997).to_i64())]))?
+                            k += 1
+                        }
+                    } else if mode == "queue" {
+                        let k: u64 = 0
+                        while k < MW2_ROWS {
+                            mw_expect_one(tx.exec_prepared(mut db, insert, [Value.Int(mw2_rowid(wid, tx_index, k)), Value.Int(0)]))?
+                            k += 1
+                        }
+                        if tx_index > MW2_QUEUE_LAG {
+                            let old: u64 = tx_index - MW2_QUEUE_LAG
+                            let k: u64 = 0
+                            while k < MW2_ROWS {
+                                mw_expect_one(tx.exec_prepared(mut db, del, [Value.Int(mw2_rowid(wid, old, k))]))?
+                                k += 1
+                            }
+                        }
+                    } else {
+                        // mixed writer: point updates on this worker's rows.
+                        let k: u64 = 0
+                        while k < MW2_ROWS {
+                            let id = 1 + (worker_id * txns * MW2_ROWS + (tx_index - 1) * MW2_ROWS + k) % MW2_MIX_ROWS
+                            mw_expect_one(tx.exec_prepared(mut db, update, [Value.Int(tx_index.to_i64()), Value.Int(id.to_i64())]))?
+                            k += 1
+                        }
+                    }
+                    .Ok(())
+                } catch { err => .Err(err) }
+                match res {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        db.rollback_tx(move tx)
+                        fail err
+                    },
+                }
+                match db.commit_tx(move tx)? {
+                    .Committed { .. } => committed = true,
+                    .Conflict => conflicts += 1,
+                }
+            }
+            done += 1
+        }
+        mw2_mark_done(path, worker_id)?
+    }
+    let t1 = bench_now()
+    let committed_out: u64 = if mode == "mixed" && worker_id >= writers { 0 } else { txns }
+    "${committed_out} ${conflicts} ${attempts} ${t1 - t0} ${selects}\n"
+}
+
+/// Worker entry point for `--bench-mw2`.
+pub fn bench_worker2_main(path: str, mode: str, worker_id: u64, txns: u64, writers: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
+    let db = Db.open_shared(path)?
+    let res: Result<str, Error> = try {
+        .Ok(mw2_worker_run(mut db, path, mode, worker_id, txns, writers)?)
+    } catch { err => .Err(err) }
+    Db.close(move db)
+    match res {
+        .Ok(line) => line,
+        .Err(err) => fail err,
+    }
+}
+
+/// Runs one `--bench-mw2` phase with `workers` processes on `path` and
+/// returns summed stats plus the reader count. Removes the phase database.
+priv fn mw2_run_phase(exe: str, path: str, mode: str, workers: u64, txns: u64) -> (Mw2Stats, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ShmLockSys } fails { Error } {
+    mw_cleanup_db(path)?
+    mw2_setup(path, mode)?
+    let writers = mw2_writers(mode, workers)
+    let procs: u64 = if mode == "wonly" { writers } else { workers }
+    let cmds: Vec<std.sys.Command> = Vec.new()
+    let w: u64 = 0
+    while w < procs {
+        let cmd: std.sys.Command = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--bench-worker2")
+        std.sys.arg(mut cmd, path)
+        std.sys.arg(mut cmd, mode)
+        std.sys.arg(mut cmd, "${w}")
+        std.sys.arg(mut cmd, "${txns}")
+        std.sys.arg(mut cmd, "${writers}")
+        cmds.push(move cmd)
+        w += 1
+    }
+    let t0 = bench_now()
+    let outputs: Vec<std.sys.Output> = try {
+        std.sys.run_batch(cmds, procs)?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    let t1 = bench_now()
+    let committed: u64 = 0
+    let conflicts: u64 = 0
+    let attempts: u64 = 0
+    let selects: u64 = 0
+    let vi: u64 = 0
+    while vi < outputs.len() {
+        let outv = outputs[vi]
+        match outv.status {
+            std.sys.Exit.Code { code } => {
+                if code != 0 {
+                    if outv.stderr.len() > 0 {
+                        fail Error.Sql { msg: outv.stderr.clone() }
+                    }
+                    fail Error.Sql { msg: "mw2 worker failed" }
+                }
+            },
+            _ => fail Error.Io,
+        }
+        match mw2_parse_stats(outv.stdout) {
+            .Some(st) => {
+                committed += st.committed
+                conflicts += st.conflicts
+                attempts += st.attempts
+                selects += st.selects
+            },
+            .None => fail Error.Sql { msg: "invalid mw2 worker stats" },
+        }
+        vi += 1
+    }
+    let w2: u64 = 0
+    while w2 < procs {
+        mw2_remove_quiet("${path}.done.${w2}")
+        w2 += 1
+    }
+    mw_cleanup_db(path)?
+    (Mw2Stats { committed, conflicts, attempts, elapsed_ns: t1 - t0, selects }, procs - writers)
+}
+
+/// Reports the allocation and reader phases (`ids`, `auto`, `indexed`,
+/// `queue`, `mixed`) for `workers` processes × `txns` transactions each.
+/// `ids` is the explicit-rowid baseline the rowid allocator is measured
+/// against; conflicts that `ids` does not have are allocation/freelist
+/// contention rather than real write conflicts.
+pub fn multiwriter2_report(base_path: str, workers_input: u64, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ShmLockSys } fails { Error } {
+    let workers: u64 = if workers_input < 1 { 1 } else if workers_input > 16 { 16 } else { workers_input }
+    let txns: u64 = if txns_input < 1 { 1 } else { txns_input }
+    let out: str = ""
+    let modes: Vec<str> = ["ids", "auto", "indexed", "queue", "wonly", "mixed"]
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch { std.sys.IoError { .. } => fail Error.Io }
+    for mode in modes {
+        let path: str = "${base_path}.${mode}"
+        let (st, readers) = mw2_run_phase(exe, path, mode, workers, txns)?
+        let label: str = if mode == "wonly" { "mixed_writers_only" } else { mode }
+        out.push("multiwriter2_")
+        out.push(label)
+        out.push(": ")
+        std.text.push_u64(mut out, st.committed)
+        out.push(" tx committed by ")
+        std.text.push_u64(mut out, st.committed / txns)
+        out.push(" writers (")
+        std.text.push_u64(mut out, txns)
+        out.push(" tx/worker), conflicts=")
+        std.text.push_u64(mut out, st.conflicts)
+        out.push(" attempts=")
+        std.text.push_u64(mut out, st.attempts)
+        out.push(" in ")
+        std.text.push_u64(mut out, st.elapsed_ns / 1000)
+        out.push(" us (")
+        let ops = if st.elapsed_ns == 0 { 0 } else { st.committed * 1_000_000_000 / st.elapsed_ns }
+        std.text.push_u64(mut out, ops)
+        out.push(" tx/s)")
+        if readers > 0 {
+            out.push(" readers=")
+            std.text.push_u64(mut out, readers)
+            out.push(" selects=")
+            std.text.push_u64(mut out, st.selects)
+            out.push(" (")
+            let sel_rate = if st.elapsed_ns == 0 { 0 } else { st.selects * 1_000_000_000 / st.elapsed_ns }
+            std.text.push_u64(mut out, sel_rate)
+            out.push(" sel/s)")
+        }
+        out.push("\n")
+    }
+    out
+}
+
 /// Runs the `disjoint` phase at 1/2/4/8/16 workers (same `txns` per worker)
 /// and prints throughput plus speedup relative to one worker.
 pub fn scaling_report(base_path: str, txns_input: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ShmLockSys } fails { Error } {
@@ -590,7 +924,7 @@ priv fn app_setup(path: str, workers: u64) needs { std.sys.Fs, ShmLockSys } fail
         let i: u64 = 1
         while i <= workers {
             let sql: str = "INSERT INTO app_accounts VALUES (${i}, 0, 'init')"
-            match tx.exec(db, sql)? {
+            match tx.exec(mut db, sql)? {
                 .Changed { .. } => {},
                 .Rows { .. } => fail Error.Sql { msg: "app setup expected write" },
             }
@@ -624,7 +958,7 @@ priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> 
             attempts += 1
             let tx = db.begin_tx(.Snapshot)?
             let sel_res: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, sel_prep, [Value.Int(id.to_i64())])?)
+                .Ok(tx.exec_prepared(mut db, sel_prep, [Value.Int(id.to_i64())])?)
             } catch { err => .Err(err) }
             let rows = match sel_res {
                 .Ok(r) => app_expect_rows(r)?,
@@ -648,7 +982,7 @@ priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> 
                 std.sys.Clock.sleep(std.time.nanos(think_us * 1000u64))
             }
             let upd_res: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, upd_prep, [
+                .Ok(tx.exec_prepared(mut db, upd_prep, [
                     Value.Int(bal + 1),
                     Value.Text("app"),
                     Value.Int(id.to_i64()),
@@ -804,6 +1138,9 @@ priv struct ProfileStats {
     refresh_ns: u64
     publish_ns: u64
     wal_sync_ns: u64
+    crc_ns: u64
+    wal_write_ns: u64
+    idx_write_ns: u64
     prof_attempts: u64
 }
 
@@ -822,6 +1159,9 @@ priv fn profile_parse_stats(text: str) -> Option<ProfileStats> {
     let refresh_ns: u64 = 0
     let publish_ns: u64 = 0
     let wal_sync_ns: u64 = 0
+    let crc_ns: u64 = 0
+    let wal_write_ns: u64 = 0
+    let idx_write_ns: u64 = 0
     let prof_attempts: u64 = 0
     if !mw_parse_u64(text, mut at, mut committed) { return .None }
     if !mw_parse_u64(text, mut at, mut conflicts) { return .None }
@@ -836,8 +1176,11 @@ priv fn profile_parse_stats(text: str) -> Option<ProfileStats> {
     if !mw_parse_u64(text, mut at, mut refresh_ns) { return .None }
     if !mw_parse_u64(text, mut at, mut publish_ns) { return .None }
     if !mw_parse_u64(text, mut at, mut wal_sync_ns) { return .None }
+    if !mw_parse_u64(text, mut at, mut crc_ns) { return .None }
+    if !mw_parse_u64(text, mut at, mut wal_write_ns) { return .None }
+    if !mw_parse_u64(text, mut at, mut idx_write_ns) { return .None }
     if !mw_parse_u64(text, mut at, mut prof_attempts) { return .None }
-    .Some(ProfileStats { committed, conflicts, attempts, elapsed_ns, begin_ns, exec_ns, commit_ns, lane_write_ns, lane_sync_ns, lock_ns, refresh_ns, publish_ns, wal_sync_ns, prof_attempts })
+    .Some(ProfileStats { committed, conflicts, attempts, elapsed_ns, begin_ns, exec_ns, commit_ns, lane_write_ns, lane_sync_ns, lock_ns, refresh_ns, publish_ns, wal_sync_ns, crc_ns, wal_write_ns, idx_write_ns, prof_attempts })
 }
 
 priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
@@ -861,7 +1204,7 @@ priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs {
         let tx = db.begin_tx(.Snapshot)?
         let t1 = bench_now()
         let res: Result<ExecResult, Error> = try {
-            .Ok(tx.exec_prepared(db, prepared, params)?)
+            .Ok(tx.exec_prepared(mut db, prepared, params)?)
         } catch { err => .Err(err) }
         let out = match res {
             .Ok(r) => r,
@@ -881,7 +1224,7 @@ priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs {
     }
     let t_end = bench_now()
     let cp = Db.commit_profile(db)
-    "${txns} ${conflicts} ${attempts} ${t_end - t_start} ${begin_ns} ${exec_ns} ${commit_ns} ${cp.lane_write_ns} ${cp.lane_sync_ns} ${cp.lock_ns} ${cp.refresh_ns} ${cp.publish_ns} ${cp.wal_sync_ns} ${cp.attempts}\n"
+    "${txns} ${conflicts} ${attempts} ${t_end - t_start} ${begin_ns} ${exec_ns} ${commit_ns} ${cp.lane_write_ns} ${cp.lane_sync_ns} ${cp.lock_ns} ${cp.refresh_ns} ${cp.publish_ns} ${cp.wal_sync_ns} ${cp.crc_ns} ${cp.wal_write_ns} ${cp.idx_write_ns} ${cp.attempts}\n"
 }
 
 /// Worker entry point for `--bench-profile`.
@@ -933,6 +1276,9 @@ pub fn profile_report(path: str, workers_input: u64, txns_input: u64) -> str nee
     let refresh_ns: u64 = 0
     let publish_ns: u64 = 0
     let wal_sync_ns: u64 = 0
+    let crc_ns: u64 = 0
+    let wal_write_ns: u64 = 0
+    let idx_write_ns: u64 = 0
     let prof_attempts: u64 = 0
     let vi: u64 = 0
     while vi < outputs.len() {
@@ -960,6 +1306,9 @@ pub fn profile_report(path: str, workers_input: u64, txns_input: u64) -> str nee
                 refresh_ns += st.refresh_ns
                 publish_ns += st.publish_ns
                 wal_sync_ns += st.wal_sync_ns
+                crc_ns += st.crc_ns
+                wal_write_ns += st.wal_write_ns
+                idx_write_ns += st.idx_write_ns
                 prof_attempts += st.prof_attempts
             },
             .None => fail Error.Sql { msg: "invalid bench-profile worker stats" },
@@ -1019,6 +1368,12 @@ pub fn profile_report(path: str, workers_input: u64, txns_input: u64) -> str nee
     std.text.push_u64(mut out, (publish_ns / cdenom) / 1000)
     out.push(" us, wal_sync=")
     std.text.push_u64(mut out, (wal_sync_ns / cdenom) / 1000)
+    out.push(" us, crc=")
+    std.text.push_u64(mut out, (crc_ns / cdenom) / 1000)
+    out.push(" us, wal_write=")
+    std.text.push_u64(mut out, (wal_write_ns / cdenom) / 1000)
+    out.push(" us, idx_write=")
+    std.text.push_u64(mut out, (idx_write_ns / cdenom) / 1000)
     out.push(" us\n")
     out
 }
@@ -1056,7 +1411,7 @@ priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) n
                 let i: u64 = 1
                 while i <= batch {
                     let sql: str = "INSERT INTO bench_hd_w${w} VALUES (${i}, 0)"
-                    heavy_expect_affected(tx.exec(db, sql)?, 1)?
+                    heavy_expect_affected(tx.exec(mut db, sql)?, 1)?
                     i += 1
                 }
                 w += 1
@@ -1072,7 +1427,7 @@ priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) n
             let i: u64 = 1
             while i <= total {
                 let sql: str = "INSERT INTO bench_hd_shared VALUES (${i}, 0)"
-                heavy_expect_affected(tx.exec(db, sql)?, 1)?
+                heavy_expect_affected(tx.exec(mut db, sql)?, 1)?
                 i += 1
             }
             match db.commit_tx(move tx)? {
@@ -1113,7 +1468,7 @@ priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch
         let tx = db.begin_tx(.Snapshot)?
         if mode == "batch_tables" {
             let out: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, prepared, [Value.Int(tx_index.to_i64())])?)
+                .Ok(tx.exec_prepared(mut db, prepared, [Value.Int(tx_index.to_i64())])?)
             } catch { err => .Err(err) }
             let r = match out {
                 .Ok(r) => r,
@@ -1124,7 +1479,7 @@ priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch
             let start_id: u64 = worker_id * batch + 1
             let end_id: u64 = start_id + batch - 1
             let out: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, prepared, [
+                .Ok(tx.exec_prepared(mut db, prepared, [
                     Value.Int(tx_index.to_i64()),
                     Value.Int(start_id.to_i64()),
                     Value.Int(end_id.to_i64()),
@@ -1140,7 +1495,7 @@ priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch
             while k <= batch {
                 let id: u64 = (tx_index - 1) * batch + k
                 let out: Result<ExecResult, Error> = try {
-                    .Ok(tx.exec_prepared(db, prepared, [Value.Int(id.to_i64()), Value.Int(tx_index.to_i64())])?)
+                    .Ok(tx.exec_prepared(mut db, prepared, [Value.Int(id.to_i64()), Value.Int(tx_index.to_i64())])?)
                 } catch { err => .Err(err) }
                 let r = match out {
                     .Ok(r) => r,
