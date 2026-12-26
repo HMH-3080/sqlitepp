@@ -200,6 +200,14 @@ Done in Pass 4 B3 (batched freelist pull + deferred frees):
 - `btree_alloc_page` pulls up to 8 freelist pages per batch into `WriteTx.free_batch` (chain successor kept in `free_batch_succ`); page 0's head is advanced past the consumed prefix only at flush/commit via `effective_free_head`, so an unconsumed remainder stays linked through its untouched `FREE` stamps and a conflicted/rolled-back transaction loses nothing. `btree_free_page` defers into `WriteTx.free_pending`; `btree_flush_free_pending` stamps and links the batch in one page-0 update at 32 pending, on allocation demand, at `VACUUM` entry, and at `Engine.commit` before lane staging. Within a transaction the catalog freelist head reflects flushed frees only (allocation demand flushes first).
 - Measured neutral and the `queue` acceptance target (≤0.4 conflicts/tx) was **not** met: every queue transaction still publishes freelist state to page 0 once at commit, and that single validated page write is the conflict source. The structural fix — freelist head in lock-published shared state instead of a page-0 write — is deferred to the C2 shm-v2 work. Tests: freed pages reused without file growth incl. the sub-batch commit-flush case; suite **134 tests**. Measurements in `BENCHMARKS.md` (Pass 4 phase B3).
 
+Pass 4 B4 (fanout raise) was evaluated and rejected: raising
+`MAX_INTERNAL_KEYS` from 16 to 64 or 250 multiplies insert-growth
+conflicts in `--bench-mw2` (ids conflicts ~116 → ~394 → ~1,362) because
+separator updates concentrate on fewer shared internal pages under
+page-level optimistic validation. The constant stays 16; revisit only
+if the conflict model changes (e.g. row-level Serializable). Details in
+`BENCHMARKS.md` (Pass 4 phase B4).
+
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 
 - `Db` tracks `shared` mode; `Engine.close_in_place(mut e)` closes OS descriptors in place (without consuming the Engine) so `restore_from` can swap storage under an open Db handle.

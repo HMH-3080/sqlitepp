@@ -20,6 +20,9 @@ pub const NODE_LEAF: u8 = 1
 pub const NODE_INTERNAL: u8 = 2
 pub const NODE_HEADER: u64 = 16
 /// Prototype fanout: a valid B+tree order with 17 children per internal page.
+/// (Raising it to 64/250 was evaluated in Pass 4 B4 and rejected: fewer,
+/// fuller internal pages concentrate separator updates and multiply
+/// optimistic page conflicts on insert-growth workloads.)
 pub const MAX_INTERNAL_KEYS: u64 = 16
 
 pub struct LeafEntry {

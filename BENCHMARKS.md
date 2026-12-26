@@ -876,6 +876,28 @@ growth, incl. the sub-batch commit-flush case), lint 0, differential
 11 seeds × 72, header identical, drivers/C examples, soak tmpfs + NVMe
 balances preserved.
 
+### Pass 4 phase B4 (2026-12-26): fanout raise evaluated and REJECTED
+
+Raising `MAX_INTERNAL_KEYS` 16 → 250 (and an intermediate 64) was measured
+alone on `--bench-mw2 16 300`. Higher fanout concentrates separator
+updates onto fewer internal pages, multiplying optimistic page-level
+conflicts on insert-growth workloads (medians):
+
+| fanout (separators) | `ids` conflicts / tx/s | `auto` conflicts / tx/s | `indexed` conflicts / tx/s |
+|---:|---|---|---|
+| 16 (current) | ~116 / ~29,200 | ~734 / ~22,200 | ~1,315 / ~15,300 |
+| 64 | ~394 / ~28,800 | ~1,822 / ~20,700 | ~2,209 / ~13,100 |
+| 250 | ~1,362 / ~23,200 | ~2,244 / ~16,200 | ~2,476 / ~10,500 |
+
+Non-growth workloads (writers/heavy) were within noise at every fanout.
+Verdict: **rejected, reverted to 16** — under page-level optimistic
+concurrency, a deeper tree with more, emptier internal pages spreads
+separator writes across more pages and conflicts less; the split-count
+saving of high fanout does not compensate. Revisit only if the conflict
+model changes (e.g. row-level Serializable in E3 makes internal-page
+concentration harmless). No code change shipped for B4 (constant and
+bulk-build layout assertions restored; 134 tests green).
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200
