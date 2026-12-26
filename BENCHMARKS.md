@@ -898,6 +898,32 @@ model changes (e.g. row-level Serializable in E3 makes internal-page
 concentration harmless). No code change shipped for B4 (constant and
 bulk-build layout assertions restored; 134 tests green).
 
+### Pass 4 phase C1 (2026-12-26): CRC once in merged publish + refresh fast path
+
+Measured `std.hash.crc32` cost on a 4 KiB page at ≤ ~0.5 µs with a
+temporary probe test (200k iterations; file removed after measuring), so
+CRC work is a minor commit component next to lock wait. Two structural
+changes shipped: (1) in the merged (WAL-pages) publish path, CRC is
+recomputed only for pages leaf-merge actually rewrote
+(`WriteTx.merged_pages` populated by `resolve_conflicts`) and staged
+CRCs are reused for untouched pages — in WAL-direct mode there is no
+staging CRC, so every page is still computed exactly once; (2) shared
+`refresh_locked` gains a fast path: under the main lock, an unchanged
+shared epoch plus unchanged WAL-index size (committers append index
+entries under the same lock) proves no commit landed since the last
+refresh, skipping the WAL `fstat` and 64-byte header pread (any doubt
+falls through to the full path).
+
+Measured effect is small and within noise, as expected from the cost
+split: `--bench-profile 16 300` begin_tx 79/82/97 µs and commit_tx
+173/184/191 µs (refresh 5–6 µs, crc 1 µs) versus Phase A medians of
+107/144 µs on a busier host window; writers16 unchanged within spread.
+Verification L0–L4 green: 134 Blood tests (existing leaf-merge tests
+cover the merged-CRC path), lint 0, differential 11 seeds × 72, header
+identical, drivers/C examples, soak tmpfs + NVMe balances preserved.
+The remaining begin/commit cost at 16 writers is lock waiting and
+snapshot registration — C2/C3 territory.
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200

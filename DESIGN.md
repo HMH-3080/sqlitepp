@@ -208,6 +208,20 @@ page-level optimistic validation. The constant stays 16; revisit only
 if the conflict model changes (e.g. row-level Serializable). Details in
 `BENCHMARKS.md` (Pass 4 phase B4).
 
+Done in Pass 4 C1 (commit-path hygiene):
+
+- Merged-publish CRC: `resolve_conflicts` records rewritten leaf pages in
+  `WriteTx.merged_pages`; the WAL-pages publish path in `publish_lane_tx`
+  recomputes CRC only for those pages and reuses staged CRCs elsewhere
+  (WAL-direct mode has no staged CRCs and still computes each page once).
+  Measured `std.hash.crc32` at ≤~0.5 µs per 4 KiB page (temporary probe).
+- Shared `refresh_locked` fast path: callers hold the main lock and
+  committers append WAL-index entries under the same lock, so unchanged
+  shared epoch + unchanged index size proves no commit landed since the
+  last refresh and skips the WAL `fstat` + header pread. Remaining
+  begin/commit cost at 16 writers is lock wait + snapshot registration
+  (C2/C3). Measurements in `BENCHMARKS.md` (Pass 4 phase C1).
+
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 
 - `Db` tracks `shared` mode; `Engine.close_in_place(mut e)` closes OS descriptors in place (without consuming the Engine) so `restore_from` can swap storage under an open Db handle.

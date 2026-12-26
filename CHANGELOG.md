@@ -103,6 +103,12 @@ releases.
   driven by the once-per-commit page-0 publish itself, so moving the
   freelist head into lock-published shared state is deferred to the C2
   shm-v2 work (see `BENCHMARKS.md`, Pass 4 phase B3).
+- Shared commit path (Pass 4 C1): the merged-publish path recomputes CRC
+  only for pages leaf-merge rewrote (staged CRCs reused elsewhere), and
+  shared `refresh_locked` skips the WAL `fstat` + header pread when the
+  epoch and WAL-index size are unchanged under the main lock. Measured
+  `crc32` ≤ ~0.5 µs per 4 KiB page; profile effect small and within
+  noise (remaining begin/commit cost is lock wait — C2/C3).
 
 ### Fixed
 

@@ -194,6 +194,10 @@ pub struct WriteTx {
     priv free_batch_succ: u64
     priv free_batch_active: bool
     priv free_pending: Vec<u64>
+    /// Pages whose dirty bytes were rewritten by leaf merge during
+    /// conflict resolution (commit-time), so the publish path recomputes
+    /// CRC only for these and reuses staged CRCs for the rest.
+    priv merged_pages: Vec<u64>
 }
 
 /// An open database. Holds raw descriptors so the engine stays an ordinary
@@ -1255,6 +1259,13 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { E
         e.wal_raw = new_raw
         wal_reopened = true
     }
+    // Fast path (shared, lock held): committers append WAL-index entries
+    // under this same lock, so an unchanged index size at an unchanged
+    // epoch means no commit landed since our last refresh — skip the WAL
+    // fstat and header pread. Any doubt falls through to the full path.
+    if e.shared && !wal_reopened && e.idx_raw != 0 && file_size_raw(e.idx_raw)? == e.idx_end {
+        return
+    }
     let wal_size = file_size_raw(e.wal_raw)?
     if wal_size < WAL_HEADER_SIZE { fail Error.Corrupt }
     let hb = read_exact_raw(e.wal_raw, 0, WAL_HEADER_SIZE)?
@@ -1984,6 +1995,7 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             free_batch_succ: 0,
             free_batch_active: false,
             free_pending: [],
+            merged_pages: [],
         }
     }
     let h = e.next_handle
@@ -2010,6 +2022,7 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
         free_batch_succ: 0,
         free_batch_active: false,
         free_pending: [],
+        merged_pages: [],
     }
 }
 
@@ -2028,6 +2041,7 @@ pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> Map<u64,
         snap_slot, snap_token, cache, cache_hits: _, cache_misses: _, trim_pages: _,
         alloc_next: _, alloc_end: _, alloc_epoch: _,
         free_batch: _, free_batch_pos: _, free_batch_succ: _, free_batch_active: _, free_pending: _,
+        merged_pages: _,
     } = move tx
     if e.shared {
         let locked: bool = shared_lock_quiet(e)
@@ -2245,6 +2259,7 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
                     match btree_merge_leaf_values(move bv, move dv, move lv)? {
                         .Some(done) => {
                             tx.dirty.insert(p, move done)
+                            tx.merged_pages.push(p)
                             merged = true
                         },
                         .None => return .Conflict,
@@ -2352,9 +2367,24 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         // Merged leaf pages changed after lane staging. Write their final bytes
         // directly into the WAL as full page records (covered by the single WAL
         // sync) instead of doing a serialized lane restage+fsync under the lock.
+        // CRC is recomputed only for pages leaf-merge rewrote; pages untouched
+        // since staging reuse their staged CRC (lane mode) — in WAL-direct
+        // mode crcs is empty and every page is computed exactly once here.
         for i in 0..dirty_pages.len() {
             match tx.dirty.get_view(dirty_pages[i]) {
-                .Some(data) => final_crcs.push(std.hash.crc32(data.view_of())),
+                .Some(data) => {
+                    let was_merged = false
+                    let mi: u64 = 0
+                    while mi < tx.merged_pages.len() {
+                        if tx.merged_pages[mi] == dirty_pages[i] { was_merged = true }
+                        mi += 1
+                    }
+                    if i < crcs.len() && !was_merged {
+                        final_crcs.push(crcs[i])
+                    } else {
+                        final_crcs.push(std.hash.crc32(data.view_of()))
+                    }
+                },
                 .None => final_crcs.push(0u32),
             }
         }
