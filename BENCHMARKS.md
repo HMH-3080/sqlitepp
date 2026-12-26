@@ -771,6 +771,53 @@ data loss, a liveness/fairness defect. In the like-for-like rerun it fired in
 write) and E1 (retry policy); `mw_probe.py` reports it as
 `FAIL errors=['too many conflicts']`.
 
+### Pass 4 phase B1 (2026-12-26): batched shared rowid allocator
+
+Shared-mode automatic rowids now come from per-connection reservation
+batches of 512 (`TMET` v2 `seq_hw` at meta offset 16; legacy pages decode as
+0 and upgrade on first reservation). A reservation writes the advanced
+`seq_hw` inside the reserving transaction and the batch is adopted into the
+connection (`Db.rowid_batches`) only when that transaction commits;
+conflicts/rollbacks restore the batch snapshot taken at transaction start,
+so discarded ranges are never handed out by two connections. Explicit ids
+inside a reserved range are skipped at draw time. `AUTOINCREMENT` in shared
+mode no longer updates page-0 `autoinc_next` (`seq_hw` guarantees no reuse);
+non-shared mode keeps SQLite-style `max+1` and `autoinc_next` unchanged.
+`VACUUM` carries each table's `seq_hw` into its new meta page. Shared-mode
+automatic ids are unique and never reused, but are no longer consecutive
+(batch gaps are expected).
+
+**Acceptance (`mw_probe.py`, medians; Phase A branch in parentheses):**
+
+| workload | 16 writers: conflicts/tx (tx/s) | 8 writers: conflicts/tx (tx/s) |
+|---|---|---|
+| `ins_auto` | 0.21 (12,773) — was 6.44 (1,929) | 0.13 (~12,800) — was 3.40 (3,308) |
+| `ins_autoinc` | 0.34 (12,629) — was 8.26 (2,093) | 0.20 (~13,600) — was 3.88 (3,831) + starvation FAIL 4/5 runs |
+| `ins_indexed` | 0.33 (4,669) — was 6.52 (1,278) | 0.32 (~5,000) — was 3.93 (2,182) |
+| `ins_explicit` | 0.31 (14,441) — was 0.33 (13,277) | — |
+| `queue` | 0.92 (6,944) — was 0.88 (6,228) | 0.37 (~8,000) — was 0.39 (8,023) |
+
+`auto` is at ~88% of explicit-insert throughput in `mw_probe` and ~75% in
+`--bench-mw2` (`auto` 21,906 tx/s at 0.157 conflicts/tx vs `ids` 29,159 at
+0.020; `indexed` 14,847 tx/s at 0.270 — was 2,853/5.74 and 2,233/6.48).
+The AUTOINCREMENT starvation from Phase A did not fire in any B1 run
+(16 writers ×7 full runs, 8 writers ×3, queue-only and indexed+queue
+sequences ×3 each). `queue` is unchanged by design (freelist/page-batch
+work is B2/B3). Spot-checks on non-target families show no regression:
+`--bench-writers 16 2000` and `--bench-profile 16 300` within noise of the
+Phase A medians, `perf_gate` PASS at 2,768 req/s. Verification L0–L4 green:
+132 Blood tests (4 new), lint 0, differential 11 seeds × 72 statements,
+header identical, Python 20 / Node 7 / Go 8, C examples, soak on tmpfs and
+NVMe with balances preserved.
+
+**Queue count flake (unresolved, not reproduced after reboot):** on the
+loaded Dec-25 host, 3 of 5 full B1 runs reported a small `queue` row-count
+excess (8–66 rows; deletes partially not taking effect), while queue-only
+runs passed 3/3; after a reboot on an idle host, 7/7 full runs and all
+sequence runs passed, as did 9/9 full runs on the Phase A library. No
+mechanism was isolated; recorded here as an open flake to watch in soak
+testing rather than attributed or dismissed.
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200

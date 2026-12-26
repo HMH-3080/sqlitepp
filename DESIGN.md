@@ -183,6 +183,13 @@ Done in M4zh (per-table root metadata pages off catalog page 0):
 - Result: root splits on separate tables no longer write shared catalog page 0; heavy `batch_insert` conflicts go 56 → **0**. Fresh M4zh: heavy `16×300×32` batch_tables 26,162 vs SQLite 28,982 (0.90×), batch_shared 21,529 vs 23,896 (0.90×), batch_insert 10,500 vs 10,040 (1.05× ahead), all 0 conflicts vs 68k/88k/299k SQLite busy retries. Short `16×2000`: disjoint 27,063 vs 26,410 (1.02×), ranges 27,585 vs 25,141 (1.10×), hot 24,906 vs 24,713 (1.01×), all 0 conflicts.
 - Test: shared concurrent inserts into two tables (80 rows each, force root splits) commit together with 0 conflicts and exact counts; suite **90 tests**.
 
+Done in Pass 4 B1 (batched shared rowid allocator):
+
+- Table meta pages are `TMET` v2: root at offset 8 (unchanged), reserved u32 = 2, `seq_hw` (next unreserved rowid) at offset 16. Legacy pages decode with `seq_hw = 0` and upgrade on first reservation; old readers ignore the new fields. `write_catalog_roots` preserves `seq_hw` when rewriting a table root (`meta_seq_of`), and `exec_vacuum` carries each table's `seq_hw` into its newly allocated meta page (captured before the bulk build reuses page ids).
+- Shared mode only: automatic rowids (IPK NULL and hidden-rowid tables, plain and UPSERT inserts) draw from a per-connection batch of 512 reserved against `seq_hw` (`lo = max(seq_hw, max_rowid + 1)`, `seq_hw = lo + 512`). The reservation is written inside the reserving transaction and adopted into `Db.rowid_batches` only on successful commit; `SqlTx.batches_at_begin` / `Db.session_batches` snapshots restore the pre-transaction batches on conflict or rollback, so a discarded reservation is never reused by its own connection while another connection may safely reserve the same range. Draws skip ids already taken by explicit inserts. `AUTOINCREMENT` tables in shared mode no longer write page-0 `autoinc_next`, so `seq_hw` alone guarantees no reuse (this removes the Phase A page-0 starvation). Non-shared mode is unchanged (`max+1`, page-0 `autoinc_next`).
+- Shared-mode automatic ids are unique and never reused but may have batch gaps; seed values are not consecutive across connections.
+- Tests: meta v2 round-trip + legacy decode; interleaved multi-connection auto/AUTOINCREMENT inserts unique; explicit id inside a reserved batch skipped; `seq_hw` survives VACUUM + reopen (deleted tail ids are not reused); suite **132 tests**. Measurements in `BENCHMARKS.md` (Pass 4 phase B1).
+
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 
 - `Db` tracks `shared` mode; `Engine.close_in_place(mut e)` closes OS descriptors in place (without consuming the Engine) so `restore_from` can swap storage under an open Db handle.

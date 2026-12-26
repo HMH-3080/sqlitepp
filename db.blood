@@ -24,6 +24,21 @@ priv struct CatalogCache {
     priv pages: Vec<CatalogPageKey>
 }
 
+/// One connection's reserved rowid batch for a table (shared mode only):
+/// ids in `[next_id, end_id)` lie inside a range whose advance past
+/// `end_id` was written to the table meta page's `seq_hw` by a transaction
+/// that committed, so no other connection can ever draw them. A batch
+/// reserved by a transaction that conflicts or rolls back is discarded
+/// with the pre-transaction snapshot (see `SqlTx.batches_at_begin`).
+priv struct RowidBatch {
+    priv table: str
+    priv next_id: u64
+    priv end_id: u64
+}
+
+/// Rowids reserved per mini-transaction by the shared-mode allocator.
+priv const ROWID_BATCH_SIZE: u64 = 512
+
 pub struct Db {
     priv engine: Engine
     /// Path this database was opened from (used by `.backup`/`.restore`).
@@ -41,26 +56,39 @@ pub struct Db {
     /// Version-validated page cache carried across auto-commit read
     /// transactions only (never shared with writes or explicit sessions).
     priv page_cache: Option<Map<u64, CacheEntry>>
+    /// Shared-mode rowid reservation batches per table (see `RowidBatch`).
+    /// Unused in non-shared mode, which keeps SQLite-style `max+1` ids.
+    /// Mutated only by successful transaction commits: a conflicting or
+    /// rolled-back transaction restores the snapshot taken at its start
+    /// (`SqlTx.batches_at_begin` / `session_batches`).
+    priv rowid_batches: Vec<RowidBatch>
+    /// `rowid_batches` snapshot taken at session BEGIN, restored when the
+    /// session transaction conflicts or rolls back.
+    priv session_batches: Vec<RowidBatch>
 }
 
 pub struct SqlTx {
     priv tx: WriteTx
     /// Decoded catalog cached while page 0 stays clean in this transaction.
     priv cat_cache: Option<Catalog>
+    /// `Db.rowid_batches` snapshot at `Db.begin_tx`; restored into `Db` when
+    /// this transaction conflicts or rolls back (its in-transaction batch
+    /// reservations were discarded with it).
+    priv batches_at_begin: Vec<RowidBatch>
 }
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open(path)?
-    Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None, page_cache: .None }
+    Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [] }
 }
 
 pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open_shared(path)?
-    Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None, page_cache: .None }
+    Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [] }
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
-    let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _, page_cache: _ } = db
+    let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _, page_cache: _, rowid_batches: _, session_batches: _ } = db
     let _ = path
     let e = engine
     match session {
@@ -72,17 +100,24 @@ pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
 
 pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let wt = Engine.begin_write(mut db.engine, mode)?
-    SqlTx { tx: wt, cat_cache: .None }
+    SqlTx { tx: wt, cat_cache: .None, batches_at_begin: db.rowid_batches.clone() }
 }
 
 pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let SqlTx { tx: wt, cat_cache: _ } = tx
-    Engine.commit(mut db.engine, move wt)?
+    let SqlTx { tx: wt, cat_cache: _, batches_at_begin } = tx
+    let outcome = Engine.commit(mut db.engine, move wt)?
+    let conflicted = match outcome {
+        .Committed { .. } => false,
+        .Conflict => true,
+    }
+    if conflicted { db.rowid_batches = batches_at_begin }
+    outcome
 }
 
 pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs, ShmLockSys } {
-    let SqlTx { tx: wt, cat_cache: _ } = tx
+    let SqlTx { tx: wt, cat_cache: _, batches_at_begin } = tx
     Engine.rollback(mut db.engine, move wt)
+    db.rowid_batches = batches_at_begin
 }
 
 /// The latest committed page count (after `VACUUM`, this is the compacted
@@ -752,17 +787,17 @@ pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs, Sh
 
 /// Runs one statement inside the explicit transaction. SQL transaction-control
 /// statements are rejected here because the handle itself is the transaction.
-pub fn SqlTx.exec(mut tx: SqlTx, db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn SqlTx.exec(mut tx: SqlTx, mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let stmt = parse_sql(sql)?
-    exec_sql_tx_stmt(mut tx, db, stmt, [])?
+    exec_sql_tx_stmt(mut tx, mut db, stmt, [])?
 }
 
 /// Executes a prepared statement inside the explicit transaction, resolving
 /// `params` against the immutable parsed AST without cloning or re-parsing.
 /// Transaction-control statements are rejected like `SqlTx.exec`.
-pub fn SqlTx.exec_prepared(mut tx: SqlTx, db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn SqlTx.exec_prepared(mut tx: SqlTx, mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     Prepared.check_params(p, params)?
-    exec_sql_tx_stmt(mut tx, db, Prepared.stmt(p), params)?
+    exec_sql_tx_stmt(mut tx, mut db, Prepared.stmt(p), params)?
 }
 
 priv fn sql_cache_invalid(wtx: WriteTx, cat: Catalog) -> bool {
@@ -782,14 +817,14 @@ priv fn sql_cache_invalid(wtx: WriteTx, cat: Catalog) -> bool {
     false
 }
 
-priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_sql_tx_stmt(mut tx: SqlTx, mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
         .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
         .Rollback => fail Error.Sql { msg: "ROLLBACK is not allowed inside an explicit transaction handle" },
         .Vacuum => {
             tx.cat_cache = .None
-            exec_stmt(db.engine, mut tx.tx, Stmt.Vacuum, [])?
+            exec_stmt(mut db.engine, mut tx.tx, Stmt.Vacuum, [], mut db.rowid_batches)?
         },
         other => {
             let cache_bad = match tx.cat_cache {
@@ -799,7 +834,7 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, stmt: Stmt, params: Vec<Value>) 
             if cache_bad || tx.tx.has_dirty(0) {
                 tx.cat_cache = .None
                 let res: Result<ExecResult, Error> = try {
-                    .Ok(exec_stmt(db.engine, mut tx.tx, other, params)?)
+                    .Ok(exec_stmt(mut db.engine, mut tx.tx, other, params, mut db.rowid_batches)?)
                 } catch { err => .Err(err) }
                 match res {
                     .Ok(out) => {
@@ -818,7 +853,7 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, db: Db, stmt: Stmt, params: Vec<Value>) 
                     },
                 }
                 let res: Result<ExecResult, Error> = try {
-                    .Ok(exec_stmt_with_catalog(db.engine, mut tx.tx, other, catalog, params)?)
+                    .Ok(exec_stmt_with_catalog(mut db.engine, mut tx.tx, other, catalog, params, mut db.rowid_batches)?)
                 } catch { err => .Err(err) }
                 match res {
                     .Ok(out) => {
@@ -897,6 +932,7 @@ priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLock
         .None => false,
     }
     if active { fail Error.Sql { msg: "cannot start a transaction within a transaction" } }
+    db.session_batches = db.rowid_batches.clone()
     let wt = Engine.begin_write(mut db.engine, .Snapshot)?
     db.session = .Some(wt)
     db.session_cache = .None
@@ -910,9 +946,16 @@ priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLoc
     match session {
         .None => fail Error.Sql { msg: "no transaction is active" },
         .Some(tx) => {
-            match Engine.commit(mut db.engine, move tx)? {
-                .Committed { .. } => .Changed { affected: 0 },
-                .Conflict => fail Error.Sql { msg: "transaction conflict at COMMIT; rollback and retry" },
+            let res: Result<CommitOutcome, Error> = try {
+                .Ok(Engine.commit(mut db.engine, move tx)?)
+            } catch { err => .Err(err) }
+            match res {
+                .Err(err) => { db.rowid_batches = db.session_batches.clone(); fail err.clone() },
+                .Ok(.Committed { .. }) => .Changed { affected: 0 },
+                .Ok(.Conflict) => {
+                    db.rowid_batches = db.session_batches.clone()
+                    fail Error.Sql { msg: "transaction conflict at COMMIT; rollback and retry" }
+                },
             }
         },
     }
@@ -926,6 +969,7 @@ priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmL
         .None => fail Error.Sql { msg: "no transaction is active" },
         .Some(tx) => {
             Engine.rollback(mut db.engine, move tx)
+            db.rowid_batches = db.session_batches.clone()
             .Changed { affected: 0 }
         },
     }
@@ -1082,9 +1126,9 @@ priv fn stmt_is_read(stmt: Stmt) -> bool {
     }
 }
 
-priv fn run_in_tx(e: view Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
+priv fn run_in_tx(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
     try {
-        .Ok(exec_stmt(e, mut tx, stmt, params)?)
+        .Ok(exec_stmt(mut e, mut tx, stmt, params, mut batches)?)
     } catch { err => .Err(err) }
 }
 
@@ -1162,7 +1206,7 @@ priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params
                 },
             }
             let res: Result<ExecResult, Error> = try {
-                .Ok(exec_stmt_with_catalog(db.engine, mut tx, other, catalog, params)?)
+                .Ok(exec_stmt_with_catalog(mut db.engine, mut tx, other, catalog, params, mut db.rowid_batches)?)
             } catch { err => .Err(err) }
             match res {
                 .Ok(out) => {
@@ -1203,12 +1247,12 @@ priv fn run_auto_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params: Vec<Value
                     db.cat_cache = .Some(CatalogCache { cat: cat.clone(), pages: keys })
                 }
                 match db.cat_cache {
-                    .Some(cc) => .Ok(exec_stmt_with_catalog(db.engine, mut tx, other, cc.cat, params)?),
-                    .None => .Ok(exec_stmt(db.engine, mut tx, other, params)?),
+                    .Some(cc) => .Ok(exec_stmt_with_catalog(mut db.engine, mut tx, other, cc.cat, params, mut db.rowid_batches)?),
+                    .None => .Ok(exec_stmt(mut db.engine, mut tx, other, params, mut db.rowid_batches)?),
                 }
             } else {
                 let catalog: Catalog = cached_catalog_for(mut db, mut tx)?
-                .Ok(exec_stmt_with_catalog(db.engine, mut tx, other, catalog, params)?)
+                .Ok(exec_stmt_with_catalog(mut db.engine, mut tx, other, catalog, params, mut db.rowid_batches)?)
             },
         }
     } catch { err => .Err(err) }
@@ -1287,9 +1331,22 @@ priv fn write_catalog(mut tx: WriteTx, catalog: Catalog) fails { Error } {
 /// Writes `catalog`'s table/index roots onto a freshly decoded page 0 so the
 /// freelist head (updated by B-tree page alloc/free during the statement) is
 /// preserved instead of overwritten by the stale in-memory value.
-priv fn write_meta_root(mut tx: WriteTx, meta_page: u64, root: u64) fails { Error } {
-    let mp = encode_meta_page(root)
-    tx.write(meta_page, mp.view_of())?
+/// Current `seq_hw` of a meta page as visible to `tx` (0 when unreadable).
+priv fn meta_seq_of(e: view Engine, mut tx: WriteTx, meta_page: u64) -> u64 needs { std.sys.Fs, ShmLockSys } {
+    let res: Result<u64, Error> = try {
+        let pv = tx.read(e, meta_page)?
+        .Ok(match decode_meta_page_full(std.bytes.Bytes.from_vec(move pv)) {
+            .Some((_, s)) => s,
+            .None => 0,
+        })
+    } catch { err => .Err(err) }
+    match res { .Ok(s) => s, .Err(_) => 0 }
+}
+
+/// Writes a meta page root while preserving the page's current `seq_hw`, so
+/// root updates never silently un-reserve shared rowid batches.
+priv fn write_meta_root(e: view Engine, mut tx: WriteTx, meta_page: u64, root: u64, seq: u64) fails { Error } {
+    tx.write(meta_page, encode_meta_page_seq(root, seq).view_of())?
 }
 
 /// Persists table root changes into each table's own metadata page (avoiding
@@ -1303,7 +1360,8 @@ priv fn write_catalog_roots(e: view Engine, mut tx: WriteTx, catalog: Catalog) n
         let m = catalog.tables[i].meta
         if m != 0 {
             if catalog.tables[i].root != fresh.tables[i].root {
-                write_meta_root(mut tx, m, catalog.tables[i].root)?
+                let seq = meta_seq_of(e, mut tx, m)
+                write_meta_root(e, mut tx, m, catalog.tables[i].root, seq)?
             }
         } else if catalog.tables[i].root != fresh.tables[i].root {
             fresh.tables[i].root = catalog.tables[i].root
@@ -1320,7 +1378,7 @@ priv fn write_catalog_roots(e: view Engine, mut tx: WriteTx, catalog: Catalog) n
         if catalog.indexes[j].root != fresh.indexes[j].root {
             let im = catalog.indexes[j].meta
             if im != 0 {
-                write_meta_root(mut tx, im, catalog.indexes[j].root)?
+                write_meta_root(e, mut tx, im, catalog.indexes[j].root, 0)?
             } else {
                 fresh.indexes[j].root = catalog.indexes[j].root
                 page0_dirty = true
@@ -1397,17 +1455,17 @@ priv fn resolve_like_pattern(v: Value, params: Vec<Value>) -> Value fails { Erro
     }
 }
 
-priv fn exec_stmt(e: view Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_stmt(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Vacuum => exec_vacuum(e, mut tx)?,
         other => {
             let catalog = load_catalog(e, mut tx)?
-            exec_stmt_with_catalog(e, mut tx, other, catalog, params)?
+            exec_stmt_with_catalog(mut e, mut tx, other, catalog, params, mut batches)?
         },
     }
 }
 
-priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, stmt: Stmt, catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_stmt_with_catalog(mut e: Engine, mut tx: WriteTx, stmt: Stmt, catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Create { table, cols, if_not_exists, checks, fks } => exec_create(e, mut tx, table, cols, if_not_exists, checks, fks, catalog)?,
         .CreateIndex { name, table, cols, unique, if_not_exists } => exec_create_index(e, mut tx, name, table, cols, unique, if_not_exists, catalog)?,
@@ -1418,7 +1476,7 @@ priv fn exec_stmt_with_catalog(e: view Engine, mut tx: WriteTx, stmt: Stmt, cata
         .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
         .AlterRenameColumn { table, old_name, new_name } => exec_alter_rename_column(e, mut tx, table, old_name, new_name, catalog)?,
         .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
-        .Insert { table, cols, rows, on_conflict } => exec_insert(e, mut tx, table, cols, rows, on_conflict, mut catalog.clone(), params)?,
+        .Insert { table, cols, rows, on_conflict } => exec_insert(mut e, mut tx, table, cols, rows, on_conflict, mut catalog.clone(), params, mut batches)?,
         .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog.clone(), params)?,
         .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog.clone(), params)?,
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, params)?,
@@ -1768,7 +1826,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     let root_page = btree_empty_leaf()
     tx.write(root, root_page.view_of())?
     let meta_page = btree_alloc_page(e, mut tx)?
-    write_meta_root(mut tx, meta_page, root)?
+    write_meta_root(e, mut tx, meta_page, root, 0)?
     let auto_cols: Vec<u64> = []
     let auto_roots: Vec<u64> = []
     let auto_metas: Vec<u64> = []
@@ -1780,7 +1838,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             let emp = btree_empty_leaf()
             tx.write(ir, emp.view_of())?
             let am = btree_alloc_page(e, mut tx)?
-            write_meta_root(mut tx, am, ir)?
+            write_meta_root(e, mut tx, am, ir, 0)?
             auto_cols.push(ai)
             auto_roots.push(ir)
             auto_metas.push(am)
@@ -2308,7 +2366,7 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
         }
     }
     let idx_meta = btree_alloc_page(e, mut tx)?
-    write_meta_root(mut tx, idx_meta, idx_root)?
+    write_meta_root(e, mut tx, idx_meta, idx_root, 0)?
     // Reload page 0 to keep the latest freelist head, then append metadata.
     let fresh = load_catalog(e, mut tx)?
     fresh.indexes.push(IndexInfo {
@@ -2485,6 +2543,76 @@ priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { st
         },
         .None => 1,
     }
+}
+
+/// Reserves a batch inside the caller's own transaction: the `seq_hw`
+/// advance is written to the meta page as part of this transaction, so it
+/// commits or rolls back with it (the caller keeps the batch only if the
+/// transaction commits; see `Db.commit_tx`). Concurrent reservers
+/// serialize on the meta page at COMMIT instead of handing out
+/// overlapping ranges that both survive.
+priv fn reserve_rowid_batch_in_tx(e: view Engine, mut tx: WriteTx, table: str, meta_page: u64, cur_root: u64) -> RowidBatch needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let decoded: Option<(u64, u64)> = try {
+        let pv = tx.read(e, meta_page)?
+        decode_meta_page_full(std.bytes.Bytes.from_vec(move pv))
+    } catch {
+        Error.NotFound => .None,
+        err => fail err,
+    }
+    let (mroot, seq) = match decoded {
+        .Some((r, s)) => (r, s),
+        .None => (cur_root, 0u64),
+    }
+    let root = if mroot != 0 { mroot } else { cur_root }
+    let cand: u64 = match btree_max_key(e, mut tx, root)? {
+        .Some(k) => {
+            let n = btree_rowid_of_key(k)
+            if n == std.i64.MAX { fail Error.Sql { msg: "rowid overflow" } }
+            if n < 0 { 1 } else { (n + 1).to_u64() }
+        },
+        .None => 1,
+    }
+    let lo = if seq > cand { seq } else { cand }
+    let lo = if lo == 0 { 1 } else { lo }
+    if lo > std.i64.MAX.to_u64() - ROWID_BATCH_SIZE { fail Error.Sql { msg: "rowid overflow" } }
+    let hi = lo + ROWID_BATCH_SIZE
+    tx.write(meta_page, encode_meta_page_seq(root, hi).view_of())?
+    RowidBatch { table: table.clone(), next_id: lo, end_id: hi }
+}
+
+/// Draws the next automatic rowid for `table` from this connection's
+/// reserved batch (reserving a fresh batch when exhausted). Ids already
+/// taken by explicit inserts inside the batch range are skipped, never
+/// handed out twice.
+priv fn draw_auto_rowid(e: view Engine, mut tx: WriteTx, mut batches: Vec<RowidBatch>, table: str, meta_page: u64, root: u64) -> i64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let done = false
+    let result: i64 = 0
+    while !done {
+        let idx: u64 = 0
+        let found = false
+        while idx < batches.len() {
+            if batches[idx].table == table { found = true; break }
+            idx += 1
+        }
+        if !found || batches[idx].next_id >= batches[idx].end_id {
+            let fresh = reserve_rowid_batch_in_tx(e, mut tx, table, meta_page, root)?
+            if found {
+                batches[idx] = fresh
+            } else {
+                batches.push(fresh)
+                idx = batches.len() - 1
+            }
+        }
+        let n = batches[idx].next_id
+        batches[idx].next_id = n + 1
+        if n > std.i64.MAX.to_u64() { fail Error.Sql { msg: "rowid overflow" } }
+        let id = n.to_i64()
+        match btree_get(e, mut tx, root, btree_key_of_rowid(id))? {
+            .Some(_) => {},
+            .None => { result = id; done = true },
+        }
+    }
+    result
 }
 
 struct PreparedInsert {
@@ -2786,20 +2914,25 @@ priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Ca
     true
 }
 
-priv fn exec_insert(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, on_conflict: Option<OnConflict>, mut catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, on_conflict: Option<OnConflict>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match on_conflict {
-        .Some(oc) => exec_insert_upsert(e, mut tx, mut catalog, table, colnames, rows, oc, params)?,
-        .None => exec_insert_plain(e, mut tx, table, colnames, rows, mut catalog, params)?,
+        .Some(oc) => exec_insert_upsert(mut e, mut tx, mut catalog, table, colnames, rows, oc, params, mut batches)?,
+        .None => exec_insert_plain(mut e, mut tx, table, colnames, rows, mut catalog, params, mut batches)?,
     }
 }
 
-priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
     let pk_col = catalog.tables[ti].pk_col
     let table_autoinc = catalog.tables[ti].autoinc
     let prev_seq = catalog.tables[ti].autoinc_next
+    let meta_page = catalog.tables[ti].meta
+    // Shared mode with a meta page: automatic rowids come from this
+    // connection's reserved batch (`seq_hw` in the meta page), never from
+    // `max+1` and never via page-0 `autoinc_next` updates.
+    let batched = meta_page != 0 && Engine.is_shared(e)
     let pos_map: Vec<u64> = []
     let has_cols = false
     match colnames {
@@ -2854,8 +2987,9 @@ priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
         },
     }
     let check_pk = target_any || target_pk
-    let next_auto = next_rowid(e, mut tx, catalog.tables[ti].root)?
-    if table_autoinc && prev_seq < std.i64.MAX.to_u64() {
+    let next_auto: i64 = 1
+    if !batched { next_auto = next_rowid(e, mut tx, catalog.tables[ti].root)? }
+    if !batched && table_autoinc && prev_seq < std.i64.MAX.to_u64() {
         let seq_next = (prev_seq + 1).to_i64()
         if seq_next > next_auto { next_auto = seq_next }
     }
@@ -2867,14 +3001,19 @@ priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
         if pk_col != NO_PK {
             match row[pk_col].clone() {
                 .Null => {
-                    let n = next_auto
-                    if n == std.i64.MAX { fail Error.Sql { msg: "AUTOINCREMENT overflow" } }
-                    next_auto += 1
-                    row[pk_col] = Value.Int(n)
-                    if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
+                    if batched {
+                        let n = draw_auto_rowid(e, mut tx, mut batches, table_name, meta_page, catalog.tables[ti].root)?
+                        row[pk_col] = Value.Int(n)
+                    } else {
+                        let n = next_auto
+                        if n == std.i64.MAX { fail Error.Sql { msg: "AUTOINCREMENT overflow" } }
+                        next_auto += 1
+                        row[pk_col] = Value.Int(n)
+                        if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
+                    }
                 },
                 .Int(n) => {
-                    if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
+                    if !batched && table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
                 },
                 .Text(_) | .Real(_) | .Blob(_) | .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
             }
@@ -2889,10 +3028,15 @@ priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
                         _ => fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" },
                     }
                 } else {
-                    let n = next_auto
-                    if n == std.i64.MAX { fail Error.Sql { msg: "rowid overflow" } }
-                    next_auto += 1
-                    key = btree_key_of_rowid(n)
+                    if batched {
+                        let n = draw_auto_rowid(e, mut tx, mut batches, table_name, meta_page, catalog.tables[ti].root)?
+                        key = btree_key_of_rowid(n)
+                    } else {
+                        let n = next_auto
+                        if n == std.i64.MAX { fail Error.Sql { msg: "rowid overflow" } }
+                        next_auto += 1
+                        key = btree_key_of_rowid(n)
+                    }
                 }
                 let _ = insert_upsert_row(e, mut tx, mut catalog, ti, table_name, cols, key, row)?
                 affected += 1
@@ -2943,7 +3087,7 @@ priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
         }
     }
     let auto_changed = false
-    if table_autoinc && new_seq != prev_seq {
+    if !batched && table_autoinc && new_seq != prev_seq {
         catalog.tables[ti].autoinc_next = new_seq
         auto_changed = true
     }
@@ -2953,7 +3097,7 @@ priv fn exec_insert_upsert(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
     .Changed { affected }
 }
 
-priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, mut catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
@@ -2961,6 +3105,11 @@ priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames:
     let table_name = catalog.tables[ti].name.clone()
     let table_autoinc = catalog.tables[ti].autoinc
     let prev_seq = catalog.tables[ti].autoinc_next
+    let meta_page = catalog.tables[ti].meta
+    // Shared mode with a meta page: automatic rowids come from this
+    // connection's reserved batch (`seq_hw` in the meta page), never from
+    // `max+1` and never via page-0 `autoinc_next` updates.
+    let batched = meta_page != 0 && Engine.is_shared(e)
     let pos_map: Vec<u64> = []
     let has_cols = false
     match colnames {
@@ -2974,8 +3123,9 @@ priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames:
             }
         },
     }
-    let next_auto = next_rowid(e, mut tx, root)?
-    if table_autoinc && prev_seq < std.i64.MAX.to_u64() {
+    let next_auto: i64 = 1
+    if !batched { next_auto = next_rowid(e, mut tx, root)? }
+    if !batched && table_autoinc && prev_seq < std.i64.MAX.to_u64() {
         let seq_next = (prev_seq + 1).to_i64()
         if seq_next > next_auto { next_auto = seq_next }
     }
@@ -3029,26 +3179,37 @@ priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames:
             match pk_val {
                 .Int(n) => {
                     key = btree_key_of_rowid(n)
-                    if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
-                    if n >= next_auto {
+                    if !batched && table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
+                    if !batched && n >= next_auto {
                         if n == std.i64.MAX { next_auto = n } else { next_auto = n + 1 }
                     }
                 },
                 .Null => {
-                    let n = next_auto
-                    if n == std.i64.MAX { fail Error.Sql { msg: "AUTOINCREMENT overflow" } }
-                    next_auto += 1
-                    row[pk_col] = Value.Int(n)
-                    key = btree_key_of_rowid(n)
-                    if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
+                    if batched {
+                        let n = draw_auto_rowid(e, mut tx, mut batches, table_name, meta_page, root)?
+                        row[pk_col] = Value.Int(n)
+                        key = btree_key_of_rowid(n)
+                    } else {
+                        let n = next_auto
+                        if n == std.i64.MAX { fail Error.Sql { msg: "AUTOINCREMENT overflow" } }
+                        next_auto += 1
+                        row[pk_col] = Value.Int(n)
+                        key = btree_key_of_rowid(n)
+                        if table_autoinc && n >= 0 && n.to_u64() > new_seq { new_seq = n.to_u64() }
+                    }
                 },
                 .Text(_) | .Real(_) | .Blob(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
                 .Param(_) => { fail Error.Sql { msg: "INTEGER PRIMARY KEY requires an integer" } },
             }
         } else {
-            let n = next_auto
-            next_auto += 1
-            key = btree_key_of_rowid(n)
+            if batched {
+                let n = draw_auto_rowid(e, mut tx, mut batches, table_name, meta_page, root)?
+                key = btree_key_of_rowid(n)
+            } else {
+                let n = next_auto
+                next_auto += 1
+                key = btree_key_of_rowid(n)
+            }
         }
         if seen.contains(key) { fail Error.Sql { msg: "duplicate INTEGER PRIMARY KEY or rowid" } }
         seen.insert(key)
@@ -3099,7 +3260,7 @@ priv fn exec_insert_plain(e: view Engine, mut tx: WriteTx, table: str, colnames:
         }
     }
     let auto_changed = false
-    if table_autoinc && new_seq != prev_seq {
+    if !batched && table_autoinc && new_seq != prev_seq {
         catalog.tables[ti].autoinc_next = new_seq
         auto_changed = true
     }
@@ -4554,6 +4715,15 @@ priv fn bulk_build_index_level(e: view Engine, mut tx: WriteTx, entries: Vec<Ind
 /// validation, rewrites the catalog and shrinks the committed page count.
 priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let catalog = load_catalog(e, mut tx)?
+    // Capture each table meta page's rowid high-water mark before the bulk
+    // build reuses page ids; the new meta pages must carry it forward.
+    let old_seqs: Vec<u64> = []
+    let si: u64 = 0
+    while si < catalog.tables.len() {
+        let m = catalog.tables[si].meta
+        old_seqs.push(if m != 0 { meta_seq_of(e, mut tx, m) } else { 0 })
+        si += 1
+    }
     let snap_pages = Engine.snapshot_pages(e, tx.snapshot())
     let written = WriteTx.high_water(tx)
     let old_pages: u64 = if snap_pages > written { snap_pages } else { written }
@@ -4606,7 +4776,7 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
         let info = catalog.tables[t]
         let built = btree_bulk_build(e, mut tx, move es, next_id)?
         let meta_id = built.next_page
-        write_meta_root(mut tx, meta_id, built.root)?
+        write_meta_root(e, mut tx, meta_id, built.root, old_seqs[t])?
         let fks_copy: Vec<ForeignKey> = []
         let fki: u64 = 0
         while fki < info.fks.len() {
@@ -4637,7 +4807,7 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
         let icols_list = info.cols.clone()
         let built = bulk_build_index_level(e, mut tx, ies, icols, icols_list, 0, next_id)?
         let meta_id = built.next_page
-        write_meta_root(mut tx, meta_id, built.root)?
+        write_meta_root(e, mut tx, meta_id, built.root, 0)?
         new_indexes.push(IndexInfo {
             name: info.name.clone(),
             table: info.table.clone(),

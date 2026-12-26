@@ -200,7 +200,7 @@ test "multiwriter worker runs explicit shared transactions and reports raw stats
             let i: u64 = 1
             while i <= 3 {
                 let sql: str = "INSERT INTO bench_mw_shared VALUES (${i}, 0)"
-                match tx.exec(db, sql)? {
+                match tx.exec(mut db, sql)? {
                     .Changed { .. } => {},
                     .Rows { .. } => fail Error.Sql { msg: "unexpected rows in worker test setup" },
                 }

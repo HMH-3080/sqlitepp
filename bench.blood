@@ -60,7 +60,7 @@ priv fn bench_run(mut db: Db, rows_input: u64) -> str needs { std.sys.Fs, std.sy
         let grp: u64 = (i % groups) + 1
         let score: u64 = (i * 7) % 100
         let sql: str = "INSERT INTO bench_items VALUES (${i}, ${grp}, 'item_${i}', ${score})"
-        bench_expect_changed(tx.exec(db, sql)?)?
+        bench_expect_changed(tx.exec(mut db, sql)?)?
         i += 1
     }
     let _ = match db.commit_tx(move tx)? {
@@ -256,7 +256,7 @@ priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.
             let i: u64 = 1
             while i <= total {
                 let ins: str = "INSERT INTO bench_mw_shared VALUES (${i}, 0)"
-                match tx.exec(db, ins)? {
+                match tx.exec(mut db, ins)? {
                     .Changed { .. } => {},
                     .Rows { .. } => fail Error.Sql { msg: "multiwriter setup expected write" },
                 }
@@ -272,7 +272,7 @@ priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.
             let i: u64 = 1
             while i <= workers {
                 let ins: str = "INSERT INTO bench_mw_hot VALUES (${i}, 0)"
-                match tx.exec(db, ins)? {
+                match tx.exec(mut db, ins)? {
                     .Changed { .. } => {},
                     .Rows { .. } => fail Error.Sql { msg: "multiwriter setup expected write" },
                 }
@@ -324,7 +324,7 @@ priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str n
             }
             let tx = db.begin_tx(.Snapshot)?
             let res: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, prepared, params)?)
+                .Ok(tx.exec_prepared(mut db, prepared, params)?)
             } catch { err => .Err(err) }
             let out = match res {
                 .Ok(r) => r,
@@ -560,7 +560,7 @@ priv fn mw2_setup(path: str, mode: str) needs { std.sys.Fs, ShmLockSys } fails {
             let i: u64 = 1
             while i <= MW2_MIX_ROWS {
                 let ins: str = "INSERT INTO bench_mw2_rows VALUES (${i}, 0)"
-                match tx.exec(db, ins)? {
+                match tx.exec(mut db, ins)? {
                     .Changed { .. } => {},
                     .Rows { .. } => fail Error.Sql { msg: "mw2 setup expected write" },
                 }
@@ -653,26 +653,26 @@ priv fn mw2_worker_run(mut db: Db, path: str, mode: str, worker_id: u64, txns: u
                     if mode == "ids" {
                         let k: u64 = 0
                         while k < MW2_ROWS {
-                            mw_expect_one(tx.exec_prepared(db, insert, [Value.Int(mw2_rowid(wid, tx_index, k)), Value.Int(0)]))?
+                            mw_expect_one(tx.exec_prepared(mut db, insert, [Value.Int(mw2_rowid(wid, tx_index, k)), Value.Int(0)]))?
                             k += 1
                         }
                     } else if mode == "auto" || mode == "indexed" {
                         let k: u64 = 0
                         while k < MW2_ROWS {
-                            mw_expect_one(tx.exec_prepared(db, insert_auto, [Value.Int(((tx_index * MW2_ROWS + k) % 997).to_i64())]))?
+                            mw_expect_one(tx.exec_prepared(mut db, insert_auto, [Value.Int(((tx_index * MW2_ROWS + k) % 997).to_i64())]))?
                             k += 1
                         }
                     } else if mode == "queue" {
                         let k: u64 = 0
                         while k < MW2_ROWS {
-                            mw_expect_one(tx.exec_prepared(db, insert, [Value.Int(mw2_rowid(wid, tx_index, k)), Value.Int(0)]))?
+                            mw_expect_one(tx.exec_prepared(mut db, insert, [Value.Int(mw2_rowid(wid, tx_index, k)), Value.Int(0)]))?
                             k += 1
                         }
                         if tx_index > MW2_QUEUE_LAG {
                             let old: u64 = tx_index - MW2_QUEUE_LAG
                             let k: u64 = 0
                             while k < MW2_ROWS {
-                                mw_expect_one(tx.exec_prepared(db, del, [Value.Int(mw2_rowid(wid, old, k))]))?
+                                mw_expect_one(tx.exec_prepared(mut db, del, [Value.Int(mw2_rowid(wid, old, k))]))?
                                 k += 1
                             }
                         }
@@ -681,7 +681,7 @@ priv fn mw2_worker_run(mut db: Db, path: str, mode: str, worker_id: u64, txns: u
                         let k: u64 = 0
                         while k < MW2_ROWS {
                             let id = 1 + (worker_id * txns * MW2_ROWS + (tx_index - 1) * MW2_ROWS + k) % MW2_MIX_ROWS
-                            mw_expect_one(tx.exec_prepared(db, update, [Value.Int(tx_index.to_i64()), Value.Int(id.to_i64())]))?
+                            mw_expect_one(tx.exec_prepared(mut db, update, [Value.Int(tx_index.to_i64()), Value.Int(id.to_i64())]))?
                             k += 1
                         }
                     }
@@ -924,7 +924,7 @@ priv fn app_setup(path: str, workers: u64) needs { std.sys.Fs, ShmLockSys } fail
         let i: u64 = 1
         while i <= workers {
             let sql: str = "INSERT INTO app_accounts VALUES (${i}, 0, 'init')"
-            match tx.exec(db, sql)? {
+            match tx.exec(mut db, sql)? {
                 .Changed { .. } => {},
                 .Rows { .. } => fail Error.Sql { msg: "app setup expected write" },
             }
@@ -958,7 +958,7 @@ priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> 
             attempts += 1
             let tx = db.begin_tx(.Snapshot)?
             let sel_res: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, sel_prep, [Value.Int(id.to_i64())])?)
+                .Ok(tx.exec_prepared(mut db, sel_prep, [Value.Int(id.to_i64())])?)
             } catch { err => .Err(err) }
             let rows = match sel_res {
                 .Ok(r) => app_expect_rows(r)?,
@@ -982,7 +982,7 @@ priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> 
                 std.sys.Clock.sleep(std.time.nanos(think_us * 1000u64))
             }
             let upd_res: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, upd_prep, [
+                .Ok(tx.exec_prepared(mut db, upd_prep, [
                     Value.Int(bal + 1),
                     Value.Text("app"),
                     Value.Int(id.to_i64()),
@@ -1204,7 +1204,7 @@ priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs {
         let tx = db.begin_tx(.Snapshot)?
         let t1 = bench_now()
         let res: Result<ExecResult, Error> = try {
-            .Ok(tx.exec_prepared(db, prepared, params)?)
+            .Ok(tx.exec_prepared(mut db, prepared, params)?)
         } catch { err => .Err(err) }
         let out = match res {
             .Ok(r) => r,
@@ -1411,7 +1411,7 @@ priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) n
                 let i: u64 = 1
                 while i <= batch {
                     let sql: str = "INSERT INTO bench_hd_w${w} VALUES (${i}, 0)"
-                    heavy_expect_affected(tx.exec(db, sql)?, 1)?
+                    heavy_expect_affected(tx.exec(mut db, sql)?, 1)?
                     i += 1
                 }
                 w += 1
@@ -1427,7 +1427,7 @@ priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) n
             let i: u64 = 1
             while i <= total {
                 let sql: str = "INSERT INTO bench_hd_shared VALUES (${i}, 0)"
-                heavy_expect_affected(tx.exec(db, sql)?, 1)?
+                heavy_expect_affected(tx.exec(mut db, sql)?, 1)?
                 i += 1
             }
             match db.commit_tx(move tx)? {
@@ -1468,7 +1468,7 @@ priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch
         let tx = db.begin_tx(.Snapshot)?
         if mode == "batch_tables" {
             let out: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, prepared, [Value.Int(tx_index.to_i64())])?)
+                .Ok(tx.exec_prepared(mut db, prepared, [Value.Int(tx_index.to_i64())])?)
             } catch { err => .Err(err) }
             let r = match out {
                 .Ok(r) => r,
@@ -1479,7 +1479,7 @@ priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch
             let start_id: u64 = worker_id * batch + 1
             let end_id: u64 = start_id + batch - 1
             let out: Result<ExecResult, Error> = try {
-                .Ok(tx.exec_prepared(db, prepared, [
+                .Ok(tx.exec_prepared(mut db, prepared, [
                     Value.Int(tx_index.to_i64()),
                     Value.Int(start_id.to_i64()),
                     Value.Int(end_id.to_i64()),
@@ -1495,7 +1495,7 @@ priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch
             while k <= batch {
                 let id: u64 = (tx_index - 1) * batch + k
                 let out: Result<ExecResult, Error> = try {
-                    .Ok(tx.exec_prepared(db, prepared, [Value.Int(id.to_i64()), Value.Int(tx_index.to_i64())])?)
+                    .Ok(tx.exec_prepared(mut db, prepared, [Value.Int(id.to_i64()), Value.Int(tx_index.to_i64())])?)
                 } catch { err => .Err(err) }
                 let r = match out {
                     .Ok(r) => r,

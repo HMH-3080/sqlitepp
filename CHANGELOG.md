@@ -77,6 +77,17 @@ releases.
   mixed workload was within run-to-run noise (median 2,955 → 2,855 req/s on the
   same host; see `BENCHMARKS.md`). LIKE pattern text/NULL validation happens at
   predicate evaluation time rather than once for the whole AST at bind time.
+- Shared-mode automatic rowids (plain `INTEGER PRIMARY KEY` NULL, hidden
+  rowids, and `AUTOINCREMENT`) are now drawn from per-connection reservation
+  batches of 512 against a new `seq_hw` high-water mark in the table meta
+  page (`TMET` v2, offset 16; legacy pages decode as 0). Batches are adopted
+  only when the reserving transaction commits; conflicts/rollbacks restore
+  the pre-transaction batch snapshot. `AUTOINCREMENT` no longer writes
+  page-0 `autoinc_next` in shared mode. Shared automatic ids stay unique and
+  are never reused, but may have gaps across connections. Non-shared mode
+  keeps SQLite-style `max+1` ids. See `BENCHMARKS.md` (Pass 4 phase B1):
+  `ins_auto` conflicts/tx 6.44 → 0.21 at 16 writers, `ins_indexed`
+  6.52 → 0.33, with no change to explicit-id insert throughput.
 
 ### Fixed
 
@@ -86,6 +97,11 @@ releases.
   silently discarded every not-yet-checkpointed transaction. WAL headers now
   carry a format stamp in the reserved header area; headers written before the
   stamp (zero) still open.
+- Shared-mode `AUTOINCREMENT` writer starvation: a writer could lose 1,000
+  consecutive commit races on hot catalog page 0 and fail with
+  `too many conflicts` while fresh connections succeeded immediately. The
+  page-0 `autoinc_next` write per transaction is gone (see the batched
+  allocator under Changed); the starvation did not reproduce in B1 testing.
 
 ## [0.1.0] - 2026-12-25
 
