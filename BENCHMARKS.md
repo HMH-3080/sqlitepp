@@ -955,6 +955,28 @@ identical, drivers/C examples, soak tmpfs + NVMe balances preserved.
 Existing pre-C2 databases open unchanged (shm file extended in place
 at open; all pre-C2 field offsets preserved).
 
+### Pass 4 phase C3 (2026-12-26): FIFO ticket lock evaluated and REJECTED
+
+A strict FIFO ticket lock (fetch-add ticket, per-ticket futex word +
+owner record with pid+starttime, dead-holder CAS bypass) was measured
+alone and **rejected**: profile at 16 writers collapsed to
+13.8–19.5K tx/s (begin 377–544 µs, commit lock 348–518 µs), and adding
+an 8192-iteration spin phase before sleeping made it worse
+(10.7–12.9K tx/s — spinners starve the holder under oversubscription:
+16 processes on 12 cores). Root cause: ticket order forces every
+handoff to one specific sleeper, so each transfer pays futex wake +
+scheduling latency, while the previous unfair spin-then-futex lock
+lets any already-running waiter barge in instantly. `--bench-writers 16`
+halved correspondingly (disjoint 43K → 18.6K tx/s). The original lock
+algorithm is restored verbatim (profile back to ~41K tx/s); the only
+retained residue is the liveness upgrade: `sqlpp_pid_dead` now parses
+`/proc/<pid>/stat` state **and starttime** (`sqlpp_pid_dead2`), ready
+for pid-reuse-safe owner tagging when a future design needs it, with
+identical behavior for existing callers. The C2-reserved FIFO words
+remain in the layout unused. Revisit FIFO only under a lock redesign
+that keeps a barging fast path (e.g. ticketed wakeup with spin barging
+bounded by queue length) — measured, not assumed. 135 tests green.
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200

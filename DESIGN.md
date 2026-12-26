@@ -242,6 +242,16 @@ Done in Pass 4 C2 (shm v2 published frontier + registry in shm):
   dead-owner shm test updated to the 40960 mapping; suite **135 tests**.
   Measurements in `BENCHMARKS.md` (Pass 4 phase C2).
 
+Pass 4 C3 (FIFO ticket lock) was evaluated and rejected: strict ticket
+order collapsed profile throughput at 16 writers from ~41K to
+14–19K tx/s (spin phase: 11–13K) because every handoff must wake one
+specific sleeper under oversubscription, while the previous unfair
+spin-then-futex lock lets any running waiter barge in with no wakeup
+latency. The original lock is restored; retained residue is the
+starttime-aware `/proc/<pid>/stat` liveness parser (`sqlpp_pid_dead2`,
+pid-only behavior for existing callers) and the reserved FIFO words in
+the layout. Details in `BENCHMARKS.md` (Pass 4 phase C3).
+
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 
 - `Db` tracks `shared` mode; `Engine.close_in_place(mut e)` closes OS descriptors in place (without consuming the Engine) so `restore_from` can swap storage under an open Db handle.

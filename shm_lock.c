@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <fcntl.h>
 typedef struct {
     uint32_t active;
@@ -192,23 +193,46 @@ static inline void cpu_relax(void) {
     __sync_synchronize();
 #endif
 }
-static int sqlpp_pid_dead(uint32_t pid) {
+/* Parse state (field 3) and starttime (field 22) from a /proc/<pid>/stat
+   buffer: tokens after the parenthesised comm start at field 3, so the
+   starttime is token 19 in that tail. */
+static int parse_stat_fields(const char *buf, char *state_out, uint64_t *start_out) {
+    const char *rp = strrchr(buf, ')');
+    if (rp == NULL) return 0;
+    const char *p = rp + 1;
+    while (*p == ' ') p++;
+    if (*p == '\0') return 0;
+    *state_out = *p;
+    for (int tok = 1; tok <= 19; ++tok) {
+        while (*p && *p != ' ') p++;
+        while (*p == ' ') p++;
+        if (*p == '\0') return 0;
+    }
+    *start_out = strtoull(p, NULL, 10);
+    return 1;
+}
+/* Dead = gone, zombie, or a different process reusing the pid (starttime
+   mismatch when the caller recorded one). */
+static int sqlpp_pid_dead2(uint32_t pid, uint64_t starttime) {
     if (pid == 0) return 1;
     if (kill((pid_t)pid, 0) != 0) return errno == ESRCH;
     char path[64];
     snprintf(path, sizeof(path), "/proc/%u/stat", (unsigned)pid);
     int fd = open(path, O_RDONLY);
     if (fd < 0) return errno == ENOENT;
-    char buf[512];
+    char buf[1024];
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0) return 0;
     buf[n] = 0;
-    char *rp = strrchr(buf, ')');
-    if (rp == NULL || rp + 2 >= buf + n) return 0;
-    char state = rp[2];
-    return state == 'Z' || state == 'X' || state == 'x';
+    char state = 0;
+    uint64_t st = 0;
+    if (!parse_stat_fields(buf, &state, &st)) return 0;
+    if (state == 'Z' || state == 'X' || state == 'x') return 1;
+    if (starttime != 0 && st != starttime) return 1;
+    return 0;
 }
+static int sqlpp_pid_dead(uint32_t pid) { return sqlpp_pid_dead2(pid, 0); }
 int32_t sqlpp_pid_alive(uint32_t pid) { return sqlpp_pid_dead(pid) ? 0 : 1; }
 
 static inline int32_t futex_wait_ms(uint32_t *p, uint32_t val, int ms) { struct timespec ts; ts.tv_sec = ms/1000; ts.tv_nsec = (long)(ms%1000)*1000000L; return (int32_t)syscall(SYS_futex, p, FUTEX_WAIT, val, &ts, NULL, 0); }
