@@ -181,6 +181,19 @@ pub struct WriteTx {
     priv alloc_next: u64
     priv alloc_end: u64
     priv alloc_epoch: u64
+    /// Freelist batching: free pages pulled from the catalog freelist are
+    /// cached in `free_batch` with the chain successor in
+    /// `free_batch_succ`; page 0's head is advanced past the consumed
+    /// prefix only at flush/commit (`free_batch_active` marks a pull whose
+    /// head advance is not yet written), so an unconsumed remainder stays
+    /// linked and a conflicted transaction loses nothing. Freed pages wait
+    /// in `free_pending` and are stamped/linked in one page-0 update when
+    /// 32 accumulate, when an allocation needs them, or at commit.
+    priv free_batch: Vec<u64>
+    priv free_batch_pos: u64
+    priv free_batch_succ: u64
+    priv free_batch_active: bool
+    priv free_pending: Vec<u64>
 }
 
 /// An open database. Holds raw descriptors so the engine stays an ordinary
@@ -1966,6 +1979,11 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             alloc_next: 0,
             alloc_end: 0,
             alloc_epoch: 0,
+            free_batch: [],
+            free_batch_pos: 0,
+            free_batch_succ: 0,
+            free_batch_active: false,
+            free_pending: [],
         }
     }
     let h = e.next_handle
@@ -1987,6 +2005,11 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
         alloc_next: 0,
         alloc_end: 0,
         alloc_epoch: 0,
+        free_batch: [],
+        free_batch_pos: 0,
+        free_batch_succ: 0,
+        free_batch_active: false,
+        free_pending: [],
     }
 }
 
@@ -2004,6 +2027,7 @@ pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> Map<u64,
         snapshot: _, handle, mode: _, max_page: _, dirty: _, reads: _,
         snap_slot, snap_token, cache, cache_hits: _, cache_misses: _, trim_pages: _,
         alloc_next: _, alloc_end: _, alloc_epoch: _,
+        free_batch: _, free_batch_pos: _, free_batch_succ: _, free_batch_active: _, free_pending: _,
     } = move tx
     if e.shared {
         let locked: bool = shared_lock_quiet(e)
@@ -2481,6 +2505,9 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
 /// validating, so commits from other processes are seen.
 pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.poisoned { fail Error.Io }
+    // Flush deferred freelist frees into this transaction's write set
+    // before lane staging/WAL append snapshots the dirty pages.
+    btree_flush_free_pending(e, mut tx)?
     if e.shared {
         // Stage page payloads outside the global lock in this engine's own lane
         // slot (parallel with other writers), sync them, then take the lock only

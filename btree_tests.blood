@@ -215,6 +215,8 @@ test "btree delete merges leaves and reuses freelist pages" {
         }
         let rpv = tx2.read(e, root)?
         assert btree_page_kind(std.bytes.Bytes.from_vec(move rpv)) == NODE_LEAF
+        // Deferred frees publish to the freelist head at flush/commit.
+        btree_flush_free_pending(e, mut tx2)?
         let cpv = tx2.read(e, 0)?
         let cat_after = decode_catalog(std.bytes.Bytes.from_vec(move cpv))?
         assert cat_after.free_head != NONE_PAGE

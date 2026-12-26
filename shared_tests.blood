@@ -1155,3 +1155,42 @@ test "shared batched rowid: seq_hw survives VACUUM and reopen" {
         }
     }
 }
+
+test "freelist batches: freed pages are reused without file growth" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-freelist-batch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        // Non-shared: page_count has no allocation-batch gaps, so equality
+        // directly proves reuse (shared mode reserves id ranges in batches).
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")?)?
+        let pad = t_long_text(300)
+        let n: u64 = 1
+        while n <= 200 {
+            t_changed(db.exec("INSERT INTO t VALUES (${n}, '${pad}')")?)?
+            n += 1
+        }
+        let pages1 = Db.page_count(db)
+        t_changed(db.exec("DELETE FROM t")?)?
+        let n2: u64 = 1
+        while n2 <= 200 {
+            t_changed(db.exec("INSERT INTO t VALUES (${n2}, '${pad}')")?)?
+            n2 += 1
+        }
+        assert Db.page_count(db) == pages1
+        // Small delete (< one flush batch): pages freed by this statement
+        // must land on the freelist at commit and be reused next.
+        t_changed(db.exec("DELETE FROM t WHERE id <= 100")?)?
+        let pages2 = Db.page_count(db)
+        let n3: u64 = 1
+        while n3 <= 100 {
+            t_changed(db.exec("INSERT INTO t VALUES (${n3}, '${pad}')")?)?
+            n3 += 1
+        }
+        assert Db.page_count(db) == pages2
+        let (_, rows) = t_rows(db.exec("SELECT COUNT(*) FROM t")?)?
+        assert t_is_int(rows[0][0], 200)
+    }
+}

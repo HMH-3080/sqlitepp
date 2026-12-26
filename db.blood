@@ -4714,6 +4714,9 @@ priv fn bulk_build_index_level(e: view Engine, mut tx: WriteTx, entries: Vec<Ind
 /// starting at 1, clears the freelist, marks old tail pages dirty for conflict
 /// validation, rewrites the catalog and shrinks the committed page count.
 priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    // Deferred frees from earlier statements in this transaction must be
+    // stamped before the dense rebuild starts reusing page ids.
+    btree_flush_free_pending(e, mut tx)?
     let catalog = load_catalog(e, mut tx)?
     // Capture each table meta page's rowid high-water mark before the bulk
     // build reuses page ids; the new meta pages must carry it forward.

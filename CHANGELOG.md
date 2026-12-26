@@ -94,6 +94,15 @@ releases.
   epoch moves). Measured neutral within noise on the Phase A/B1
   workloads; 32× fewer lock acquisitions per allocated page in
   growth-heavy transactions. Non-shared allocation is unchanged.
+- Freelist batching: `btree_alloc_page` pulls up to 8 free pages per
+  batch (page 0's head advances past the consumed prefix only at
+  flush/commit, so unconsumed remainders stay linked), and frees are
+  deferred in `WriteTx.free_pending`, stamped/linked in one page-0
+  update at 32 pending, on allocation demand, at `VACUUM` entry, and at
+  commit. Measured neutral on the B1 workloads: `queue` conflicts are
+  driven by the once-per-commit page-0 publish itself, so moving the
+  freelist head into lock-published shared state is deferred to the C2
+  shm-v2 work (see `BENCHMARKS.md`, Pass 4 phase B3).
 
 ### Fixed
 

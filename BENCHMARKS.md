@@ -841,6 +841,41 @@ L0–L4 green: 133 Blood tests (+1 batch-boundary uniqueness), lint 0,
 differential 11 seeds × 72, header identical, drivers/C examples, soak
 tmpfs + NVMe balances preserved.
 
+### Pass 4 phase B3 (2026-12-26): batched freelist pull + deferred frees
+
+`btree_alloc_page` pulls up to 8 free pages per freelist head update
+(cached per transaction; page 0's head is advanced past the consumed
+prefix only at flush/commit, so an unconsumed remainder stays linked and
+a conflicted transaction loses nothing — an earlier draft that advanced
+the head at pull time leaked the unconsumed remainder and was caught by
+the reuse tests). `btree_free_page` defers frees in `WriteTx.free_pending`,
+stamped and linked in one page-0 update at 32 pending, on allocation
+demand, at `VACUUM` entry, and at `Engine.commit` before lane staging
+(so committed frees are never orphaned; a crash before commit loses only
+the uncommitted transaction's writes). Deferred visibility note: within
+a transaction the catalog freelist head reflects flushed frees only;
+allocation demand flushes first, so reuse inside the transaction is
+unaffected.
+
+**Measured effect is neutral, and the `queue` acceptance target was NOT
+met:** `mw_probe` queue at 16 writers stays 0.97–0.99 conflicts/tx at
+~7,000 tx/s (B1: 0.92 at 6,944); at 8 writers 0.36–0.41 at ~7,800–8,500
+(B1: 0.37 at ~8,035). `--bench-mw2` queue: 13,099–13,288 tx/s at
+0.74–0.89 conflicts/tx (B1 median 13,529 at 0.839). Root cause refined:
+every queue transaction still publishes freelist state to page 0 exactly
+once at commit, and optimistic validation conflicts any concurrent
+page-0 writer — the conflict source is the per-commit page-0 publish
+itself, not the number of page-0 writes within the transaction (which
+B3 does cut). The structural fix is to move the freelist head out of
+page 0 into lock-published shared state (candidate for the C2 shm-v2
+work), where publishing happens under the commit lock instead of as a
+validated page write. No regressions elsewhere: writers/heavy/perf_gate
+(2,859 req/s) within noise, `ins_auto`/`ins_indexed` unchanged.
+Verification L0–L4 green: 134 Blood tests (+1 freelist reuse without
+growth, incl. the sub-batch commit-flush case), lint 0, differential
+11 seeds × 72, header identical, drivers/C examples, soak tmpfs + NVMe
+balances preserved.
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200
