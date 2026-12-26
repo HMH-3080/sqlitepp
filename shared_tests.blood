@@ -841,14 +841,14 @@ test "shm lock recovers from a dead owner pid" {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-dead")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "lock.shm")?
-        let initb = std.bytes.Bytes.zeroed(4096)
+        let initb = std.bytes.Bytes.zeroed(40960)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         let raw = std.os.into_raw(move fd)
         defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, 4096)
+        let ptr = ShmLockSys.map(raw, 40960)
         assert ptr != 0
-        defer { let _ = ShmLockSys.unmap(ptr, 4096) }
+        defer { let _ = ShmLockSys.unmap(ptr, 40960) }
         let _ = ShmLockSys.init(ptr)
         assert ShmLockSys.lock(ptr) == 0
         assert ShmLockSys.unlock(ptr) == 0
@@ -947,6 +947,34 @@ test "shared snapshot registry supports more than 64 active snapshots" {
             i += 1
         }
         // Release all pinned snapshots so checkpoint can complete.
+        let j: u64 = 0
+        while j < readers.len() {
+            e.end_read(readers[j])
+            j += 1
+        }
+        match e.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+    }
+}
+
+test "shared shm registry supports more than 256 active snapshots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-snaps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+        // The file registry capped at 256 slots; the shm v2 registry must
+        // hold at least 300 simultaneous snapshots on one engine.
+        let readers: Vec<ReadTx> = []
+        let i: u64 = 0
+        while i < 300 {
+            readers.push(e.begin_read()?)
+            i += 1
+        }
+        assert readers.len() == 300
         let j: u64 = 0
         while j < readers.len() {
             e.end_read(readers[j])

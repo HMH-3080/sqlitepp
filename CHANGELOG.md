@@ -109,6 +109,13 @@ releases.
   epoch and WAL-index size are unchanged under the main lock. Measured
   `crc32` ≤ ~0.5 µs per 4 KiB page; profile effect small and within
   noise (remaining begin/commit cost is lock wait — C2/C3).
+- Shm v2 (Pass 4 C2): append-only layout growth (4096 → 40960 bytes,
+  extended at open, offsets preserved) carrying a published
+  `(last_txid, wal_end)` frontier for zero-syscall refresh, the snapshot
+  registry in shm (1024 slots; file registry remains the no-mmap
+  fallback), and reserved FIFO ticket words for C3. The freelist-head
+  move is deferred to a separate C2b step pending its crash-recovery
+  rebuild design.
 
 ### Fixed
 

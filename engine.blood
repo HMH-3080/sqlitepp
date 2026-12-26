@@ -36,6 +36,13 @@ pub shareable extern service ShmLockSys {
     fn snap_epoch_set(ptr: u64, slot: u64, epoch: u64) -> i32 = "sqlpp_shm_snap_epoch_set";
     fn snap_epoch_clear(ptr: u64, slot: u64) -> i32 = "sqlpp_shm_snap_epoch_clear";
     fn min_snap_epoch(ptr: u64) -> u64 = "sqlpp_shm_min_snap_epoch";
+    fn pub_set(ptr: u64, last_txid: u64, wal_end: u64) -> i32 = "sqlpp_shm_pub_set";
+    fn pub_last_txid(ptr: u64) -> u64 = "sqlpp_shm_pub_last_txid";
+    fn pub_wal_end(ptr: u64) -> u64 = "sqlpp_shm_pub_wal_end";
+    fn snap_claim(ptr: u64, hint: u64, epoch: u64, txid: u64, token: u64, pid: u64) -> u64 = "sqlpp_shm_snap_claim";
+    fn snap_release(ptr: u64, slot: u64, token: u64) -> i32 = "sqlpp_shm_snap_release";
+    fn snap_min_active(ptr: u64) -> u64 = "sqlpp_shm_snap_min_active";
+    fn snap_any_active(ptr: u64) -> u64 = "sqlpp_shm_snap_any_active";
     fn sync_register(ptr: u64, epoch: u64, prev_end: u64, end: u64) -> i32 = "sqlpp_shm_sync_register";
     fn sync_seq(ptr: u64) -> u32 = "sqlpp_shm_sync_seq";
     fn sync_status(ptr: u64, epoch: u64, end: u64) -> i32 = "sqlpp_shm_sync_status";
@@ -73,7 +80,7 @@ priv const WAL_IDX_KIND_LANE: u64 = 3
 priv const LANE_MAGIC: u64 = 0x314e_4c50_5051_4c53
 priv const LANE_VERSION: u64 = 2
 priv const LANE_HEADER_SIZE: u64 = 64
-priv const SHM_FILE_SIZE: u64 = 4096
+priv const SHM_FILE_SIZE: u64 = 40960
 priv const SHM_META_MAGIC: u64 = 0x3154_454d_5050_5153
 priv const SHM_META_VERSION: u64 = 2
 priv const SHM_META_FILE_SIZE: u64 = 2096
@@ -436,6 +443,9 @@ priv fn meta_get_u64(e: view Engine, off: u64) -> u64 needs { std.sys.Fs, ShmLoc
     get_u64_le(b.view_of(), 0)
 }
 
+/// Snapshot slots in the shm v2 registry (file fallback keeps 256).
+priv const SNAP_SHM_SLOTS: u64 = 1024
+
 priv fn shm_base_txid(e: view Engine) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.shm_ptr != 0 { return ShmLockSys.base_txid(e.shm_ptr) }
     meta_get_u64(e, 16)?
@@ -449,6 +459,15 @@ priv fn shm_base_pages(e: view Engine) -> u64 needs { std.sys.Fs, ShmLockSys } f
 priv fn shm_epoch(e: view Engine) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.shm_ptr != 0 { return ShmLockSys.epoch(e.shm_ptr) }
     meta_get_u64(e, 32)?
+}
+
+/// Publishes this engine's committed `(last_txid, wal_end)` frontier to
+/// shm so other engines' refresh can prove currency with mmap reads only
+/// (no syscalls). No-op without a shm mapping (file fallback path).
+priv fn shm_publish(e: view Engine) needs { ShmLockSys } {
+    if e.shm_ptr != 0 {
+        let _ = ShmLockSys.pub_set(e.shm_ptr, e.last_txid, e.wal_end)
+    }
 }
 
 priv fn shm_gc_limit(e: view Engine) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -777,6 +796,14 @@ priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs
     // Caller holds the shared main lock; all snap-registry mutations use that
     // same lock (removing a second flock acquisition from begin/commit).
     let pid = std.os.current_pid()
+    if e.shm_ptr != 0 {
+        let token = e.next_handle
+        let claimed = ShmLockSys.snap_claim(e.shm_ptr, e.snap_hint, e.epoch, txid, token, pid.to_u64())
+        if claimed == std.u64.MAX { fail Error.Sql { msg: "too many active transactions across processes" } }
+        e.next_handle += 1
+        e.snap_hint = claimed
+        return (claimed, token)
+    }
     let slot: u64 = 0
     let found = false
     // Fast path: reuse this engine's last slot if it is still free. This turns
@@ -833,6 +860,9 @@ priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs
 /// Clears a snapshot registry slot if it still carries `token`. Best effort:
 /// answers whether the slot was released.
 priv fn snap_release(e: view Engine, slot: u64, token: u64) -> bool needs { std.sys.Fs, ShmLockSys } {
+    if e.shm_ptr != 0 {
+        return ShmLockSys.snap_release(e.shm_ptr, slot, token) == 0
+    }
     if slot >= SNAP_SLOTS { return false }
     let fd = std.os.from_raw(e.snaps_raw)
     defer { let _ = std.os.into_raw(move fd) }
@@ -859,6 +889,9 @@ priv fn snap_release(e: view Engine, slot: u64, token: u64) -> bool needs { std.
 /// Whether any process has an active transaction registered in `<path>-snaps`.
 priv fn snap_any_active(e: view Engine) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
     // Caller holds the shared main lock.
+    if e.shm_ptr != 0 {
+        return ShmLockSys.snap_any_active(e.shm_ptr) != 0
+    }
     let buf = std.bytes.Bytes.with_capacity(SNAP_FILE_SIZE)
     let got = read_into_raw(e.snaps_raw, 0, SNAP_FILE_SIZE, mut buf)?
     if got != SNAP_FILE_SIZE { fail Error.Corrupt }
@@ -885,6 +918,10 @@ priv fn snap_any_active(e: view Engine) -> bool needs { std.sys.Fs, ShmLockSys }
 /// Oldest snapshot txid among live processes, or `.None` when no snapshot is
 /// active. Clears stale crashed-process slots (and their shm epoch entries).
 priv fn snap_min_active(e: view Engine) -> Option<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if e.shm_ptr != 0 {
+        let m = ShmLockSys.snap_min_active(e.shm_ptr)
+        return if m == 0 { .None } else { .Some(m) }
+    }
     let buf = std.bytes.Bytes.with_capacity(SNAP_FILE_SIZE)
     let got = read_into_raw(e.snaps_raw, 0, SNAP_FILE_SIZE, mut buf)?
     if got != SNAP_FILE_SIZE { fail Error.Corrupt }
@@ -1259,6 +1296,18 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { E
         e.wal_raw = new_raw
         wal_reopened = true
     }
+    // Fast path v2 (shm): committers publish the (last_txid, wal_end)
+    // frontier under this same lock, so a stable pair equal to ours at
+    // the same epoch proves currency with mmap reads only — no syscalls.
+    // Any doubt falls through to the index-size check below.
+    if e.shared && !wal_reopened && e.shm_ptr != 0 {
+        let l1 = ShmLockSys.pub_last_txid(e.shm_ptr)
+        let w = ShmLockSys.pub_wal_end(e.shm_ptr)
+        let l2 = ShmLockSys.pub_last_txid(e.shm_ptr)
+        if l1 == l2 && l1 == e.last_txid && w == e.wal_end && shm_epoch(e)? == e.epoch {
+            return
+        }
+    }
     // Fast path (shared, lock held): committers append WAL-index entries
     // under this same lock, so an unchanged index size at an unchanged
     // epoch means no commit landed since our last refresh — skip the WAL
@@ -1318,6 +1367,7 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { E
         if idx_size > e.idx_end { e.idx_end = idx_size }
     }
     if e.shared { e.epoch = shm_epoch(e)? }
+    shm_publish(e)
 }
 
 priv fn init_lanes(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -1497,6 +1547,7 @@ priv fn init_shared(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Erro
         sync_raw(e.snaps_raw)?
     }
     init_engine(mut e)?
+    shm_publish(e)
     let idx_size = file_size_raw(e.idx_raw)?
     let header_ok = idx_header_matches(e)
     let last_ok = false
@@ -2453,6 +2504,7 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     e.last_txid = txid
     e.page_count = new_pages
     e.wal_end = start + batch.len()
+    shm_publish(e)
     if !use_wal_pages && dirty_pages.len() > 0 {
         e.lane_cursor = offsets[0] + dirty_pages.len() * PAGE_SIZE
     }
@@ -2524,6 +2576,7 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
     e.last_txid = txid
     e.page_count = new_pages
     e.wal_end = start + batch.len()
+    shm_publish(e)
     .Committed { txid }
 }
 

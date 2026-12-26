@@ -11,6 +11,12 @@
 #include <string.h>
 #include <fcntl.h>
 typedef struct {
+    uint32_t active;
+    uint32_t owner;
+    uint64_t txid;
+    uint64_t token;
+} SqlppSnapSlot;
+typedef struct {
     uint64_t magic;
     uint32_t locked;
     uint32_t owner;
@@ -27,9 +33,17 @@ typedef struct {
     uint32_t sync_seq;
     uint32_t sync_failed;
     uint32_t sync_pad;
+    /* --- v2 additions (append-only; offsets above unchanged) --- */
+    uint64_t pub_last_txid;
+    uint64_t pub_wal_end;
+    uint32_t fifo_next_ticket;
+    uint32_t fifo_now_serving;
+    uint64_t snap_epochs_hi[768];
+    SqlppSnapSlot snap_slots[1024];
 } SqlppShmLock;
 #define SQLPP_SHM_MAGIC 0x33504c505053484dULL
-#define SQLPP_SHM_LEN 4096ULL
+#define SQLPP_SHM_LEN 40960ULL
+#define SQLPP_SNAP_SLOTS 1024
 uint64_t sqlpp_shm_map(int32_t fd, uint64_t len) { if (fd < 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; void *p = mmap(NULL, (size_t)len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0); if (p == MAP_FAILED) return 0; return (uint64_t)(uintptr_t)p; }
 int32_t sqlpp_shm_unmap(uint64_t ptr, uint64_t len) { if (ptr == 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; munmap((void *)(uintptr_t)ptr, (size_t)len); return 0; }
 int32_t sqlpp_shm_init(uint64_t ptr) {
@@ -61,25 +75,113 @@ int32_t sqlpp_shm_set_gc_limit(uint64_t ptr, uint64_t gc_limit) {
     __atomic_store_n(&((SqlppShmLock *)(uintptr_t)ptr)->gc_limit, gc_limit, __ATOMIC_RELEASE);
     return 0;
 }
+static int sqlpp_pid_dead(uint32_t pid);
+static inline uint64_t *snap_epoch_ptr(SqlppShmLock *s, uint64_t slot) {
+    return slot < 256 ? &s->snap_epochs[slot] : &s->snap_epochs_hi[slot - 256];
+}
 int32_t sqlpp_shm_snap_epoch_set(uint64_t ptr, uint64_t slot, uint64_t epoch) {
-    if (ptr == 0 || slot >= 256) return -1;
-    __atomic_store_n(&((SqlppShmLock *)(uintptr_t)ptr)->snap_epochs[slot], epoch, __ATOMIC_RELEASE);
+    if (ptr == 0 || slot >= SQLPP_SNAP_SLOTS) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    __atomic_store_n(snap_epoch_ptr(s, slot), epoch, __ATOMIC_RELEASE);
     return 0;
 }
 int32_t sqlpp_shm_snap_epoch_clear(uint64_t ptr, uint64_t slot) {
-    if (ptr == 0 || slot >= 256) return -1;
-    __atomic_store_n(&((SqlppShmLock *)(uintptr_t)ptr)->snap_epochs[slot], 0ULL, __ATOMIC_RELEASE);
+    if (ptr == 0 || slot >= SQLPP_SNAP_SLOTS) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    __atomic_store_n(snap_epoch_ptr(s, slot), 0ULL, __ATOMIC_RELEASE);
     return 0;
 }
 uint64_t sqlpp_shm_min_snap_epoch(uint64_t ptr) {
     if (ptr == 0) return 0;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
     uint64_t best = 0;
-    for (int i = 0; i < 256; ++i) {
-        uint64_t e = __atomic_load_n(&s->snap_epochs[i], __ATOMIC_ACQUIRE);
+    for (int i = 0; i < SQLPP_SNAP_SLOTS; ++i) {
+        uint64_t e = __atomic_load_n(snap_epoch_ptr(s, (uint64_t)i), __ATOMIC_ACQUIRE);
         if (e != 0 && (best == 0 || e < best)) best = e;
     }
     return best;
+}
+int32_t sqlpp_shm_pub_set(uint64_t ptr, uint64_t last_txid, uint64_t wal_end) {
+    if (ptr == 0) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    __atomic_store_n(&s->pub_wal_end, wal_end, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->pub_last_txid, last_txid, __ATOMIC_RELEASE);
+    return 0;
+}
+uint64_t sqlpp_shm_pub_last_txid(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_last_txid, __ATOMIC_ACQUIRE); }
+uint64_t sqlpp_shm_pub_wal_end(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_wal_end, __ATOMIC_ACQUIRE); }
+static int snap_slot_claimable(SqlppShmLock *s, uint64_t slot) {
+    SqlppSnapSlot *sl = &s->snap_slots[slot];
+    uint32_t active = __atomic_load_n(&sl->active, __ATOMIC_ACQUIRE);
+    if (active == 0) return 1;
+    uint32_t owner = __atomic_load_n(&sl->owner, __ATOMIC_ACQUIRE);
+    return sqlpp_pid_dead(owner);
+}
+static void snap_slot_clear(SqlppShmLock *s, uint64_t slot) {
+    SqlppSnapSlot *sl = &s->snap_slots[slot];
+    __atomic_store_n(snap_epoch_ptr(s, slot), 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&sl->owner, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&sl->txid, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&sl->token, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&sl->active, 0u, __ATOMIC_RELEASE);
+}
+/* Claim a snapshot slot (hint tried first, then full scan reclaiming
+   dead-owner slots). Caller holds the shared main lock. Returns the slot
+   index or UINT64_MAX when every slot is owned by a live process. */
+uint64_t sqlpp_shm_snap_claim(uint64_t ptr, uint64_t hint, uint64_t epoch, uint64_t txid, uint64_t token, uint64_t pid) {
+    if (ptr == 0) return UINT64_MAX;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        uint64_t start = attempt == 0 ? hint : 0;
+        uint64_t count = attempt == 0 ? 1 : SQLPP_SNAP_SLOTS;
+        if (attempt == 0 && hint >= SQLPP_SNAP_SLOTS) continue;
+        for (uint64_t i = start; i < start + count && i < SQLPP_SNAP_SLOTS; ++i) {
+            if (!snap_slot_claimable(s, i)) continue;
+            SqlppSnapSlot *sl = &s->snap_slots[i];
+            __atomic_store_n(&sl->owner, (uint32_t)pid, __ATOMIC_RELEASE);
+            __atomic_store_n(&sl->txid, txid, __ATOMIC_RELEASE);
+            __atomic_store_n(&sl->token, token, __ATOMIC_RELAXED);
+            __atomic_store_n(snap_epoch_ptr(s, i), epoch, __ATOMIC_RELAXED);
+            __atomic_store_n(&sl->active, 1u, __ATOMIC_RELEASE);
+            return i;
+        }
+    }
+    return UINT64_MAX;
+}
+int32_t sqlpp_shm_snap_release(uint64_t ptr, uint64_t slot, uint64_t token) {
+    if (ptr == 0 || slot >= SQLPP_SNAP_SLOTS) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    SqlppSnapSlot *sl = &s->snap_slots[slot];
+    if (__atomic_load_n(&sl->active, __ATOMIC_ACQUIRE) == 0) return -1;
+    if (__atomic_load_n(&sl->token, __ATOMIC_ACQUIRE) != token) return -1;
+    snap_slot_clear(s, slot);
+    return 0;
+}
+uint64_t sqlpp_shm_snap_min_active(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    uint64_t best = 0;
+    for (uint64_t i = 0; i < SQLPP_SNAP_SLOTS; ++i) {
+        SqlppSnapSlot *sl = &s->snap_slots[i];
+        if (__atomic_load_n(&sl->active, __ATOMIC_ACQUIRE) == 0) continue;
+        uint32_t owner = __atomic_load_n(&sl->owner, __ATOMIC_ACQUIRE);
+        if (sqlpp_pid_dead(owner)) { snap_slot_clear(s, i); continue; }
+        uint64_t txid = __atomic_load_n(&sl->txid, __ATOMIC_ACQUIRE);
+        if (best == 0 || txid < best) best = txid;
+    }
+    return best;
+}
+uint64_t sqlpp_shm_snap_any_active(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    for (uint64_t i = 0; i < SQLPP_SNAP_SLOTS; ++i) {
+        SqlppSnapSlot *sl = &s->snap_slots[i];
+        if (__atomic_load_n(&sl->active, __ATOMIC_ACQUIRE) == 0) continue;
+        uint32_t owner = __atomic_load_n(&sl->owner, __ATOMIC_ACQUIRE);
+        if (sqlpp_pid_dead(owner)) { snap_slot_clear(s, i); continue; }
+        return 1;
+    }
+    return 0;
 }
 static inline void cpu_relax(void) {
 #if defined(__x86_64__) || defined(__i386__)

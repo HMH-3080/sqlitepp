@@ -222,6 +222,26 @@ Done in Pass 4 C1 (commit-path hygiene):
   begin/commit cost at 16 writers is lock wait + snapshot registration
   (C2/C3). Measurements in `BENCHMARKS.md` (Pass 4 phase C1).
 
+Done in Pass 4 C2 (shm v2 published frontier + registry in shm):
+
+- Append-only shm layout growth in `shm_lock.c` (4096 → 40960 file,
+  extended in place at open; every pre-C2 offset preserved): published
+  `(pub_last_txid, pub_wal_end)` frontier updated under the commit lock
+  (`shm_publish` from both publish paths, open recovery, and full
+  refresh), a zero-syscall `refresh_locked` fast path on a stable
+  matching pair at the same epoch, `fifo_next_ticket`/`fifo_now_serving`
+  words reserved for C3, and the snapshot registry moved into shm
+  (1024 slots, hint-first claim with dead-owner reclaim, per-slot epoch
+  arrays split `snap_epochs[256]` + `snap_epochs_hi[768]`; the 256-slot
+  `<path>-snaps` file remains the no-mmap fallback). Moving the
+  freelist head into shm is deferred to a separate C2b step: it needs a
+  crash-recovery rebuild of the head (a stale head can point at a live
+  page after a lost WAL transaction), unlike the registry/frontier
+  fields which are safe to republish from recovered state.
+- Tests: 300 simultaneous snapshots (impossible under the file registry),
+  dead-owner shm test updated to the 40960 mapping; suite **135 tests**.
+  Measurements in `BENCHMARKS.md` (Pass 4 phase C2).
+
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 
 - `Db` tracks `shared` mode; `Engine.close_in_place(mut e)` closes OS descriptors in place (without consuming the Engine) so `restore_from` can swap storage under an open Db handle.

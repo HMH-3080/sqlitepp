@@ -924,6 +924,37 @@ identical, drivers/C examples, soak tmpfs + NVMe balances preserved.
 The remaining begin/commit cost at 16 writers is lock waiting and
 snapshot registration — C2/C3 territory.
 
+### Pass 4 phase C2 (2026-12-26): shm v2 published frontier + snapshot registry in shm
+
+Append-only shm layout extension (no existing offset moves; shm file
+grows 4096 → 40960 bytes at open, zero-filled): `pub_last_txid` /
+`pub_wal_end` published under the commit lock by `publish_lane_tx` /
+`publish_tx`, at open recovery, and at the end of every full refresh.
+Shared `refresh_locked` gains a zero-syscall fast path: a stable
+published pair equal to ours at the same epoch (read via double-read
+guard) proves currency from mmap reads alone, falling back to the C1
+index-size path and then the full header/idx refresh on any doubt.
+The snapshot registry moves into shm when mapped (1024 slots with
+hint-first claim, dead-owner reclaim, and epoch routing in C; the
+256-slot `<path>-snaps` file remains the fallback when mmap is
+unavailable). FIFO ticket words (`fifo_next_ticket` /
+`fifo_now_serving`) are reserved in the layout for C3. The freelist-head
+move deferred from B3 is **not** in C2: publishing the head from shm
+needs a crash-recovery rebuild (a stale head can point at a page a
+lost WAL transaction overwrote), so it is scoped as a separate C2b
+step with that rebuild designed in, rather than rushed here.
+
+Measured effect within noise on this host (lock queueing dominates
+begin/commit at 16 writers): `--bench-profile 16` begin 90–101 µs,
+commit 163–191 µs (refresh 6 µs); writers16 and mw2 at the top of
+their previous spreads with conflicts unchanged. Verification L0–L4
+green: 135 Blood tests (+1: 300 simultaneous snapshots, impossible
+under the 256-slot file registry; dead-owner shm test updated to the
+40960-byte mapping), lint 0, differential 11 seeds × 72, header
+identical, drivers/C examples, soak tmpfs + NVMe balances preserved.
+Existing pre-C2 databases open unchanged (shm file extended in place
+at open; all pre-C2 field offsets preserved).
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200
