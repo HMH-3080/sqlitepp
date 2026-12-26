@@ -954,7 +954,7 @@ priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLoc
                 .Ok(.Committed { .. }) => .Changed { affected: 0 },
                 .Ok(.Conflict) => {
                     db.rowid_batches = db.session_batches.clone()
-                    fail Error.Sql { msg: "transaction conflict at COMMIT; rollback and retry" }
+                    fail Error.Conflict
                 },
             }
         },
@@ -1034,7 +1034,7 @@ priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResu
     }
     match result {
         .Some(r) => r,
-        .None => fail Error.Sql { msg: "too many write conflicts, retry later" },
+        .None => fail Error.Conflict,
     }
 }
 

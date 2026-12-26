@@ -1237,7 +1237,14 @@ test "SQL COMMIT conflict reports an error and clears the session" {
         assert t_affected(db2.exec("UPDATE t SET v = 'two' WHERE id = 1")?)? == 1
         t_changed(db1.exec("COMMIT")?)?
         // db2's session commit sees the conflict, consumes the transaction and clears it.
-        assert t_sql_fails(mut db2, "COMMIT")?
+        let commit_err: Option<Error> = try {
+            let _ = db2.exec("COMMIT")?
+            .None
+        } catch { err => .Some(err) }
+        match commit_err {
+            .Some(Error.Conflict) => {},
+            _ => assert false,
+        }
         assert t_sql_fails(mut db2, "ROLLBACK")?
         let (_, r_after) = t_rows(db2.exec("SELECT v FROM t WHERE id = 1")?)?
         assert r_after.len() == 1 && t_is_text(r_after[0][0], "one")

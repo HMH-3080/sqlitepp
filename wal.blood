@@ -36,6 +36,13 @@ pub enum Error {
     StaleSnapshot
     BadPageSize
     Sql { msg: str }
+    /// Optimistic commit lost a validation race (or auto-commit retries
+    /// exhausted on repeated conflicts). The transaction is consumed;
+    /// roll back and retry. Maps to `SQLPP_CONFLICT` in the C ABI.
+    Conflict
+    /// A bounded resource is momentarily exhausted (snapshot registry
+    /// full). Retry shortly. Maps to `SQLPP_BUSY` in the C ABI.
+    Busy
 }
 
 /// Human-readable description of an engine/SQL failure.
@@ -47,6 +54,8 @@ pub fn Error.message(err: Error) -> str {
         .StaleSnapshot => "stale snapshot",
         .BadPageSize => "bad page size",
         .Sql { msg } => msg.clone(),
+        .Conflict => "transaction conflict; rollback and retry",
+        .Busy => "database is busy; retry later",
     }
 }
 

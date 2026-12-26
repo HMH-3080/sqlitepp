@@ -99,7 +99,9 @@ priv fn map_error(err: Error) -> i32 {
         Error.NotFound => CSQL_NOTFOUND,
         Error.StaleSnapshot => CSQL_STALE,
         Error.BadPageSize => CSQL_BADPAGE,
-        Error.Sql { msg } => if msg.contains("conflict") { CSQL_CONFLICT } else { CSQL_SQL },
+        Error.Conflict => CSQL_CONFLICT,
+        Error.Busy => CSQL_BUSY,
+        Error.Sql { .. } => CSQL_SQL,
     }
 }
 

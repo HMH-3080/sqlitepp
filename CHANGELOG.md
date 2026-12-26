@@ -109,6 +109,12 @@ releases.
   epoch and WAL-index size are unchanged under the main lock. Measured
   `crc32` ≤ ~0.5 µs per 4 KiB page; profile effect small and within
   noise (remaining begin/commit cost is lock wait — C2/C3).
+- Typed errors (Pass 4 E1a): `Error.Conflict` and `Error.Busy` replace
+  message-text classification for optimistic-commit conflicts,
+  auto-commit retry exhaustion, and snapshot-capacity failures. The C
+  API maps them to the existing `SQLPP_CONFLICT`/`SQLPP_BUSY` codes by
+  variant (no more `msg.contains("conflict")`); header unchanged. The
+  unified backoff/jitter retry policy is the next E1 slice.
 - Shm v2 (Pass 4 C2): append-only layout growth (4096 → 40960 bytes,
   extended at open, offsets preserved) carrying a published
   `(last_txid, wal_end)` frontier for zero-syscall refresh, the snapshot

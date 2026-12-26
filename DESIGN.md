@@ -252,6 +252,16 @@ starttime-aware `/proc/<pid>/stat` liveness parser (`sqlpp_pid_dead2`,
 pid-only behavior for existing callers) and the reserved FIFO words in
 the layout. Details in `BENCHMARKS.md` (Pass 4 phase C3).
 
+Pass 4 E1a (typed errors + C API mapping; retry policy is the next
+slice): `Error` gains `Conflict` and `Busy` variants. Session-COMMIT
+conflicts and auto-commit retry exhaustion fail `Error.Conflict`;
+snapshot-registry capacity fails `Error.Busy`. C API `map_error` maps
+by variant (`SQLPP_CONFLICT`/`SQLPP_BUSY`), deleting the
+`msg.contains("conflict")` text match; header unchanged. Exhaustive
+error matches gained the two arms (compiler-enumerated). Verified via
+Python driver: session COMMIT conflict surfaces code -6. Details in
+`BENCHMARKS.md` (Pass 4 phase E1a).
+
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 
 - `Db` tracks `shared` mode; `Engine.close_in_place(mut e)` closes OS descriptors in place (without consuming the Engine) so `restore_from` can swap storage under an open Db handle.

@@ -977,6 +977,23 @@ remain in the layout unused. Revisit FIFO only under a lock redesign
 that keeps a barging fast path (e.g. ticketed wakeup with spin barging
 bounded by queue length) — measured, not assumed. 135 tests green.
 
+### Pass 4 phase E1a (2026-12-26): typed Conflict/Busy errors + C API mapping
+
+`Error` gains `Conflict` (optimistic commit lost validation, or
+auto-commit retries exhausted) and `Busy` (snapshot registry full)
+variants; the two former `Error.Sql` message sites (session COMMIT
+conflict, auto-commit exhaustion, both bequests of text matching) now
+fail with `Error.Conflict`, and both snapshot-capacity sites fail with
+`Error.Busy`. C API `map_error` maps by variant — the
+`msg.contains("conflict")` text match is gone; header unchanged
+(`SQLPP_CONFLICT`/`SQLPP_BUSY` already existed). Verified end-to-end
+through the Python driver: a session COMMIT conflict surfaces code -6
+(`SQLPP_CONFLICT`) with the typed message. The unified backoff/jitter
+retry policy and explicit driver-side classification remain the next
+E1 slice. Verification L0–L4 green: 135 Blood tests (commit-conflict
+test now asserts the `Conflict` variant), lint 0, differential
+11 seeds × 72, header identical, drivers/C examples, soak balances.
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200

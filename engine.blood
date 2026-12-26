@@ -536,6 +536,8 @@ priv fn shm_snap_epoch_clear_quiet(e: view Engine, slot: u64) needs { std.sys.Fs
             Error.StaleSnapshot => {},
             Error.BadPageSize => {},
             Error.Sql { .. } => {},
+            Error.Conflict => {},
+            Error.Busy => {},
         },
     }
 }
@@ -565,6 +567,8 @@ priv fn lock_quiet_raw(raw: i32) -> bool needs { std.sys.Fs, ShmLockSys } {
         Error.StaleSnapshot => false,
         Error.BadPageSize => false,
         Error.Sql { .. } => false,
+        Error.Conflict => false,
+        Error.Busy => false,
     }
 }
 
@@ -799,7 +803,7 @@ priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs
     if e.shm_ptr != 0 {
         let token = e.next_handle
         let claimed = ShmLockSys.snap_claim(e.shm_ptr, e.snap_hint, e.epoch, txid, token, pid.to_u64())
-        if claimed == std.u64.MAX { fail Error.Sql { msg: "too many active transactions across processes" } }
+        if claimed == std.u64.MAX { fail Error.Busy }
         e.next_handle += 1
         e.snap_hint = claimed
         return (claimed, token)
@@ -843,7 +847,7 @@ priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs
             i += 1
         }
     }
-    if !found { fail Error.Sql { msg: "too many active transactions across processes" } }
+    if !found { fail Error.Busy }
     e.snap_hint = slot
     let token = e.next_handle
     e.next_handle += 1
@@ -1196,11 +1200,11 @@ priv fn write_idx_header(e: view Engine, salt: u64, base_txid: u64, base_pages: 
 priv fn idx_header_matches(e: view Engine) -> bool needs { std.sys.Fs, ShmLockSys } {
     let sz: u64 = try {
         file_size_raw(e.idx_raw)?
-    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false }
+    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false, Error.Conflict => return false, Error.Busy => return false }
     if sz < WAL_IDX_HEADER { return false }
     let raw: Vec<u8> = try {
         read_exact_raw(e.idx_raw, 0, WAL_IDX_HEADER)?
-    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false }
+    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false, Error.Conflict => return false, Error.Busy => return false }
     let hb = std.bytes.Bytes.from_vec(move raw)
     let v = hb.view_of()
     get_u64_le(v, 0) == WAL_IDX_MAGIC && get_u64_le(v, 8) == WAL_IDX_VERSION
@@ -1499,6 +1503,8 @@ priv fn maybe_gc_lanes(e: view Engine) needs { std.sys.Fs, ShmLockSys } {
             Error.StaleSnapshot => {},
             Error.BadPageSize => {},
             Error.Sql { .. } => {},
+            Error.Conflict => {},
+            Error.Busy => {},
         },
     }
 }
