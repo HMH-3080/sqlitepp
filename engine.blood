@@ -172,6 +172,15 @@ pub struct WriteTx {
     /// (VACUUM compaction). Ignored when `.None`, in which case the page count
     /// only grows.
     priv trim_pages: Option<u64>
+    /// Shared-mode page-id reservation batch: ids in `[alloc_next,
+    /// alloc_end)` were reserved from the `<path>-alloc` counter under one
+    /// lock acquisition and are handed out lock-free within this
+    /// transaction. Discarded when the shared epoch moves (checkpoint /
+    /// allocator rebuild), when the reservation would collide with a
+    /// counter reset.
+    priv alloc_next: u64
+    priv alloc_end: u64
+    priv alloc_epoch: u64
 }
 
 /// An open database. Holds raw descriptors so the engine stays an ordinary
@@ -1954,6 +1963,9 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             cache_hits: 0,
             cache_misses: 0,
             trim_pages: .None,
+            alloc_next: 0,
+            alloc_end: 0,
+            alloc_epoch: 0,
         }
     }
     let h = e.next_handle
@@ -1972,6 +1984,9 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
         cache_hits: 0,
         cache_misses: 0,
         trim_pages: .None,
+        alloc_next: 0,
+        alloc_end: 0,
+        alloc_epoch: 0,
     }
 }
 
@@ -1988,6 +2003,7 @@ pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> Map<u64,
     let WriteTx {
         snapshot: _, handle, mode: _, max_page: _, dirty: _, reads: _,
         snap_slot, snap_token, cache, cache_hits: _, cache_misses: _, trim_pages: _,
+        alloc_next: _, alloc_end: _, alloc_epoch: _,
     } = move tx
     if e.shared {
         let locked: bool = shared_lock_quiet(e)
@@ -2030,29 +2046,51 @@ pub fn WriteTx.next_page(tx: WriteTx, e: view Engine) -> u64 {
     if tx.max_page > base { tx.max_page } else { base }
 }
 
+/// Page ids reserved per lock acquisition by shared `extend_alloc_page`.
+priv const ALLOC_BATCH_PAGES: u64 = 32
+
 /// Extends a shared database with a globally unique page id from the
 /// `<path>-alloc` counter (short main-lock allocation; uncommitted reserved ids
 /// become sparse gaps rather than collisions). Non-shared engines keep using
 /// snapshot-relative `next_page`.
+///
+/// Shared reservations are batched per transaction: one lock acquisition
+/// advances the counter by `ALLOC_BATCH_PAGES` and the transaction hands
+/// out the range lock-free. The batch is discarded when the shared epoch
+/// has moved since the reservation (checkpoint / allocator rebuild), so a
+/// reset counter can never reissue a batched id.
 pub fn WriteTx.extend_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.shared {
+        if tx.alloc_next < tx.alloc_end && tx.alloc_epoch == shm_epoch(e)? {
+            let id = tx.alloc_next
+            tx.alloc_next = id + 1
+            let end = id + 1
+            if end > tx.max_page { tx.max_page = end }
+            return id
+        }
         shared_lock(e)?
         let grab: Result<u64, Error> = try {
+            let epoch_now = shm_epoch(e)?
             let rb = std.bytes.Bytes.from_vec(read_exact_raw(e.alloc_raw, 0, 8)?)
             let cur = get_u64_le(rb.view_of(), 0)
-            let id: u64 = if cur == 0 { 1u64 } else { cur }
+            let lo: u64 = if cur == 0 { 1u64 } else { cur }
+            if lo > std.u64.MAX - ALLOC_BATCH_PAGES { fail Error.Sql { msg: "page id overflow" } }
             if !(e.alloc_raw == 0) {
                 let wb = std.bytes.Bytes.zeroed(8)
-                wb.put_u64_le(0, id + 1)
+                wb.put_u64_le(0, lo + ALLOC_BATCH_PAGES)
                 write_at_raw(e.alloc_raw, 0, wb.view_of())?
             }
-            .Ok(id)
+            tx.alloc_next = lo
+            tx.alloc_end = lo + ALLOC_BATCH_PAGES
+            tx.alloc_epoch = epoch_now
+            .Ok(lo)
         } catch { err => .Err(err) }
         shared_unlock(e)
         let id = match grab {
             .Ok(v) => v,
             .Err(err) => fail err,
         }
+        tx.alloc_next = id + 1
         let end = id + 1
         if end > tx.max_page { tx.max_page = end }
         return id

@@ -358,6 +358,62 @@ test "shared engines allocate unique page ids across processes without conflicts
     }
 }
 
+test "shared page-id batches stay unique across batch boundaries and racing extenders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-allocbatch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        let e2 = Engine.open_shared(path)?
+        // Solo transaction: batch hand-out is consecutive across refills.
+        let solo = e1.begin_write(.Snapshot)?
+        let prev: u64 = 0
+        let i: u64 = 0
+        while i < 70 {
+            let id = WriteTx.extend_alloc_page(e1, mut solo)?
+            if i > 0 { assert id == prev + 1 }
+            prev = id
+            i += 1
+        }
+        let c0 = e1.commit(move solo)?
+        assert c0 is .Committed
+        // Racing extenders: batches are disjoint ranges, never overlapping.
+        let tx1 = e1.begin_write(.Snapshot)?
+        let tx2 = e2.begin_write(.Snapshot)?
+        let ids1: Vec<u64> = []
+        let ids2: Vec<u64> = []
+        let i2: u64 = 0
+        while i2 < 70 {
+            ids1.push(WriteTx.extend_alloc_page(e1, mut tx1)?)
+            ids2.push(WriteTx.extend_alloc_page(e2, mut tx2)?)
+            i2 += 1
+        }
+        // Across transactions no id is ever handed out twice.
+        let seen: Set<u64> = Set.new()
+        let k: u64 = 0
+        while k < ids1.len() {
+            assert !seen.contains(ids1[k])
+            seen.insert(ids1[k])
+            k += 1
+        }
+        let m: u64 = 0
+        while m < ids2.len() {
+            assert !seen.contains(ids2[m])
+            seen.insert(ids2[m])
+            m += 1
+        }
+        let p = t_page(93)
+        tx1.write(ids1[69], p.view_of())?
+        let c1 = e1.commit(move tx1)?
+        let c2 = e2.commit(move tx2)?
+        assert c1 is .Committed && c2 is .Committed
+        let r = e1.begin_read()?
+        assert r.read(e1, ids1[69])? == p
+        e1.end_read(move r)
+        Engine.close(move e2)
+    }
+}
+
 test "shared engines recover from corrupted WAL index and missing allocator sidecars" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-sidecars")?

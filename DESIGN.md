@@ -190,6 +190,11 @@ Done in Pass 4 B1 (batched shared rowid allocator):
 - Shared-mode automatic ids are unique and never reused but may have batch gaps; seed values are not consecutive across connections.
 - Tests: meta v2 round-trip + legacy decode; interleaved multi-connection auto/AUTOINCREMENT inserts unique; explicit id inside a reserved batch skipped; `seq_hw` survives VACUUM + reopen (deleted tail ids are not reused); suite **132 tests**. Measurements in `BENCHMARKS.md` (Pass 4 phase B1).
 
+Done in Pass 4 B2 (batched shared page-id allocation):
+
+- `WriteTx` carries an alloc batch (`alloc_next`/`alloc_end`/`alloc_epoch`). Shared `extend_alloc_page` refills it by advancing the `<path>-alloc` counter by 32 under one main-lock acquisition (epoch captured inside the lock via `shm_epoch`), then hands ids out lock-free; a batch whose epoch no longer matches the shared epoch is discarded, so ids from a pre-checkpoint/pre-rebuild reservation are never handed out against a reset counter. Unused batch ids at transaction end become sparse gaps, as with the previous per-id reservations. Non-shared engines keep snapshot-relative `next_page` unchanged.
+- Measured neutral within noise on the B1 workloads (alloc lock hold is short); the gain is structural — 32× fewer lock acquisitions and counter round-trips in growth-heavy transactions. Test: solo-transaction batch hand-out is consecutive across refills and racing extenders never share an id; suite **133 tests**. Measurements in `BENCHMARKS.md` (Pass 4 phase B2).
+
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 
 - `Db` tracks `shared` mode; `Engine.close_in_place(mut e)` closes OS descriptors in place (without consuming the Engine) so `restore_from` can swap storage under an open Db handle.

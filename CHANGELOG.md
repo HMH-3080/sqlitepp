@@ -88,6 +88,12 @@ releases.
   keeps SQLite-style `max+1` ids. See `BENCHMARKS.md` (Pass 4 phase B1):
   `ins_auto` conflicts/tx 6.44 → 0.21 at 16 writers, `ins_indexed`
   6.52 → 0.33, with no change to explicit-id insert throughput.
+- Shared `extend_alloc_page` reserves page ids in batches of 32 per
+  transaction (one `<path>-alloc` counter advance under the main lock,
+  handed out lock-free within the transaction, discarded when the shared
+  epoch moves). Measured neutral within noise on the Phase A/B1
+  workloads; 32× fewer lock acquisitions per allocated page in
+  growth-heavy transactions. Non-shared allocation is unchanged.
 
 ### Fixed
 

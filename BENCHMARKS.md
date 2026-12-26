@@ -818,6 +818,29 @@ sequence runs passed, as did 9/9 full runs on the Phase A library. No
 mechanism was isolated; recorded here as an open flake to watch in soak
 testing rather than attributed or dismissed.
 
+### Pass 4 phase B2 (2026-12-26): batched shared page-id allocation
+
+`WriteTx.extend_alloc_page` (shared mode) reserves 32 page ids from the
+`<path>-alloc` counter under one main-lock acquisition and hands them out
+lock-free inside the transaction (`WriteTx.alloc_next/alloc_end/
+alloc_epoch`); the batch is discarded when the shared epoch has moved
+since the reservation, so a rebuilt/reset allocator counter can never
+reissue a batched id. Unused ids at transaction end remain sparse gaps
+(as before). Non-shared engines keep snapshot-relative `next_page`.
+
+Measured effect is neutral within noise on this host (the alloc lock hold
+is a short 8-byte counter read+write, so dominating costs remain the
+commit path): `--bench-heavy 16 300 32` medians of 3 — tables
+34,332 → 35,006 tx/s, shared 30,375 → 29,453, insert 11,271 → 11,438;
+`--bench-writers 16 2000` and `perf_gate` (2,831 req/s) unchanged within
+spread; `mw_probe` queue ×2 clean (0.93–0.94 conflicts/tx, ~6,800 tx/s,
+unchanged — freelist traffic is B3). The structural gain is 32× fewer
+shared-lock acquisitions and counter file round-trips per allocated page
+in growth-heavy transactions, which compounds with B3. Verification
+L0–L4 green: 133 Blood tests (+1 batch-boundary uniqueness), lint 0,
+differential 11 seeds × 72, header identical, drivers/C examples, soak
+tmpfs + NVMe balances preserved.
+
 ### M5d-b/c: WAL-direct vs lane staging, commit profile, longer soak (local NVMe)
 
 NVMe local (same encrypted btrfs as above), `--bench-profile 16 200` (3,200
