@@ -716,3 +716,28 @@ Limits of the CLI/REPL: no line editing/history/completion or colored prompts; d
 3. **M3 (done, coarse):** cross-process coordination with whole-file `flock` on `<path>-lock` and a file-backed snapshot registry `<path>-snaps`; each transaction refreshes from the WAL. A later refinement can replace the coarse lock + rescan with a shared-memory index (`std.SharedReadWriteMap`) and byte-range locks, plus group commit.
 4. **M4 (B+tree tables, IPK fast paths, leaf merges/freelist/VACUUM, secondary indexes/UPDATE IPK, overflow pages, DML/DDL constraints, rich WHERE/ORDER BY/LIMIT, CLI REPL/dot commands/backup-restore, aggregates/GROUP BY/HAVING/DISTINCT, INNER join, LEFT/CROSS joins + basic subqueries/derived tables, TEXT range indexes/composite indexes, page cache/benchmark/demo, model checking/crash-injection/stale-slot cleanup, SimFs fault injection/directory fsync/poison state, main-file checksum sidecar/EINTR retries/subsector-tear/read+meta fault sweeps, cross-process multi-writer benchmark, prepared statements/parameter binding, header-only refresh/in-place UPDATE/Snapshot leaf merge/benchmark scaling, realistic RMW app comparison, shared commit profiling, buffered refresh/adaptive lock/snaps lock removal, compact WAL-index sidecar, heavy batched-write benchmark, shared page allocator/batched leaf updates, SqlTx catalog cache, bulk leaf byte copies, range-update int patch/backup checksum validation/.read/differential harness, atomic SQL-level restore/shared checkpoint checksum checks, per-table/per-index root metadata pages, minimal C ABI cdylib, shared WAL torn-tail/header recovery tests, SimFs shared active-write fault injection done) — Less contention / richer SQL & reliability:** RIGHT/FULL joins, USING, correlated/scalar subqueries, views/CTE/UNION, composite leftmost-prefix/range indexes, row-level conflict detection/merge for updates to different rows on the same hot page; shared-memory version directory + per-writer WAL lanes to remove global lock/refresh serialization and make disjoint writers scale with processes; persistent per-connection page/schema/plan caches; general row-level MVCC/conflict merge beyond inline leaf values; incremental checkpoint that materializes pages up to a horizon while retaining older versions for active snapshots; version/WAL GC and vacuum; replacing `VACUUM`'s full rewrite with incremental page defragmentation if needed; crash-fault combinations, checksum sidecar inside backups, and deeper WAL/SQL conformance verification.
 5. **M5 — Verification/compatibility:** crash-fault combinations and deeper WAL/SQL differential checks against stock `sqlite3` through bsqlite's oracle once the SQL/file format is compatible.
+
+F2 steps 1-4 (strict types phase 1, `feat/strict-types`): `ColKind` gains
+`Bool` (catalog kind byte 5; stored as `Value.Int(0|1)`; `TRUE`/`FALSE`
+literals parse to 1/0; `coerce_value` rejects values outside {0,1} and
+non-int input; numeric/index/compare/sum paths treat BOOLEAN as INT) and
+`Uuid` (kind byte 6; stored as 16-byte big-endian `Value.Blob`; text input
+in canonical 36-char hyphenated form — either hex case — is validated and
+canonicalized on write; SELECT projects UUID columns as canonical lowercase
+text; equality/range predicates compare canonical text literals against
+the stored bytes; invalid text/length rejected). SQL scalar functions
+`uuidv4()`/`uuidv7()` use C helpers in `shm_lock.c` (`sqlpp_random_u64`
+via getrandom/`/dev/urandom`; `sqlpp_uuid_v7_hi/lo` with a process-local
+spinlock, 48-bit Unix-ms timestamp clamped against clock rollback, and a
+monotonic 12-bit sequence; `sqlpp_unix_ms`). `Column.default_dynamic`
+(catalog default tags 6/7/8) stores restricted expression defaults
+`DEFAULT (uuidv4())`, `DEFAULT (uuidv7())`, and `DEFAULT CURRENT_TIMESTAMP`
+with no new `Value` variants; defaults evaluate at INSERT time per row
+into canonical UTC `YYYY-MM-DDTHH:MM:SS.mmmZ` timestamps via pure calendar
+math (`format_unix_ms`), other DEFAULT expressions are rejected, and
+schema/dump/restore render them back. Tests: 139 Blood (+1 covering strict
+BOOLEAN rejection, UUID round-trip/equality/rejection, uuidv4/v7 format
+and v7 monotonic ordering, per-row dynamic defaults and reopen round-trip);
+drivers 22 Python + 9 Node + 10 Go; differential 77 x 4 seeds. Remaining
+F2 steps 5-12 (date/time types + functions, JSON, DECIMAL, driver
+converters, docs closure) follow after review of this phase as planned.

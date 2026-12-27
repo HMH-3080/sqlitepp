@@ -3563,3 +3563,78 @@ test "SQL rowid virtual column and last_insert_rowid API" {
         assert Db.last_insert_rowid(db) == 14
     }
 }
+
+test "SQL BOOLEAN, UUID, uuidv4/v7 and dynamic defaults (F2 steps 1-4)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f2-types")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        t_changed(db.exec("CREATE TABLE bt (id INTEGER PRIMARY KEY, ok BOOLEAN, flag BOOLEAN NOT NULL DEFAULT FALSE, u UUID DEFAULT (uuidv7()), t TEXT DEFAULT CURRENT_TIMESTAMP)")?)?
+        // BOOLEAN literals and strict 0/1 enforcement.
+        t_changed(db.exec("INSERT INTO bt (id, ok) VALUES (1, TRUE)")?)?
+        t_changed(db.exec("INSERT INTO bt (id, ok, flag) VALUES (2, FALSE, TRUE)")?)?
+        assert t_sql_fails(mut db, "INSERT INTO bt (id, ok) VALUES (3, 2)")?
+        assert t_sql_fails(mut db, "INSERT INTO bt (id, flag) VALUES (3, NULL)")?
+        assert t_sql_fails(mut db, "INSERT INTO bt (id, ok) VALUES (3, 'true')")?
+        let (_, br) = t_rows(db.exec("SELECT id, ok, flag FROM bt ORDER BY id")?)?
+        assert br.len() == 2
+        assert t_is_int(br[0][1], 1) && t_is_int(br[0][2], 0)
+        assert t_is_int(br[1][1], 0) && t_is_int(br[1][2], 1)
+        // UUID defaults are evaluated per row and stored as canonical UUID.
+        t_changed(db.exec("INSERT INTO bt (id) VALUES (4), (5), (6)")?)?
+        let (_, ur) = t_rows(db.exec("SELECT id, u, t FROM bt WHERE id >= 4 ORDER BY id")?)?
+        assert ur.len() == 3
+        let prev_u: str = ""
+        let i: u64 = 0
+        while i < ur.len() {
+            let uv = Value.render(ur[i][1].clone())
+            assert uv.len() == 36
+            assert parse_uuid_text(uv).is_some()
+            if i > 0 { assert std.text.cmp(prev_u, uv) is .Less }
+            prev_u = uv
+            let tv = Value.render(ur[i][2].clone())
+            assert tv.len() == 24 && tv.byte(4) == '-' && tv.byte(10) == 'T' && tv.byte(23) == 'Z'
+            i += 1
+        }
+        // UUID text input canonicalizes; equality with text works; bad input rejected.
+        t_changed(db.exec("CREATE TABLE uu (id INTEGER PRIMARY KEY, u UUID NOT NULL)")?)?
+        t_changed(db.exec("INSERT INTO uu VALUES (1, '550E8400-E29B-41D4-A716-446655440000')")?)?
+        let (_, v1) = t_rows(db.exec("SELECT u FROM uu WHERE id = 1")?)?
+        assert v1.len() == 1 && t_is_text(v1[0][0], "550e8400-e29b-41d4-a716-446655440000")
+        let (_, v2) = t_rows(db.exec("SELECT id FROM uu WHERE u = '550e8400-e29b-41d4-a716-446655440000'")?)?
+        assert v2.len() == 1 && t_is_int(v2[0][0], 1)
+        assert t_sql_fails(mut db, "INSERT INTO uu VALUES (2, 'not-a-uuid')")?
+        assert t_sql_fails(mut db, "INSERT INTO uu VALUES (2, '550e8400e29b41d4a716446655440000')")?
+        // 16-byte BLOB accepted, wrong length rejected.
+        t_changed(db.exec("INSERT INTO uu VALUES (3, X'00112233445566778899aabbccddeeff')")?)?
+        let (_, v3) = t_rows(db.exec("SELECT u FROM uu WHERE id = 3")?)?
+        assert v3.len() == 1 && t_is_text(v3[0][0], "00112233-4455-6677-8899-aabbccddeeff")
+        assert t_sql_fails(mut db, "INSERT INTO uu VALUES (4, X'0011')")?
+        // uuidv4()/uuidv7() scalar functions.
+        let (_, f1) = t_rows(db.exec("SELECT uuidv4(), uuidv7() FROM uu WHERE id = 1")?)?
+        assert f1.len() == 1
+        let u4 = Value.render(f1[0][0].clone())
+        let u7 = Value.render(f1[0][1].clone())
+        assert u4.len() == 36 && parse_uuid_text(u4).is_some()
+        assert u7.len() == 36 && parse_uuid_text(u7).is_some()
+        assert u4.byte(14) == '4'
+        assert u7.byte(14) == '7'
+        assert t_sql_fails(mut db, "CREATE TABLE bad (u UUID DEFAULT (uuidv4(1)))")?
+        assert t_sql_fails(mut db, "CREATE TABLE bad (u UUID DEFAULT (lower('x')))")?
+        assert t_sql_fails(mut db, "SELECT uuidv4(1) FROM uu")?
+        // Dynamic defaults survive schema round-trip (reopen).
+        Db.close(move db)
+        let db2 = Db.open(path)?
+        defer Db.close(move db2)
+        let schema = Db.dump_sql(mut db2)?
+        assert schema.contains("DEFAULT (uuidv7())")
+        assert schema.contains("DEFAULT CURRENT_TIMESTAMP")
+        assert schema.contains("BOOLEAN")
+        assert schema.contains("UUID")
+        t_changed(db2.exec("INSERT INTO bt (id) VALUES (7)")?)?
+        let (_, r7) = t_rows(db2.exec("SELECT u, t FROM bt WHERE id = 7")?)?
+        assert r7.len() == 1 && Value.render(r7[0][0].clone()).len() == 36
+        assert Value.render(r7[0][1].clone()).len() == 24
+    }
+}

@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <fcntl.h>
+#include <sys/random.h>
 typedef struct {
     uint32_t active;
     uint32_t owner;
@@ -465,6 +466,57 @@ int32_t sqlpp_shm_sync_wait(uint64_t ptr, uint32_t seq, int ms) {
     return rc == 0 ? 0 : -1;
 }
 
+uint64_t sqlpp_unix_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+uint64_t sqlpp_random_u64(void) {
+    uint64_t v = 0;
+    unsigned char *p = (unsigned char *)&v;
+    size_t got = 0;
+    while (got < sizeof(v)) {
+        ssize_t n = getrandom(p + got, sizeof(v) - got, 0);
+        if (n > 0) { got += (size_t)n; continue; }
+        int fd = open("/dev/urandom", O_RDONLY);
+        if (fd >= 0) {
+            ssize_t r = read(fd, p + got, sizeof(v) - got);
+            close(fd);
+            if (r > 0) { got += (size_t)r; continue; }
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        v ^= ((uint64_t)ts.tv_nsec << 32) ^ (uint64_t)ts.tv_sec ^ ((uint64_t)getpid() << 16) ^ (uint64_t)got;
+        got = sizeof(v);
+    }
+    return v;
+}
+static uint64_t uuid_v7_last_ms = 0;
+static uint32_t uuid_v7_seq = 0;
+static volatile int uuid_v7_lock = 0;
+uint64_t sqlpp_uuid_v7_hi(void) {
+    while (__atomic_test_and_set(&uuid_v7_lock, __ATOMIC_ACQUIRE)) { }
+    uint64_t ms = sqlpp_unix_ms();
+    if (ms < uuid_v7_last_ms) ms = uuid_v7_last_ms;
+    if (ms == uuid_v7_last_ms) {
+        if (uuid_v7_seq < 4095) {
+            uuid_v7_seq++;
+        } else {
+            ms++;
+            uuid_v7_seq = (uint32_t)(sqlpp_random_u64() & 0x7ffULL);
+        }
+    } else {
+        uuid_v7_seq = (uint32_t)(sqlpp_random_u64() & 0x7ffULL);
+    }
+    uuid_v7_last_ms = ms;
+    uint64_t seq = (uint64_t)(uuid_v7_seq & 0xfffU);
+    __atomic_clear(&uuid_v7_lock, __ATOMIC_RELEASE);
+    return ((ms & 0xffffffffffffULL) << 16) | (0x7ULL << 12) | seq;
+}
+uint64_t sqlpp_uuid_v7_lo(void) {
+    uint64_t r = sqlpp_random_u64();
+    return (r & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
+}
 uint64_t sqlpp_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

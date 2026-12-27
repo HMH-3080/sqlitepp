@@ -381,20 +381,30 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
                 out.push(" ")
                 match cols[j].kind {
                     .Int => out.push("INTEGER"),
+                    .Bool => out.push("BOOLEAN"),
                     .Text => out.push("TEXT"),
                     .Real => out.push("REAL"),
                     .Blob => out.push("BLOB"),
+                    .Uuid => out.push("UUID"),
                 }
                 if catalog.tables[i].pk_col == j { out.push(" PRIMARY KEY") }
                 if cols[j].not_null { out.push(" NOT NULL") }
                 if cols[j].unique { out.push(" UNIQUE") }
                 if catalog.tables[i].autoinc && catalog.tables[i].pk_col == j { out.push(" AUTOINCREMENT") }
-                match cols[j].default_value {
-                    .Some(dv) => {
-                        out.push(" DEFAULT ")
-                        out.push(sql_literal(dv)?)
-                    },
-                    .None => {},
+                if cols[j].default_dynamic == 1 {
+                    out.push(" DEFAULT (uuidv4())")
+                } else if cols[j].default_dynamic == 2 {
+                    out.push(" DEFAULT (uuidv7())")
+                } else if cols[j].default_dynamic == 3 {
+                    out.push(" DEFAULT CURRENT_TIMESTAMP")
+                } else {
+                    match cols[j].default_value {
+                        .Some(dv) => {
+                            out.push(" DEFAULT ")
+                            out.push(sql_literal(dv)?)
+                        },
+                        .None => {},
+                    }
                 }
                 j += 1
                 parts += 1
@@ -1438,11 +1448,150 @@ priv fn column_index(cols: Vec<Column>, name: str) -> u64 fails { Error } {
 priv fn coerce_value(v: Value, kind: ColKind, col_name: str) -> Value fails { Error } {
     match v {
         .Null => Value.Null,
-        .Int(n) => if kind is .Int { Value.Int(n) } else if kind is .Real { Value.Real(n.to_f64()) } else { fail Error.Sql { msg: "type mismatch for column $col_name" } },
-        .Text(t) => if kind is .Text { Value.Text(t.clone()) } else { fail Error.Sql { msg: "type mismatch for column $col_name" } },
+        .Int(n) => if kind is .Int {
+            Value.Int(n)
+        } else if kind is .Bool {
+            if n != 0 && n != 1 { fail Error.Sql { msg: "BOOLEAN column $col_name expects 0 or 1" } }
+            Value.Int(n)
+        } else if kind is .Real {
+            Value.Real(n.to_f64())
+        } else {
+            fail Error.Sql { msg: "type mismatch for column $col_name" }
+        },
+        .Text(t) => if kind is .Text {
+            Value.Text(t.clone())
+        } else if kind is .Uuid {
+            match parse_uuid_text(t) {
+                .Some(b) => Value.Blob(b),
+                .None => fail Error.Sql { msg: "invalid UUID for column $col_name" },
+            }
+        } else {
+            fail Error.Sql { msg: "type mismatch for column $col_name" }
+        },
         .Real(x) => if kind is .Real { Value.Real(x) } else { fail Error.Sql { msg: "type mismatch for column $col_name" } },
-        .Blob(b) => if kind is .Blob { Value.Blob(b.clone()) } else { fail Error.Sql { msg: "type mismatch for column $col_name" } },
+        .Blob(b) => if kind is .Blob {
+            Value.Blob(b.clone())
+        } else if kind is .Uuid {
+            if b.len() != 16 { fail Error.Sql { msg: "UUID column $col_name requires 16 bytes" } }
+            Value.Blob(b.clone())
+        } else {
+            fail Error.Sql { msg: "type mismatch for column $col_name" }
+        },
         .Param(_) => fail Error.Sql { msg: "unbound parameter for column $col_name" },
+    }
+}
+
+/// Packs two u64 halves into 16 big-endian bytes for UUID storage.
+priv fn uuid_bytes_from_u64s(hi: u64, lo: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    let s: u64 = 0
+    while s < 8 {
+        let shift = 56 - s * 8
+        b.push_byte(((hi >> shift) & 0xffu64).to_u8())
+        s += 1
+    }
+    let t: u64 = 0
+    while t < 8 {
+        let shift = 56 - t * 8
+        b.push_byte(((lo >> shift) & 0xffu64).to_u8())
+        t += 1
+    }
+    b.into_vec()
+}
+
+/// RFC 4122/9562 version 4 UUID bytes (random).
+priv fn uuid_v4_bytes() -> Vec<u8> needs { ShmLockSys } {
+    let hi = ShmLockSys.random_u64()
+    let lo = ShmLockSys.random_u64()
+    let hi2 = (hi & 0xffff_ffff_ffff_0fffu64) | 0x0000_0000_0000_4000u64
+    let lo2 = (lo & 0x3fff_ffff_ffff_ffffu64) | 0x8000_0000_0000_0000u64
+    uuid_bytes_from_u64s(hi2, lo2)
+}
+
+/// RFC 9562 version 7 UUID bytes: 48-bit unix ms, monotonic 12-bit sequence,
+/// version 7, variant 10, random lower bits (generator in C clamps clock
+/// rollback and never decreases within the process).
+priv fn uuid_v7_bytes() -> Vec<u8> needs { ShmLockSys } {
+    let hi = ShmLockSys.uuid_v7_hi()
+    let lo = ShmLockSys.uuid_v7_lo()
+    uuid_bytes_from_u64s(hi, lo)
+}
+
+priv fn append_pad(mut out: str, v: u64, width: u64) {
+    let tmp: str = ""
+    std.text.push_u64(mut tmp, v)
+    let pad: u64 = if tmp.len() < width { width - tmp.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad { out.push("0"); i += 1 }
+    out.push(tmp)
+}
+
+/// Canonical text projection for UUID-typed column values (stored as 16-byte
+/// big-endian BLOB).
+priv fn uuid_project(move v: Value) -> Value {
+    match move v {
+        .Blob(b) => {
+            if b.len() == 16 {
+                let txt = format_uuid(b.view_of())
+                return Value.Text(txt)
+            }
+            Value.Blob(b)
+        },
+        other => other,
+    }
+}
+
+/// Formats Unix milliseconds as canonical UTC timestamp
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` (calendar math valid for modern dates).
+pub fn format_unix_ms(ms: u64) -> str {
+    let total_days = ms / 86_400_000u64
+    let rem = ms % 86_400_000u64
+    let hours = rem / 3_600_000u64
+    let mins = (rem % 3_600_000u64) / 60_000u64
+    let secs = (rem % 60_000u64) / 1000u64
+    let millis = rem % 1000u64
+    let z = total_days + 719468u64
+    let era = z / 146097u64
+    let doe = z - era * 146097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe + era * 400u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = y + (if m <= 2u64 { 1u64 } else { 0u64 })
+    let out: str = ""
+    append_pad(mut out, year, 4)
+    out.push("-")
+    append_pad(mut out, m, 2)
+    out.push("-")
+    append_pad(mut out, d, 2)
+    out.push("T")
+    append_pad(mut out, hours, 2)
+    out.push(":")
+    append_pad(mut out, mins, 2)
+    out.push(":")
+    append_pad(mut out, secs, 2)
+    out.push(".")
+    append_pad(mut out, millis, 3)
+    out.push("Z")
+    out
+}
+
+/// Current wall-clock time as canonical UTC timestamp text.
+pub fn current_timestamp_text() -> str needs { ShmLockSys } {
+    format_unix_ms(ShmLockSys.unix_ms())
+}
+
+/// Concrete default value for a column at INSERT time: literal default or a
+/// whitelisted dynamic default (uuidv4/uuidv7/CURRENT_TIMESTAMP).
+priv fn column_default_value(col: Column) -> Value needs { ShmLockSys } {
+    if col.default_dynamic == 1 { return Value.Blob(uuid_v4_bytes()) }
+    if col.default_dynamic == 2 { return Value.Blob(uuid_v7_bytes()) }
+    if col.default_dynamic == 3 { return Value.Text(current_timestamp_text()) }
+    match col.default_value {
+        .Some(v) => v.clone(),
+        .None => Value.Null,
     }
 }
 
@@ -1604,7 +1753,7 @@ priv fn validate_table_checks(scope: ColumnScope, parsed_checks: Vec<ScalarExpr>
     }
 }
 
-priv fn check_rows_checks(scope: ColumnScope, parsed_checks: Vec<ScalarExpr>, rows: Vec<PreparedInsert>) fails { Error } {
+priv fn check_rows_checks(scope: ColumnScope, parsed_checks: Vec<ScalarExpr>, rows: Vec<PreparedInsert>) needs { ShmLockSys } fails { Error } {
     let no_subs: Vec<SubEval> = []
     let ri: u64 = 0
     while ri < rows.len() {
@@ -1805,9 +1954,13 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     for fk in fks { all_fks.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() }) }
     for c in cols {
         if c.autoinc { autoinc_flag = true }
-        let dv: Option<Value> = match c.default_value.clone() {
-            .Some(v) => .Some(coerce_value(v, c.kind, c.name)?),
-            .None => .None,
+        let dv: Option<Value> = if c.default_dynamic != 0 {
+            .None
+        } else {
+            match c.default_value.clone() {
+                .Some(v) => .Some(coerce_value(v, c.kind, c.name)?),
+                .None => .None,
+            }
         }
         tcols.push(Column {
             name: c.name.clone(),
@@ -1815,6 +1968,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             not_null: c.not_null,
             unique: c.unique,
             default_value: dv,
+            default_dynamic: c.default_dynamic,
         })
         for chk in c.checks { all_checks.push(chk.clone()) }
         if c.ref_table.len() > 0 {
@@ -1940,10 +2094,10 @@ priv fn blob_hash_key(bytes: [u8]) -> u64 {
 priv fn index_key_for(v: Value, kind: ColKind) -> Option<u64> {
     match v {
         .Null => .None,
-        .Int(n) => if kind is .Int { .Some(btree_key_of_rowid(n)) } else { .None },
+        .Int(n) => if col_kind_is_int(kind) { .Some(btree_key_of_rowid(n)) } else { .None },
         .Text(s) => if kind is .Text { .Some(text_prefix_key(s)) } else { .None },
         .Real(x) => if kind is .Real { .Some(real_hash_key(x)) } else { .None },
-        .Blob(b) => if kind is .Blob { .Some(blob_hash_key(b.view_of())) } else { .None },
+        .Blob(b) => if kind is .Blob { .Some(blob_hash_key(b.view_of())) } else if kind is .Uuid { if b.len() == 16 { .Some(blob_hash_key(b.view_of())) } else { .None } } else { .None },
         .Param(_) => .None,
     }
 }
@@ -2095,7 +2249,7 @@ priv fn index_collect_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: V
     let kind = cols[ci].kind
     let narrowed = !(kind is .Real) && !(kind is .Blob)
     let rk = if narrowed {
-        if kind is .Int { key_range(ci, preds, pred_idx) } else { text_key_range(ci, preds, pred_idx) }
+        if col_kind_is_int(kind) { key_range(ci, preds, pred_idx) } else { text_key_range(ci, preds, pred_idx) }
     } else {
         KeyRange { has_lo: false, lo: 0, has_hi: false, hi: 0, empty: false, narrowed: false }
     }
@@ -2720,7 +2874,7 @@ priv fn upsert_scope(table_name: str, cols: Vec<Column>) -> ColumnScope {
     }
 }
 
-priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, raw_values: Vec<Option<Value>>, params: Vec<Value>) -> Vec<Value> fails { Error } {
+priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, raw_values: Vec<Option<Value>>, params: Vec<Value>) -> Vec<Value> needs { ShmLockSys } fails { Error } {
     let row: Vec<Value> = []
     if !has_cols {
         if raw_values.len() != cols.len() { fail Error.Sql { msg: "column count mismatch" } }
@@ -2728,10 +2882,7 @@ priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, r
         while k < cols.len() {
             let v: Value = match raw_values[k] {
                 .Some(val) => coerce_value(resolve_value(val, params)?, cols[k].kind, cols[k].name.clone())?,
-                .None => match cols[k].default_value {
-                    .Some(dv) => dv.clone(),
-                    .None => Value.Null,
-                },
+                .None => column_default_value(cols[k]),
             }
             row.push(v)
             k += 1
@@ -2740,10 +2891,7 @@ priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, r
         if raw_values.len() != pos_map.len() { fail Error.Sql { msg: "column count mismatch" } }
         let k: u64 = 0
         while k < cols.len() {
-            let dv: Value = match cols[k].default_value {
-                .Some(v) => v.clone(),
-                .None => Value.Null,
-            }
+            let dv: Value = column_default_value(cols[k])
             row.push(dv)
             k += 1
         }
@@ -2752,10 +2900,7 @@ priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, r
             let pos = pos_map[j]
             let v: Value = match raw_values[j] {
                 .Some(val) => coerce_value(resolve_value(val, params)?, cols[pos].kind, cols[pos].name.clone())?,
-                .None => match cols[pos].default_value {
-                    .Some(dv) => dv.clone(),
-                    .None => Value.Null,
-                },
+                .None => column_default_value(cols[pos]),
             }
             row[pos] = v
             j += 1
@@ -3169,10 +3314,7 @@ priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: 
             while k < cols.len() {
                 let v: Value = match raw_values[k] {
                     .Some(val) => coerce_value(resolve_value(val, params)?, cols[k].kind, cols[k].name.clone())?,
-                    .None => match cols[k].default_value {
-                        .Some(dv) => dv.clone(),
-                        .None => Value.Null,
-                    },
+                    .None => column_default_value(cols[k]),
                 }
                 row.push(v)
                 k += 1
@@ -3181,10 +3323,7 @@ priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: 
             if raw_values.len() != pos_map.len() { fail Error.Sql { msg: "column count mismatch" } }
             let k: u64 = 0
             while k < cols.len() {
-                let dv: Value = match cols[k].default_value {
-                    .Some(v) => v.clone(),
-                    .None => Value.Null,
-                }
+                let dv: Value = column_default_value(cols[k])
                 row.push(dv)
                 k += 1
             }
@@ -3193,10 +3332,7 @@ priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: 
                 let pos = pos_map[j]
                 let v: Value = match raw_values[j] {
                     .Some(val) => coerce_value(resolve_value(val, params)?, cols[pos].kind, cols[pos].name.clone())?,
-                    .None => match cols[pos].default_value {
-                        .Some(dv) => dv.clone(),
-                        .None => Value.Null,
-                    },
+                    .None => column_default_value(cols[pos]),
                 }
                 row[pos] = v
                 j += 1
@@ -3433,6 +3569,26 @@ priv fn pred_tri(cell_val: Value, op: CmpOp, lit: Value) -> Tri {
         .Param(_) => return .U,
         _ => {},
     }
+    // UUID columns store 16-byte BLOB; compare canonical text against it.
+    match cell_val {
+        .Blob(cb) => {
+            if cb.len() == 16 {
+                match lit {
+                    .Text(t) => match parse_uuid_text(t) {
+                        .Some(ub) => {
+                            match cmp_comparable(cell_val, Value.Blob(ub)) {
+                                .Some(ord) => return if apply_cmp_ord(ord, op) { .T } else { .F },
+                                .None => return .F,
+                            }
+                        },
+                        .None => {},
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
     match cmp_comparable(cell_val, lit) {
         .Some(ord) => if apply_cmp_ord(ord, op) { .T } else { .F },
         .None => .F,
@@ -3519,7 +3675,7 @@ priv fn eval_like(cell: Value, pattern: Value, not: bool) -> Tri {
     if not { tri_not(res) } else { res }
 }
 
-priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Tri fails { Error } {
+priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Tri needs { ShmLockSys } fails { Error } {
     match cond.nodes[id] {
         .And { left, right } => tri_and(eval_where(scope, row, cond, col_map, subs, left, params)?, eval_where(scope, row, cond, col_map, subs, right, params)?),
         .Or { left, right } => tri_or(eval_where(scope, row, cond, col_map, subs, left, params)?, eval_where(scope, row, cond, col_map, subs, right, params)?),
@@ -3562,7 +3718,7 @@ priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Ve
     }
 }
 
-priv fn row_matches_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, params: Vec<Value>) -> bool fails { Error } {
+priv fn row_matches_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, params: Vec<Value>) -> bool needs { ShmLockSys } fails { Error } {
     match cond.root {
         .None => true,
         .Some(id) => match eval_where(scope, row, cond, col_map, subs, id, params)? {
@@ -3991,7 +4147,7 @@ priv fn eval_aggregate(matched: Vec<Vec<Value>>, group: Vec<u64>, func: AggFunc,
     }
 }
 
-priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Tri fails { Error } {
+priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Tri needs { ShmLockSys } fails { Error } {
     match cond.nodes[id] {
         .And { left, right } => tri_and(eval_having(scope, matched, group, cond, col_map, subs, left, params)?, eval_having(scope, matched, group, cond, col_map, subs, right, params)?),
         .Or { left, right } => tri_or(eval_having(scope, matched, group, cond, col_map, subs, left, params)?, eval_having(scope, matched, group, cond, col_map, subs, right, params)?),
@@ -4217,7 +4373,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
             let eligible = true
             let ci2: u64 = 0
             while ci2 < cols.len() {
-                if !(cols[ci2].kind is .Int) { eligible = false }
+                if !col_kind_is_int(cols[ci2].kind) { eligible = false }
                 ci2 += 1
             }
             let idx2: u64 = 0
@@ -4628,7 +4784,7 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
                     let first_ci = ci_list[0]
                     let first_kind = cols[first_ci].kind
                     if !(first_kind is .Real) && !(first_kind is .Blob) {
-                        let rk = if first_kind is .Int {
+                        let rk = if col_kind_is_int(first_kind) {
                             key_range(first_ci, preds, pred_idx)
                         } else {
                             text_key_range(first_ci, preds, pred_idx)
@@ -5477,9 +5633,11 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64, params: Vec<Value>) -> str f
             s.push(" AS ")
             match kind {
                 .Int => s.push("INTEGER"),
+                .Bool => s.push("BOOLEAN"),
                 .Text => s.push("TEXT"),
                 .Real => s.push("REAL"),
                 .Blob => s.push("BLOB"),
+                .Uuid => s.push("UUID"),
             }
             s.push(")")
             s
@@ -5635,12 +5793,12 @@ priv fn validate_scalar_scope(scope: ColumnScope, expr: ScalarExpr) -> () fails 
                     let ci = scope_col_index(scope, call.col)?
                     match call.func {
                         .Sum => {
-                            if !(scope.cols[ci].kind is .Int) && !(scope.cols[ci].kind is .Real) {
+                            if !col_kind_is_int(scope.cols[ci].kind) && !(scope.cols[ci].kind is .Real) {
                                 fail Error.Sql { msg: "SUM requires a numeric column" }
                             }
                         },
                         .Avg => {
-                            if !(scope.cols[ci].kind is .Int) && !(scope.cols[ci].kind is .Real) {
+                            if !col_kind_is_int(scope.cols[ci].kind) && !(scope.cols[ci].kind is .Real) {
                                 fail Error.Sql { msg: "AVG requires a numeric column" }
                             }
                         },
@@ -5814,20 +5972,20 @@ priv fn scalar_as_text(v: Value) -> str {
     Value.render(v)
 }
 
-priv fn eval_scalar(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, id: u64, params: Vec<Value>) -> Value fails { Error } {
+priv fn eval_scalar(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, id: u64, params: Vec<Value>) -> Value needs { ShmLockSys } fails { Error } {
     let no_matched: Vec<Vec<Value>> = []
     let no_group: Vec<u64> = []
     let no_subs: Vec<SubEval> = []
     eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, no_subs, id, params)?
 }
 
-priv fn eval_scalar_plain(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, subs: Vec<SubEval>, params: Vec<Value>) -> Value fails { Error } {
+priv fn eval_scalar_plain(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, subs: Vec<SubEval>, params: Vec<Value>) -> Value needs { ShmLockSys } fails { Error } {
     let no_matched: Vec<Vec<Value>> = []
     let no_group: Vec<u64> = []
     eval_scalar_ctx(scope, expr, row, no_matched, no_group, false, subs, expr.root, params)?
 }
 
-priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Value fails { Error } {
+priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Value needs { ShmLockSys } fails { Error } {
     match expr.nodes[id] {
         .Literal { value } => resolve_value(value, params)?,
         .Column { name } => {
@@ -6046,6 +6204,22 @@ priv fn scalar_cast(v: Value, kind: ColKind) -> Value {
             },
             _ => Value.Real(0.0),
         },
+        .Bool => match v {
+            .Int(n) => Value.Int(if n != 0 { 1 } else { 0 }),
+            .Real(x) => Value.Int(if x != 0.0 { 1 } else { 0 }),
+            .Text(t) => Value.Int(if t == "1" || ci_eq(t, "true") { 1 } else { 0 }),
+            .Null => Value.Null,
+            _ => Value.Int(0),
+        },
+        .Uuid => match v {
+            .Blob(b) => if b.len() == 16 { Value.Blob(b.clone()) } else { Value.Null },
+            .Text(t) => match parse_uuid_text(t) {
+                .Some(b) => Value.Blob(b),
+                .None => Value.Null,
+            },
+            .Null => Value.Null,
+            _ => Value.Null,
+        },
         .Text => Value.Text(Value.render(v)),
         .Blob => match v {
             .Blob(b) => Value.Blob(b.clone()),
@@ -6066,7 +6240,15 @@ priv fn scalar_cast(v: Value, kind: ColKind) -> Value {
     }
 }
 
-priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, name: str, args: Vec<u64>, params: Vec<Value>) -> Value fails { Error } {
+priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, name: str, args: Vec<u64>, params: Vec<Value>) -> Value needs { ShmLockSys } fails { Error } {
+    if ci_eq(name, "uuidv4") {
+        if args.len() != 0 { fail Error.Sql { msg: "uuidv4() expects 0 arguments" } }
+        return Value.Text(format_uuid(uuid_v4_bytes().view_of()))
+    }
+    if ci_eq(name, "uuidv7") {
+        if args.len() != 0 { fail Error.Sql { msg: "uuidv7() expects 0 arguments" } }
+        return Value.Text(format_uuid(uuid_v7_bytes().view_of()))
+    }
     if ci_eq(name, "last_insert_rowid") {
         if args.len() != 0 { fail Error.Sql { msg: "last_insert_rowid() expects 0 arguments" } }
         return Value.Int(scope.last_rowid)
@@ -6242,12 +6424,12 @@ priv fn validate_agg_call_scope(scope: ColumnScope, call: AggCall) -> () fails {
     let ci = scope_col_index(scope, call.col)?
     match call.func {
         .Sum => {
-            if !(scope.cols[ci].kind is .Int) && !(scope.cols[ci].kind is .Real) {
+            if !col_kind_is_int(scope.cols[ci].kind) && !(scope.cols[ci].kind is .Real) {
                 fail Error.Sql { msg: "SUM requires a numeric column" }
             }
         },
         .Avg => {
-            if !(scope.cols[ci].kind is .Int) && !(scope.cols[ci].kind is .Real) {
+            if !col_kind_is_int(scope.cols[ci].kind) && !(scope.cols[ci].kind is .Real) {
                 fail Error.Sql { msg: "AVG requires a numeric column" }
             }
         },
@@ -6299,7 +6481,7 @@ priv fn validate_nonagg_order(scope: ColumnScope, projections: Vec<ProjItem>, ou
     }
 }
 
-priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, out_names: Vec<str>, key: OrderKey, row: Vec<Value>, proj_subs: Vec<Vec<SubEval>>, key_subs: Vec<SubEval>, params: Vec<Value>) -> Value fails { Error } {
+priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, out_names: Vec<str>, key: OrderKey, row: Vec<Value>, proj_subs: Vec<Vec<SubEval>>, key_subs: Vec<SubEval>, params: Vec<Value>) -> Value needs { ShmLockSys } fails { Error } {
     match key {
         .Column { name } => {
             match scope_col_opt(scope, name) {
@@ -6356,7 +6538,7 @@ priv fn validate_agg_order(scope: ColumnScope, out_names: Vec<str>, group_by: Ve
     }
 }
 
-priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: Vec<u64>, projections: Vec<ProjItem>, out_names: Vec<str>, out_row: Vec<Value>, key: OrderKey, expr_subs: Vec<SubEval>, params: Vec<Value>) -> Value fails { Error } {
+priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: Vec<u64>, projections: Vec<ProjItem>, out_names: Vec<str>, out_row: Vec<Value>, key: OrderKey, expr_subs: Vec<SubEval>, params: Vec<Value>) -> Value needs { ShmLockSys } fails { Error } {
     match key {
         .Column { name } => {
             let alias_found = false
@@ -6742,7 +6924,7 @@ priv fn join_pk_left_index(scope: ColumnScope, ji: u64, join_cond: Where, ti: u6
                 matched = true
             }
             if !matched { return .None }
-            if !(scope.cols[other_idx].kind is .Int) { return .None }
+            if !col_kind_is_int(scope.cols[other_idx].kind) { return .None }
             .Some(other_idx)
         },
         _ => .None,
@@ -6844,7 +7026,7 @@ priv fn explain_base_access(catalog: Catalog, ti: u64, label: str, scope: Column
                 let ci0 = ci_list[0]
                 let kind = cols[ci0].kind
                 if !(kind is .Real) && !(kind is .Blob) {
-                    let irk = if kind is .Int { key_range(ci0, preds, pred_idx) } else { text_key_range(ci0, preds, pred_idx) }
+                    let irk = if col_kind_is_int(kind) { key_range(ci0, preds, pred_idx) } else { text_key_range(ci0, preds, pred_idx) }
                     if irk.empty { return "SEARCH ${label} USING INDEX ${iname} (${cols[ci0].name} empty)" }
                     if irk.narrowed { return "SEARCH ${label} USING INDEX ${iname} (${cols[ci0].name}${explain_range_op(irk)})" }
                 }
@@ -6853,7 +7035,7 @@ priv fn explain_base_access(catalog: Catalog, ti: u64, label: str, scope: Column
                     let ci0 = ci_list[0]
                     let kind = cols[ci0].kind
                     if !(kind is .Real) && !(kind is .Blob) {
-                        let irk = if kind is .Int { key_range(ci0, preds, pred_idx) } else { text_key_range(ci0, preds, pred_idx) }
+                        let irk = if col_kind_is_int(kind) { key_range(ci0, preds, pred_idx) } else { text_key_range(ci0, preds, pred_idx) }
                         if irk.empty { return "SEARCH ${label} USING INDEX ${iname} (${cols[ci0].name} empty)" }
                         if irk.narrowed { return "SEARCH ${label} USING INDEX ${iname} (${cols[ci0].name}${explain_range_op(irk)})" }
                     }
@@ -7162,13 +7344,13 @@ priv fn order_index_plan_for(scope: ColumnScope, base_ti: u64, catalog: Catalog,
             let ci_list = catalog.indexes[ii].cols.clone()
             if ci_list.len() > 0 {
                 let first_kind = cols[ci_list[0]].kind
-                if first_kind is .Int {
+                if col_kind_is_int(first_kind) {
                     // All indexed columns must be NOT NULL to include NULL table rows.
                     let safe = true
                     let sk: u64 = 0
                     while sk < ci_list.len() {
                         let sci = ci_list[sk]
-                        if !(cols[sci].kind is .Int) || (!cols[sci].not_null && sci != catalog.tables[base_ti].pk_col) {
+                        if !col_kind_is_int(cols[sci].kind) || (!cols[sci].not_null && sci != catalog.tables[base_ti].pk_col) {
                             safe = false
                             break
                         }
@@ -7358,12 +7540,12 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                     ci = c
                     match call.func {
                         .Sum => {
-                            if !(all_cols[c].kind is .Int) && !(all_cols[c].kind is .Real) {
+                            if !col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real) {
                                 fail Error.Sql { msg: "SUM requires a numeric column" }
                             }
                         },
                         .Avg => {
-                            if !(all_cols[c].kind is .Int) && !(all_cols[c].kind is .Real) {
+                            if !col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real) {
                                 fail Error.Sql { msg: "AVG requires a numeric column" }
                             }
                         },
@@ -7402,12 +7584,12 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                     let c = having_col_map[hi].left
                     match call.func {
                         .Sum => {
-                            if !(all_cols[c].kind is .Int) && !(all_cols[c].kind is .Real) {
+                            if !col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real) {
                                 fail Error.Sql { msg: "SUM requires a numeric column" }
                             }
                         },
                         .Avg => {
-                            if !(all_cols[c].kind is .Int) && !(all_cols[c].kind is .Real) {
+                            if !col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real) {
                                 fail Error.Sql { msg: "AVG requires a numeric column" }
                             }
                         },
@@ -7808,8 +7990,14 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             let j: u64 = 0
             while j < projections.len() {
                 match projections[j] {
-                    .Col { idx } => out_row.push(row[idx].clone()),
-                    .Merge { left, right } => out_row.push(coalesced_value(row, left, right)),
+                    .Col { idx } => {
+                        let v = row[idx].clone()
+                        if scope.cols[idx].kind is .Uuid { out_row.push(uuid_project(move v)) } else { out_row.push(v) }
+                    },
+                    .Merge { left, right } => {
+                        let v = coalesced_value(row, left, right)
+                        if scope.cols[left].kind is .Uuid { out_row.push(uuid_project(move v)) } else { out_row.push(v) }
+                    },
                     .Agg { call: _, ci: _ } => fail Error.Corrupt,
                     .Expr { expr } => out_row.push(eval_scalar_plain(scope, expr, row, proj_subs[j], params)?),
                 }
@@ -7898,11 +8086,12 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                     match projections[pi] {
                         .Col { idx } => {
                             if grp.len() == 0 { fail Error.Sql { msg: "non-aggregate column in empty group" } }
-                            out_row.push(matched[grp[0]][idx].clone())
+                            let v = matched[grp[0]][idx].clone()
+                            if scope.cols[idx].kind is .Uuid { out_row.push(uuid_project(move v)) } else { out_row.push(v) }
                         },
                         .Merge { left, right } => {
                             if grp.len() == 0 { fail Error.Sql { msg: "non-aggregate column in empty group" } }
-                            out_row.push(coalesced_value(matched[grp[0]], left, right))
+                            if scope.cols[left].kind is .Uuid { out_row.push(uuid_project(move coalesced_value(matched[grp[0]], left, right))) } else { out_row.push(coalesced_value(matched[grp[0]], left, right)) }
                         },
                         .Agg { call, ci } => {
                             out_row.push(eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?)

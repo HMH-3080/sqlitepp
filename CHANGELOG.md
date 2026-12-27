@@ -42,6 +42,15 @@ releases.
 - `--bench-profile` commit breakdown reports `crc`, `wal_write` and `idx_write`
   time spent inside the publish lock (WAL batch checksum/assembly, WAL append,
   WAL-index append).
+- Strict types phase 1 (F2 steps 1-4): `BOOLEAN` columns (strict 0/1
+  storage with `TRUE`/`FALSE` literals and rejection of other values),
+  `UUID` columns (canonical hyphenated text parsed to 16-byte BLOB storage,
+  canonical text projection, text-literal equality, invalid input
+  rejected), `uuidv4()`/`uuidv7()` SQL functions (v7 monotonic within the
+  process and clamped against clock rollback), and restricted dynamic
+  column defaults `DEFAULT (uuidv4())`, `DEFAULT (uuidv7())`, and
+  `DEFAULT CURRENT_TIMESTAMP` evaluated per inserted row and persisted in
+  the catalog.
 - Shared freelist published in shm (Pass 4 C2b): a 65536-entry free-page
   stack and 4096-entry returned-claims stack in the append-only shm v3
   layout (593920 bytes); shared allocations pop unique pages under the

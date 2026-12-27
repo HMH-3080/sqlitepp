@@ -63,6 +63,10 @@ pub shareable extern service ShmLockSys {
     fn pid_alive(pid: u32) -> i32 = "sqlpp_pid_alive";
     fn now_ns() -> u64 = "sqlpp_now_ns";
     fn sleep_us(us: u64) -> i32 = "sqlpp_sleep_us";
+    fn unix_ms() -> u64 = "sqlpp_unix_ms";
+    fn random_u64() -> u64 = "sqlpp_random_u64";
+    fn uuid_v7_hi() -> u64 = "sqlpp_uuid_v7_hi";
+    fn uuid_v7_lo() -> u64 = "sqlpp_uuid_v7_lo";
 }
 
 /// File-backed snapshot registry geometry (slots of 24 bytes: active u32,

@@ -21,6 +21,7 @@ pub struct ColSpec {
     pub not_null: bool
     pub unique: bool
     pub default_value: Option<Value> = .None
+    pub default_dynamic: u8 = 0
     pub autoinc: bool = false
     pub checks: Vec<str> = []
     pub ref_table: str = ""
@@ -435,7 +436,8 @@ priv fn scalar_func_supported(name: str) -> bool {
     ci_eq(name, "substr") || ci_eq(name, "substring") || ci_eq(name, "trim") ||
     ci_eq(name, "ltrim") || ci_eq(name, "rtrim") || ci_eq(name, "abs") ||
     ci_eq(name, "round") || ci_eq(name, "coalesce") || ci_eq(name, "ifnull") ||
-    ci_eq(name, "nullif") || ci_eq(name, "last_insert_rowid")
+    ci_eq(name, "nullif") || ci_eq(name, "last_insert_rowid") ||
+    ci_eq(name, "uuidv4") || ci_eq(name, "uuidv7")
 }
 
 priv fn parse_scalar_primary(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {
@@ -515,7 +517,7 @@ priv fn parse_scalar_primary(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 f
     }
     // BLOB/string/number/NULL/? literal
     let kind = p.toks[p.pos].kind
-    let can_lit = kind is .Str || kind is .Number || tok_is_word(p, "NULL") || tok_is_sym(p, "?") ||
+    let can_lit = kind is .Str || kind is .Number || tok_is_word(p, "NULL") || tok_is_word(p, "TRUE") || tok_is_word(p, "FALSE") || tok_is_sym(p, "?") ||
         (kind is .Word && ci_eq(p.toks[p.pos].text, "X") && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].kind is .Str)
     if can_lit {
         let v = parse_literal(mut p)?
@@ -835,6 +837,14 @@ priv fn parse_literal(mut p: Parser) -> Value fails { Error } {
     if tok_is_word(p, "NULL") {
         p.pos += 1
         return Value.Null
+    }
+    if tok_is_word(p, "TRUE") {
+        p.pos += 1
+        return Value.Int(1)
+    }
+    if tok_is_word(p, "FALSE") {
+        p.pos += 1
+        return Value.Int(0)
     }
     if tok_is_sym(p, "-") {
         p.pos += 1
@@ -1424,6 +1434,10 @@ priv fn parse_col_kind(mut p: Parser) -> ColKind fails { Error } {
         .Real
     } else if ci_eq(tname, "BLOB") {
         .Blob
+    } else if ci_eq(tname, "BOOLEAN") || ci_eq(tname, "BOOL") {
+        .Bool
+    } else if ci_eq(tname, "UUID") {
+        .Uuid
     } else {
         fail Error.Sql { msg: "unsupported column type: $tname" }
     }
@@ -1570,6 +1584,7 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
             let unique = false
             let autoinc = false
             let default_value: Option<Value> = .None
+            let default_dynamic: u8 = 0
             let checks: Vec<str> = []
             let ref_table: str = ""
             let ref_col: str = ""
@@ -1594,12 +1609,27 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
                     autoinc = true
                 } else if tok_is_word(p, "DEFAULT") {
                     p.pos += 1
-                    let dv = parse_literal(mut p)?
-                    match dv {
-                        .Param(_) => fail Error.Sql { msg: "DEFAULT requires a literal value" },
-                        _ => {},
+                    if tok_is_word(p, "CURRENT_TIMESTAMP") {
+                        p.pos += 1
+                        default_dynamic = 3
+                    } else if tok_is_sym(p, "(") {
+                        p.pos += 1
+                        let fname = take_name(mut p)?
+                        if !ci_eq(fname, "uuidv4") && !ci_eq(fname, "uuidv7") {
+                            fail Error.Sql { msg: "unsupported DEFAULT expression: $fname" }
+                        }
+                        expect_sym(mut p, "(")?
+                        expect_sym(mut p, ")")?
+                        expect_sym(mut p, ")")?
+                        default_dynamic = if ci_eq(fname, "uuidv4") { 1 } else { 2 }
+                    } else {
+                        let dv = parse_literal(mut p)?
+                        match dv {
+                            .Param(_) => fail Error.Sql { msg: "DEFAULT requires a literal value" },
+                            _ => {},
+                        }
+                        default_value = .Some(dv)
                     }
-                    default_value = .Some(dv)
                 } else if tok_is_word(p, "CHECK") {
                     checks.push(parse_check_sql(mut p)?)
                 } else if tok_is_word(p, "REFERENCES") {
@@ -1612,7 +1642,7 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
             }
             cols.push(ColSpec {
                 name: cname, kind, primary, not_null, unique,
-                default_value, autoinc, checks, ref_table, ref_col,
+                default_value, default_dynamic, autoinc, checks, ref_table, ref_col,
             })
         }
         if tok_is_sym(p, ",") {

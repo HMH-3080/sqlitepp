@@ -23,9 +23,16 @@ priv const FREE_HEADER: u64 = 16
 @derive(Copy, Eq)
 pub enum ColKind {
     Int
+    Bool
     Text
     Real
     Blob
+    Uuid
+}
+
+/// Whether a column kind stores integers (BOOLEAN is a strict INT 0/1).
+pub fn col_kind_is_int(kind: ColKind) -> bool {
+    kind is .Int || kind is .Bool
 }
 
 /// A SQL value: NULL, a 64-bit integer, or a UTF-8 text string.
@@ -96,6 +103,49 @@ priv fn hex_nibble(c: u8) -> Option<u8> {
     else { .None }
 }
 
+/// Canonical lowercase UUID text (8-4-4-4-12) from 16 big-endian bytes.
+pub fn format_uuid(bytes: [u8]) -> str {
+    if bytes.len() != 16 { return "" }
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    let i: u64 = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let b = bytes[i]
+        let hi: u64 = (b >> 4).to_u64()
+        let lo: u64 = (b & 0x0f).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+        i += 1
+    }
+    out
+}
+
+/// Parses canonical/hyphenated 36-char UUID text (either hex case) into 16
+/// big-endian bytes; rejects wrong length, dash positions, or non-hex digits.
+pub fn parse_uuid_text(s: str) -> Option<Vec<u8>> {
+    if s.len() != 36 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 36 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return .None }
+            i += 1
+            continue
+        }
+        let hi = hex_nibble(c)
+        let hv = match hi { .Some(v) => v, .None => return .None }
+        if i + 1 >= 36 { return .None }
+        let lo = hex_nibble(s.byte(i + 1))
+        let lv = match lo { .Some(v) => v, .None => return .None }
+        out.push((hv << 4) | lv)
+        i += 2
+    }
+    if out.len() != 16 { return .None }
+    .Some(out)
+}
+
 /// Text form used by the CLI: NULL, integer, REAL, blob hex literal, or string.
 pub fn Value.render(v: Value) -> str {
     match v {
@@ -118,6 +168,9 @@ pub struct Column {
     pub not_null: bool
     pub unique: bool
     pub default_value: Option<Value> = .None
+    /// Dynamic default kind (0 literal/none, 1 uuidv4(), 2 uuidv7(),
+    /// 3 CURRENT_TIMESTAMP); catalog tags 6/7/8.
+    pub default_dynamic: u8 = 0
 }
 
 pub struct ForeignKey {
@@ -374,9 +427,11 @@ pub fn page_cell(p: std.bytes.Bytes, index: u64) -> std.bytes.Bytes fails { Erro
 priv fn kind_byte(kind: ColKind) -> u8 {
     match kind {
         .Int => 1,
+        .Bool => 5,
         .Text => 2,
         .Real => 3,
         .Blob => 4,
+        .Uuid => 6,
     }
 }
 
@@ -400,30 +455,34 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
             out.push_byte(kind_byte(c.kind))
             let flags: u8 = (if c.not_null { 1 } else { 0 }) | (if c.unique { 2 } else { 0 })
             out.push_byte(flags)
-            match c.default_value {
-                .None => out.push_byte(0),
-                .Some(v) => match v {
-                    .Null => out.push_byte(1),
-                    .Int(n) => {
-                        out.push_byte(2)
-                        out.push_u64_le(n.to_u64())
+            if c.default_dynamic != 0 {
+                out.push_byte(5 + c.default_dynamic)
+            } else {
+                match c.default_value {
+                    .None => out.push_byte(0),
+                    .Some(v) => match v {
+                        .Null => out.push_byte(1),
+                        .Int(n) => {
+                            out.push_byte(2)
+                            out.push_u64_le(n.to_u64())
+                        },
+                        .Text(txt) => {
+                            out.push_byte(3)
+                            out.push_u32_le(txt.len().to_u32())
+                            out.push_str(txt)
+                        },
+                        .Real(x) => {
+                            out.push_byte(4)
+                            out.push_u64_le(std.f64.to_bits(x))
+                        },
+                        .Blob(b) => {
+                            out.push_byte(5)
+                            out.push_u32_le(b.len().to_u32())
+                            out.push_bytes(b.view_of())
+                        },
+                        .Param(_) => out.push_byte(0),
                     },
-                    .Text(txt) => {
-                        out.push_byte(3)
-                        out.push_u32_le(txt.len().to_u32())
-                        out.push_str(txt)
-                    },
-                    .Real(x) => {
-                        out.push_byte(4)
-                        out.push_u64_le(std.f64.to_bits(x))
-                    },
-                    .Blob(b) => {
-                        out.push_byte(5)
-                        out.push_u32_le(b.len().to_u32())
-                        out.push_bytes(b.view_of())
-                    },
-                    .Param(_) => out.push_byte(0),
-                },
+                }
             }
         }
         out.push_u16_le(t.checks.len().to_u16())
@@ -549,6 +608,10 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
                 .Real
             } else if kb == 4 {
                 .Blob
+            } else if kb == 5 {
+                .Bool
+            } else if kb == 6 {
+                .Uuid
             } else {
                 fail Error.Corrupt
             }
@@ -556,10 +619,17 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
             let flags = page.byte(pos)
             pos += 1
             let default_value: Option<Value> = .None
+            let default_dynamic: u8 = 0
             if pos >= page.len() { fail Error.Corrupt }
             let dtag = page.byte(pos)
             pos += 1
-            if dtag == 1 {
+            if dtag == 6 {
+                default_dynamic = 1
+            } else if dtag == 7 {
+                default_dynamic = 2
+            } else if dtag == 8 {
+                default_dynamic = 3
+            } else if dtag == 1 {
                 default_value = .Some(Value.Null)
             } else if dtag == 2 {
                 let raw = take_u64(page, mut pos)?
@@ -589,6 +659,7 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
                 not_null: (flags & 1) != 0,
                 unique: (flags & 2) != 0,
                 default_value,
+                default_dynamic,
             })
             ci += 1
         }
