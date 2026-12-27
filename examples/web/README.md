@@ -125,24 +125,24 @@ btrfs NVMe directory (`--dir`). SQLite3 app uses WAL/FULL/`busy_timeout=5000`/
 `BEGIN IMMEDIATE`. Both runs verified balance conservation (`3,000,000,000`),
 checkpoint during traffic, binary backup + restore.
 
-| stack (16 workers × 3,000 VUs × 5 s Express; 10 s median-3 FastAPI, mixed, NVMe) | Sqlite++ | SQLite3 | ratio |
+| stack (16 workers × 3,000 VUs × 5 s Express; 60 s FastAPI, mixed, NVMe) | Sqlite++ | SQLite3 | ratio |
 |---|---:|---:|---:|
 | Express requests | **13,199** | 5,225 | **2.53×** |
 | Express req/s | **2,028** | 601 | **3.38×** |
 | Express failed checks | **0** (0.00%) | 12 (0.22%) | — |
 | Express avg / p95 / max | **1.15 s / 5.16 s / 6.13 s** | 3.33 s / 5.97 s / 8.34 s | avg 2.90× lower |
 | Express orders created | **2,637** | 1,042 | 2.53× |
-| FastAPI requests (latest 10 s median of 3) | **~22,489** | ~7,904 | **2.84×** |
-| FastAPI req/s | **1,925** | 373 | **5.16×** |
+| FastAPI requests (latest 60 s run) | **114,719** | 20,970 | **5.47×** |
+| FastAPI req/s | **1,819** | 294 | **6.19×** |
 | FastAPI failed checks | **0** (0.00%) | 0 (0.00%) | — |
-| FastAPI avg / p95 / max | **1.40 s / 2.92 s / 4.27 s** | 5.83 s / 15.92 s / 19.75 s | avg 4.16× lower |
-| FastAPI orders created | **4,730** | 2,807 | 1.68× |
+| FastAPI avg / p95 / max | **1.58 s / 2.97 s / 5.59 s** | 9.34 s / 26.86 s / 40.10 s | avg 5.91× lower |
+| FastAPI orders created | **23,467** | 4,736 | 4.95× |
 | balance/checkpoint/backup | PASS | PASS | — |
 
 FastAPI Sqlite++ result is after removing the global `threading.RLock` and using
 a per-worker connection pool (`SQLPP_CONN_POOL`, default 2; uvicorn 16 workers ×
-2 = 32 writers). Latest 10 s median-of-3 refresh measured 1,925 vs 373 req/s
-(p95 2.92 s vs 15.92 s); Express rows above are the earlier 5 s recorded run.
+2 = 32 writers). Latest 60 s run measured 1,819 vs 294 req/s
+(p95 2.97 s vs 26.86 s); Express rows above are the earlier 5 s recorded run.
 Both stacks crossed the k6 p95<1.5s threshold because 3,000 VUs saturate the
 local 12-core host; this is a contention/soak stress example, not a latency SLO
 benchmark. Reproduce:

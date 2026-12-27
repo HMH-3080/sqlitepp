@@ -12,26 +12,24 @@ consumption, same workload sequence for both engines).
 blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
 cd examples/go_stress_bench
 CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
-  --writers 16 --clients 3000 --duration 5s --repeat 3 --order alternate \
+  --writers 16 --clients 3000 --duration 60s --repeat 1 --order alternate \
   --seed 42 --dir /path/on/NVMe
 ```
 
 ## Local NVMe results (latest refresh 2026-12-27)
 
 Encrypted btrfs, zstd:3, ~88% full; 12 logical cores. 16 writers × **3,000**
-client goroutines, **5 s** requested window, median of 3, alternating engine
-order; all invariants OK, 0 failures, temp files removed (0 leftover; ~28 GiB
-free):
+client goroutines, **60 s** requested window; all invariants OK, 0 failures,
+temp files removed (0 leftover; ~28 GiB free):
 
 | engine | req/s | requests | reads/writes | retries | p50 | p95 | p99 | max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **1,914** (1,838/1,914/2,020) | 13,010 | 7,152 / 5,858 | ~591 | 1.46 s | **1.80 s** | 3.01 s | **4.45 s** | OK |
-| SQLite3 Go | 425 (271/425/446) | 5,294 | 2,906 / 2,388 | ~8 | 4.38 s | 11.36 s | 12.20 s | 12.62 s | OK |
-| ratio | **4.50×** | | | | | **6.31× lower** | | **2.84× lower** | |
+| Sqlite++ | **1,012** | 65,462 | 35,978 / 29,484 | 4,932 | 2.79 s | **4.70 s** | 6.83 s | **15.96 s** | OK |
+| SQLite3 Go | 331 | 22,802 | 12,567 / 10,235 | 9 | 5.93 s | 25.40 s | 37.77 s | 67.38 s | OK |
+| ratio | **3.05×** | | | | | **5.41× lower** | | **4.22× lower** | |
 
-Earlier 2 s refresh recorded 1,938 vs 452 req/s (4.28×, p95 1.80 vs 7.81 s);
-pass 3 recorded 2,364 vs 410 req/s (5.77×); host variance on this noisy
-encrypted btrfs volume is ~±7–15%.
+Earlier shorter refreshes recorded 1,914–2,364 vs 410–452 req/s (4.28–5.77×);
+host variance on this noisy encrypted btrfs volume is ~±7–15%.
 
 History: before pass 1 the same harness gave Sqlite++ **911 req/s**, p95 4.86 s,
 retries 953 (2.12× vs SQLite3 Go 429 req/s). Pass 1 (catalog/session caches,

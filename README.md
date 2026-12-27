@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-148%20Blood%20%2B%2044%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-149%20Blood%20%2B%2044%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="CI" src="https://github.com/HMH-3080/sqlitepp/actions/workflows/ci.yml/badge.svg">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
@@ -83,36 +83,37 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 | Express | req/s | **2,028** | 601 | **3.38×** |
 | Express | failed checks | **0** | 12 (0.22%) | — |
 | Express | avg / p95 latency | **1.15 s / 5.16 s** | 3.33 s / 5.97 s | avg 2.90× lower |
-| FastAPI | req/s | **1,925** | 373 | **5.16×** |
+| FastAPI | req/s | **1,819** | 294 | **6.19×** |
 | FastAPI | failed checks | **0** | 0 | — |
-| FastAPI | avg / p95 latency | **1.40 s / 2.92 s** | 5.83 s / 15.92 s | avg 4.16× lower |
+| FastAPI | avg / p95 latency | **1.58 s / 2.97 s** | 9.34 s / 26.86 s | avg 5.91× lower |
 
-Latest NVMe refresh (2026-12-27): FastAPI 16 workers × 3,000 VUs × **10 s**, median of 3 alternating runs, measured 1,925 vs 373 req/s (5.16×), p95 2.92 s vs 15.92 s; Express row is the earlier recorded NVMe run.
+Latest NVMe run (2026-12-27): FastAPI 16 workers × 3,000 VUs × **60 s**, measured 1,819 vs 294 req/s (6.19×), p95 2.97 s vs 26.86 s; Express row is the earlier recorded NVMe run.
 
 Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host (FastAPI Sqlite++ p95 1.53 s after removing the global RLock via a per-worker pool). Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, **5-second window**, median of 3 alternating runs. Latest NVMe refresh (2026-12-27): Sqlite++ **1,914 req/s** (1,838/1,914/2,020), p50 1.46 s, p95 **1.80 s**, max 4.45 s, retries ~591, 0 failures, invariants OK vs SQLite3 Go 425 req/s (271/425/446), p50 4.38 s, p95 11.36 s, max 12.62 s = **4.50× throughput / 6.31× lower p95**. The earlier 2s refresh measured 1,938 vs 452 (4.28×), and pass 3 measured 2,364 vs 410 (5.77×); run-to-run NVMe spread is ~±7–15% on this noisy encrypted host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised paired 20k tmpfs mixed throughput ~2.0×. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, **60-second window** per engine. Latest NVMe run (2026-12-27): Sqlite++ **1,012 req/s** (65,462 requests), p50 2.79 s, p95 **4.70 s**, max 15.96 s, retries 4,932, 0 failures, invariants OK vs SQLite3 Go 331 req/s (22,802 requests), p50 5.93 s, p95 25.40 s, max 67.38 s = **3.05× throughput / 5.41× lower p95**. Earlier shorter refreshes recorded 1,914–2,364 vs 410–452 req/s (4.28–5.77×); run-to-run NVMe spread is ~±7–15% on this noisy encrypted host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised paired 20k tmpfs mixed throughput ~2.0×. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Realistic mixed OLTP + analytics workload — `/tmp` tmpfs (steady-state, startup-excluded)
 
-`examples/real_workload_bench.py`: 4 worker processes × 5000 requests (20,000
-total; 55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order
-transactions with balance+stock updates and insert), `--warmup 20` rolled back
-behind a ready/go barrier so interpreter startup/import/connect/shutdown are
-excluded from timing; Python driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE`
-+ `busy_timeout=5000`, `--seed 42`. Latest read-path pass (`perf/read-gap`,
-commit `6c3e6ae`; single same-host 20k pair; host variance is significant):
+`examples/real_workload_bench.py`: 4 worker processes for **60 seconds** each
+(55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order
+transactions with balance+stock updates and insert; the orders table grows
+during the run), `--warmup 20` rolled back behind a ready/go barrier so
+interpreter startup/import/connect/shutdown are excluded from timing; Python
+driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE` + `busy_timeout=5000`,
+`--seed 42` (duration mode verifies per-engine invariants):
 
-| engine | req/s (median of 3) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
+| engine | req/s (60 s) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
 |---|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **5,988** | 11,007 | 8,993 | 100 | 0.14 / 5.15 ms | 0.19 / 0.44 ms | OK |
-| SQLite3 WAL | 12,121 | 11,007 | 8,993 | 0 | 0.02 / 2.24 ms | 0.04 / 1.13 ms | OK |
-| ratio | **0.49×** | | | | | | |
+| Sqlite++ | **1,637** | 53,970 | 44,295 | 2,371 | 0.27 / 24.68 ms | 0.20 / 0.66 ms | OK |
+| SQLite3 WAL | 2,529 | 83,451 | 68,391 | 0 | 0.05 / 17.69 ms | 0.04 / 0.27 ms | OK |
+| ratio | **0.65×** | | | | | | |
 
-The paired baseline `ccf6aef` on the same 4×5,000 median-of-3 harness measured
-2,965 vs 12,536 req/s (0.24×; read p50/p95 0.65/8.48 ms, write p50 0.31 ms),
-so the pass delivered **~2.02× Sqlite++ throughput** (ratio 0.24×→0.49×; read
-p50 0.65→0.14 ms, read p95 8.48→5.15 ms, write p50 0.31→0.19 ms). Cross-engine final tables are
+On the fixed 20,000-request paired comparison (median of 3), the read-path
+pass delivered **~2.02× Sqlite++ throughput** (2,965→5,988 req/s; ratio vs
+SQLite3 0.24×→0.49×; read p50 0.65→0.14 ms, read p95 8.48→5.15 ms, write p50
+0.31→0.19 ms). In 60-second duration mode the growing orders table makes later
+grouped/correlated scans heavier for both engines. Cross-engine final tables are
 identical on every repeat. The read-path pass adds correlated index planning,
 ordered PK-join LIMIT early stop, hash/simple-column aggregate fast paths,
 simple single-table SELECT/B-tree leaf/insert fast paths, unchanged-index

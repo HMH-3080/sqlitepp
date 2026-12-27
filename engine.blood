@@ -525,22 +525,69 @@ priv fn return_shared_free_claims(e: view Engine, ids: Vec<u64>, gen: u64) needs
     }
 }
 
+/// Whether `id` was already a FREE page at `tx.snapshot`. A page freed by a
+/// commit newer than the snapshot may still be referenced as live content
+/// (overflow chain, leaf) by that snapshot, so reusing it in this transaction
+/// would make snapshot reads return this transaction's dirty bytes instead.
+/// Such pages are deferred to the ret stack for newer snapshots.
+priv fn page_is_free_at_snapshot(e: view Engine, mut tx: WriteTx, id: u64) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let res: Result<bool, Error> = try {
+        let data = tx.read(e, id)?
+        let _ = decode_free_page(std.bytes.Bytes.from_vec(move data))?
+        .Ok(true)
+    } catch { err => .Err(err) }
+    match res {
+        .Ok(v) => v,
+        .Err(Error.NotFound) => false,
+        .Err(Error.StaleSnapshot) => false,
+        .Err(Error.Corrupt) => false,
+        .Err(err) => fail err,
+    }
+}
+
 /// Shared-mode freelist allocation: pops one page from the shared ret stack
 /// (pages returned by failed transactions) or the chain-ordered free stack
 /// under the main lock, recording it in the transaction for rollback return.
-/// Returns 0 when no free page is available (caller extends the file).
+/// Only pages that were already FREE at this transaction's snapshot may be
+/// reused; newer frees are deferred (bounded scan) and the caller extends
+/// the file when none qualifies. Returns 0 when no page is available.
 pub fn Engine.claim_shared_free_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if !e.shared || e.shm_ptr == 0 { return 0 }
-    shared_lock(e)?
     let ptr = e.shm_ptr
-    let id: u64 = ShmLockSys.free_pop_ret(ptr)
-    if id == 0 { id = ShmLockSys.free_pop(ptr) }
-    if id != 0 {
-        tx.free_claimed.push(id)
-        tx.free_claim_gen = ShmLockSys.free_gen(ptr)
+    let skipped: Vec<u64> = []
+    let tries: u64 = 0
+    while tries < 256 {
+        tries += 1
+        shared_lock(e)?
+        let id: u64 = ShmLockSys.free_pop_ret(ptr)
+        if id == 0 { id = ShmLockSys.free_pop(ptr) }
+        let gen_at_pop: u64 = if id != 0 { ShmLockSys.free_gen(ptr) } else { 0u64 }
+        shared_unlock(e)
+        if id == 0 { break }
+        if page_is_free_at_snapshot(e, mut tx, id)? {
+            shared_lock(e)?
+            let si: u64 = skipped.len()
+            while si > 0 {
+                let _ = ShmLockSys.free_push_ret(ptr, skipped[si - 1])
+                si -= 1
+            }
+            tx.free_claimed.push(id)
+            tx.free_claim_gen = gen_at_pop
+            shared_unlock(e)
+            return id
+        }
+        skipped.push(id)
     }
-    shared_unlock(e)
-    id
+    if skipped.len() > 0 {
+        shared_lock(e)?
+        let si: u64 = skipped.len()
+        while si > 0 {
+            let _ = ShmLockSys.free_push_ret(ptr, skipped[si - 1])
+            si -= 1
+        }
+        shared_unlock(e)
+    }
+    0
 }
 
 priv struct FreeCommitPlan {
