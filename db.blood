@@ -386,6 +386,10 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
                     .Real => out.push("REAL"),
                     .Blob => out.push("BLOB"),
                     .Uuid => out.push("UUID"),
+                    .Date => out.push("DATE"),
+                    .Time => out.push("TIME"),
+                    .Timestamp => out.push("TIMESTAMP"),
+                    .Json => out.push("JSON"),
                 }
                 if catalog.tables[i].pk_col == j { out.push(" PRIMARY KEY") }
                 if cols[j].not_null { out.push(" NOT NULL") }
@@ -1465,6 +1469,24 @@ priv fn coerce_value(v: Value, kind: ColKind, col_name: str) -> Value fails { Er
                 .Some(b) => Value.Blob(b),
                 .None => fail Error.Sql { msg: "invalid UUID for column $col_name" },
             }
+        } else if kind is .Date {
+            match tv_canonical_date(t) {
+                .Some(s) => Value.Text(s),
+                .None => fail Error.Sql { msg: "invalid DATE for column $col_name" },
+            }
+        } else if kind is .Time {
+            match tv_canonical_time(t) {
+                .Some(s) => Value.Text(s),
+                .None => fail Error.Sql { msg: "invalid TIME for column $col_name" },
+            }
+        } else if kind is .Timestamp {
+            match tv_canonical_timestamp(t) {
+                .Some(s) => Value.Text(s),
+                .None => fail Error.Sql { msg: "invalid TIMESTAMP for column $col_name" },
+            }
+        } else if kind is .Json {
+            if !json_validate(t) { fail Error.Sql { msg: "invalid JSON for column $col_name" } }
+            Value.Text(t.clone())
         } else {
             fail Error.Sql { msg: "type mismatch for column $col_name" }
         },
@@ -1524,6 +1546,105 @@ priv fn append_pad(mut out: str, v: u64, width: u64) {
     let i: u64 = 0
     while i < pad { out.push("0"); i += 1 }
     out.push(tmp)
+}
+
+/// Parses a SQL date/time function time-value argument: text via ISO parser,
+/// `now`, or numeric Julian day (SQLite behaviour unless `unixepoch` modifier).
+priv fn temporal_arg_ms(v: Value, epoch_seconds: bool) -> Option<i64> needs { ShmLockSys } {
+    match v {
+        .Text(t) => {
+            let s = std.text.trim(t)
+            if ci_eq(s, "now") { return .Some(ShmLockSys.unix_ms().to_i64()) }
+            tv_parse_datetime(s)
+        },
+        .Int(n) => if epoch_seconds { .Some(n * 1000i64) } else { .Some(tv_ms_from_julian(n.to_f64())) },
+        .Real(x) => if epoch_seconds { .Some((x * 1000.0).to_i64()) } else { .Some(tv_ms_from_julian(x)) },
+        _ => .None,
+    }
+}
+
+/// Applies SQLite-style date modifiers to an instant; returns None when any
+/// modifier is unsupported/invalid (SQLite returns NULL).
+priv fn temporal_apply_mods(ms_in: i64, mods: Vec<Value>) -> Option<i64> needs { ShmLockSys } {
+    let ms = ms_in
+    for mv in mods {
+        match mv {
+            .Null => return .None,
+            .Text(t) => match tv_apply_modifier(ms, t) {
+                .Some(next) => { ms = next },
+                .None => return .None,
+            },
+            _ => return .None,
+        }
+    }
+    .Some(ms)
+}
+
+/// Shared implementation for date/time/datetime/julianday/unixepoch/strftime.
+priv fn eval_datetime_func(name: str, vals: Vec<Value>) -> Value needs { ShmLockSys } {
+    let fmt: Option<str> = .None
+    let time_vals: Vec<Value> = []
+    let mod_vals: Vec<Value> = []
+    if ci_eq(name, "strftime") {
+        if vals.len() == 0 { return Value.Null }
+        match vals[0] {
+            .Text(t) => { fmt = .Some(t.clone()) },
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let i: u64 = 1
+        if i < vals.len() {
+            time_vals.push(vals[i].clone())
+            i += 1
+        }
+        while i < vals.len() {
+            mod_vals.push(vals[i].clone())
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        if i < vals.len() {
+            time_vals.push(vals[i].clone())
+            i += 1
+        }
+        while i < vals.len() {
+            mod_vals.push(vals[i].clone())
+            i += 1
+        }
+    }
+    let epoch_mod = false
+    for mv in mod_vals.clone() {
+        match mv {
+            .Text(t) => if ci_eq(std.text.trim(t), "unixepoch") { epoch_mod = true },
+            _ => {},
+        }
+    }
+    let time_val: Value = if time_vals.len() == 0 {
+        Value.Text("now")
+    } else {
+        time_vals[0].clone()
+    }
+    if value_is_null(time_val) { return Value.Null }
+    let ms0: Option<i64> = match temporal_arg_ms(time_val, epoch_mod) {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let ms: i64 = match ms0 { .Some(v) => v, .None => return Value.Null }
+    let adjusted: Option<i64> = match temporal_apply_mods(ms, mod_vals) {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let when: i64 = match adjusted { .Some(v) => v, .None => return Value.Null }
+    if ci_eq(name, "date") { return Value.Text(tv_format_date(when)) }
+    if ci_eq(name, "time") { return Value.Text(tv_format_time(when)) }
+    if ci_eq(name, "datetime") { return Value.Text(tv_format_datetime(when)) }
+    if ci_eq(name, "julianday") { return Value.Real(tv_julian_day(when)) }
+    if ci_eq(name, "unixepoch") { return Value.Int(when / 1000i64) }
+    if ci_eq(name, "strftime") {
+        let f = match fmt { .Some(s) => s, .None => return Value.Null }
+        return Value.Text(tv_strftime(f, when))
+    }
+    Value.Null
 }
 
 /// Canonical text projection for UUID-typed column values (stored as 16-byte
@@ -2095,7 +2216,7 @@ priv fn index_key_for(v: Value, kind: ColKind) -> Option<u64> {
     match v {
         .Null => .None,
         .Int(n) => if col_kind_is_int(kind) { .Some(btree_key_of_rowid(n)) } else { .None },
-        .Text(s) => if kind is .Text { .Some(text_prefix_key(s)) } else { .None },
+        .Text(s) => if col_kind_is_text(kind) { .Some(text_prefix_key(s)) } else { .None },
         .Real(x) => if kind is .Real { .Some(real_hash_key(x)) } else { .None },
         .Blob(b) => if kind is .Blob { .Some(blob_hash_key(b.view_of())) } else if kind is .Uuid { if b.len() == 16 { .Some(blob_hash_key(b.view_of())) } else { .None } } else { .None },
         .Param(_) => .None,
@@ -3629,6 +3750,55 @@ priv fn like_match_ci(text: str, pat: str) -> bool {
 priv struct ResolvedCols {
     left: u64
     right: u64
+    kind: ColKind = .Int
+    scale: u8 = 0
+}
+
+/// Coerces a literal used in a predicate against a typed column into the
+/// column's canonical storage representation (temporal text, UUID blob).
+priv fn normalize_literal(v: Value, kind: ColKind, scale: u8) -> Value fails { Error } {
+    let _ = scale
+    match v {
+        .Null => Value.Null,
+        .Text(t) => match kind {
+            .Date => match tv_canonical_date(t) {
+                .Some(s) => Value.Text(s),
+                .None => fail Error.Sql { msg: "invalid DATE literal" },
+            },
+            .Time => match tv_canonical_time(t) {
+                .Some(s) => Value.Text(s),
+                .None => fail Error.Sql { msg: "invalid TIME literal" },
+            },
+            .Timestamp => match tv_canonical_timestamp(t) {
+                .Some(s) => Value.Text(s),
+                .None => fail Error.Sql { msg: "invalid TIMESTAMP literal" },
+            },
+            .Uuid => match parse_uuid_text(t) {
+                .Some(b) => Value.Blob(b),
+                .None => fail Error.Sql { msg: "invalid UUID literal" },
+            },
+            _ => Value.Text(t.clone()),
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn normalize_values(values: Vec<Value>, params: Vec<Value>, kind: ColKind, scale: u8) -> Vec<Value> fails { Error } {
+    let out: Vec<Value> = []
+    for raw in values {
+        out.push(normalize_literal(resolve_value(raw, params)?, kind, scale)?)
+    }
+    out
+}
+
+priv fn resolve_col_ref(cols: Vec<Column>, name: str, right: u64) -> ResolvedCols fails { Error } {
+    let ci = column_index(cols, name)?
+    ResolvedCols { left: ci, right, kind: cols[ci].kind, scale: cols[ci].scale }
+}
+
+priv fn resolve_scope_col_ref(scope: ColumnScope, name: str, right: u64) -> ResolvedCols fails { Error } {
+    let ci = scope_col_index(scope, name)?
+    ResolvedCols { left: ci, right, kind: scope.cols[ci].kind, scale: scope.cols[ci].scale }
 }
 
 priv enum SubEval {
@@ -3680,7 +3850,10 @@ priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Ve
         .And { left, right } => tri_and(eval_where(scope, row, cond, col_map, subs, left, params)?, eval_where(scope, row, cond, col_map, subs, right, params)?),
         .Or { left, right } => tri_or(eval_where(scope, row, cond, col_map, subs, left, params)?, eval_where(scope, row, cond, col_map, subs, right, params)?),
         .Not { child } => tri_not(eval_where(scope, row, cond, col_map, subs, child, params)?),
-        .Pred { col: _, op, value } => pred_tri(row[col_map[id].left], op, resolve_value(value, params)?),
+        .Pred { col: _, op, value } => {
+            let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale)?
+            pred_tri(row[col_map[id].left], op, lit)
+        },
         .ColCmp { left: _, op, right: _ } => pred_tri(row[col_map[id].left], op, row[col_map[id].right]),
         .AggCmp { call: _, op: _, value: _ } => .U,
         .IsNull { col: _, not } => {
@@ -3691,15 +3864,23 @@ priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Ve
                 if is { .T } else { .F }
             }
         },
-        .In { col: _, values, not } => eval_in(row[col_map[id].left], resolve_values(values, params)?, not),
+        .In { col: _, values, not } => eval_in(row[col_map[id].left], normalize_values(values, params, col_map[id].kind, col_map[id].scale)?, not),
         .Between { col: _, low, high, not } => {
             let cell = row[col_map[id].left]
-            let t = tri_and(pred_tri(cell, .Ge, resolve_value(low, params)?), pred_tri(cell, .Le, resolve_value(high, params)?))
+            let lo = normalize_literal(resolve_value(low, params)?, col_map[id].kind, col_map[id].scale)?
+            let hi = normalize_literal(resolve_value(high, params)?, col_map[id].kind, col_map[id].scale)?
+            let t = tri_and(pred_tri(cell, .Ge, lo), pred_tri(cell, .Le, hi))
             if not { tri_not(t) } else { t }
         },
         .Like { col: _, pattern, not } => eval_like(row[col_map[id].left], resolve_like_pattern(pattern, params)?, not),
         .InSub { col: _, sub: _, not } => match subs[id] {
-            .Values { values } => eval_in(row[col_map[id].left], values, not),
+            .Values { values } => {
+                let norm: Vec<Value> = []
+                for vv in values {
+                    norm.push(normalize_literal(vv, col_map[id].kind, col_map[id].scale)?)
+                }
+                eval_in(row[col_map[id].left], norm, not)
+            },
             _ => .U,
         },
         .Exists { sub: _ } => match subs[id] {
@@ -3742,20 +3923,20 @@ priv fn resolve_where_cols(cols: Vec<Column>, cond: Where) -> Vec<ResolvedCols> 
     let i: u64 = 0
     while i < cond.nodes.len() {
         match cond.nodes[i] {
-            .Pred { col, op: _, value: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
-            .ColCmp { left, op: _, right } => col_map.push(ResolvedCols { left: column_index(cols, left)?, right: column_index(cols, right)? }),
+            .Pred { col, op: _, value: _ } => col_map.push(resolve_col_ref(cols, col, 0)?),
+            .ColCmp { left, op: _, right } => col_map.push(resolve_col_ref(cols, left, column_index(cols, right)?)?),
             .AggCmp { call, op: _, value: _ } => {
                 if call.star {
                     col_map.push(ResolvedCols { left: 0, right: 0 })
                 } else {
-                    col_map.push(ResolvedCols { left: column_index(cols, call.col)?, right: 0 })
+                    col_map.push(resolve_col_ref(cols, call.col, 0)?)
                 }
             },
-            .IsNull { col, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
-            .In { col, values: _, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
-            .Between { col, low: _, high: _, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
-            .Like { col, pattern: _, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
-            .InSub { col, sub: _, not: _ } => col_map.push(ResolvedCols { left: column_index(cols, col)?, right: 0 }),
+            .IsNull { col, not: _ } => col_map.push(resolve_col_ref(cols, col, 0)?),
+            .In { col, values: _, not: _ } => col_map.push(resolve_col_ref(cols, col, 0)?),
+            .Between { col, low: _, high: _, not: _ } => col_map.push(resolve_col_ref(cols, col, 0)?),
+            .Like { col, pattern: _, not: _ } => col_map.push(resolve_col_ref(cols, col, 0)?),
+            .InSub { col, sub: _, not: _ } => col_map.push(resolve_col_ref(cols, col, 0)?),
             .Exists { sub: _ } => col_map.push(ResolvedCols { left: 0, right: 0 }),
             .Scalar { expr: _ } => col_map.push(ResolvedCols { left: 0, right: 0 }),
             _ => col_map.push(ResolvedCols { left: 0, right: 0 }),
@@ -4156,11 +4337,13 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
             let ci: u64 = 0
             if !call.star { ci = col_map[id].left }
             let v = eval_aggregate(matched, group, call.func, call.star, call.distinct, ci)?
-            pred_tri(v, op, resolve_value(value, params)?)
+            let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale)?
+            pred_tri(v, op, lit)
         },
         .Pred { col: _, op, value } => {
             if group.len() == 0 { return .U }
-            pred_tri(matched[group[0]][col_map[id].left], op, resolve_value(value, params)?)
+            let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale)?
+            pred_tri(matched[group[0]][col_map[id].left], op, lit)
         },
         .ColCmp { left: _, op, right: _ } => {
             if group.len() == 0 { return .U }
@@ -4177,12 +4360,14 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
         },
         .In { col: _, values, not } => {
             if group.len() == 0 { return .U }
-            eval_in(matched[group[0]][col_map[id].left], resolve_values(values, params)?, not)
+            eval_in(matched[group[0]][col_map[id].left], normalize_values(values, params, col_map[id].kind, col_map[id].scale)?, not)
         },
         .Between { col: _, low, high, not } => {
             if group.len() == 0 { return .U }
             let cell = matched[group[0]][col_map[id].left]
-            let t = tri_and(pred_tri(cell, .Ge, resolve_value(low, params)?), pred_tri(cell, .Le, resolve_value(high, params)?))
+            let lo = normalize_literal(resolve_value(low, params)?, col_map[id].kind, col_map[id].scale)?
+            let hi = normalize_literal(resolve_value(high, params)?, col_map[id].kind, col_map[id].scale)?
+            let t = tri_and(pred_tri(cell, .Ge, lo), pred_tri(cell, .Le, hi))
             if not { tri_not(t) } else { t }
         },
         .Like { col: _, pattern, not } => {
@@ -4192,7 +4377,11 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
         .InSub { col: _, sub: _, not } => {
             if group.len() == 0 { return .U }
             match subs[id] {
-                .Values { values } => eval_in(matched[group[0]][col_map[id].left], values, not),
+                .Values { values } => {
+                    let norm: Vec<Value> = []
+                    for vv in values { norm.push(normalize_literal(vv, col_map[id].kind, col_map[id].scale)?) }
+                    eval_in(matched[group[0]][col_map[id].left], norm, not)
+                },
                 _ => .U,
             }
         },
@@ -5638,6 +5827,10 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64, params: Vec<Value>) -> str f
                 .Real => s.push("REAL"),
                 .Blob => s.push("BLOB"),
                 .Uuid => s.push("UUID"),
+                .Date => s.push("DATE"),
+                .Time => s.push("TIME"),
+                .Timestamp => s.push("TIMESTAMP"),
+                .Json => s.push("JSON"),
             }
             s.push(")")
             s
@@ -6220,6 +6413,26 @@ priv fn scalar_cast(v: Value, kind: ColKind) -> Value {
             .Null => Value.Null,
             _ => Value.Null,
         },
+        .Date => match v {
+            .Text(t) => match tv_canonical_date(t) { .Some(s) => Value.Text(s), .None => Value.Null },
+            .Null => Value.Null,
+            _ => Value.Null,
+        },
+        .Time => match v {
+            .Text(t) => match tv_canonical_time(t) { .Some(s) => Value.Text(s), .None => Value.Null },
+            .Null => Value.Null,
+            _ => Value.Null,
+        },
+        .Timestamp => match v {
+            .Text(t) => match tv_canonical_timestamp(t) { .Some(s) => Value.Text(s), .None => Value.Null },
+            .Null => Value.Null,
+            _ => Value.Null,
+        },
+        .Json => match v {
+            .Text(t) => if json_validate(t) { Value.Text(t.clone()) } else { Value.Null },
+            .Null => Value.Null,
+            _ => Value.Null,
+        },
         .Text => Value.Text(Value.render(v)),
         .Blob => match v {
             .Blob(b) => Value.Blob(b.clone()),
@@ -6240,6 +6453,118 @@ priv fn scalar_cast(v: Value, kind: ColKind) -> Value {
     }
 }
 
+priv fn json_arg_text(v: Value) -> Option<str> {
+    match v {
+        .Text(t) => .Some(t.clone()),
+        .Int(n) => .Some(Value.render(Value.Int(n))),
+        .Real(x) => .Some(Value.render(Value.Real(x))),
+        .Null => .None,
+        _ => .None,
+    }
+}
+
+priv fn eval_json_func(name: str, vals: Vec<Value>) -> Value fails { Error } {
+    if ci_eq(name, "json_valid") {
+        if vals.len() != 1 { fail Error.Sql { msg: "json_valid() expects 1 argument" } }
+        match vals[0] {
+            .Null => return Value.Null,
+            .Text(t) => return Value.Int(if json_validate(t) { 1 } else { 0 }),
+            .Int(_) | .Real(_) => return Value.Int(1),
+            _ => return Value.Int(0),
+        }
+    }
+    if vals.len() < 1 { fail Error.Sql { msg: "${name}() expects a JSON argument" } }
+    if value_is_null(vals[0]) { return Value.Null }
+    let txt = match json_arg_text(vals[0].clone()) {
+        .Some(s) => s,
+        .None => fail Error.Sql { msg: "malformed JSON" },
+    }
+    let root = match json_parse(txt) {
+        .Some(v) => v,
+        .None => fail Error.Sql { msg: "malformed JSON" },
+    }
+    if ci_eq(name, "json_type") {
+        if vals.len() > 2 { fail Error.Sql { msg: "json_type() expects 1 or 2 arguments" } }
+        if vals.len() == 1 {
+            return Value.Text(json_type_name(root))
+        }
+        let path = match vals[1] {
+            .Text(t) => t.clone(),
+            .Null => return Value.Null,
+            _ => fail Error.Sql { msg: "JSON path must be text" },
+        }
+        let segs = match json_parse_path(path) {
+            .Some(v) => v,
+            .None => fail Error.Sql { msg: "malformed JSON path" },
+        }
+        return match json_locate(root, segs) {
+            .Some(v) => Value.Text(json_type_name(v)),
+            .None => Value.Null,
+        }
+    }
+    if ci_eq(name, "json_array_length") {
+        if vals.len() > 2 { fail Error.Sql { msg: "json_array_length() expects 1 or 2 arguments" } }
+        let located: Option<JsonVal> = if vals.len() == 1 {
+            .Some(root)
+        } else {
+            let path = match vals[1] {
+                .Text(t) => t.clone(),
+                .Null => return Value.Null,
+                _ => fail Error.Sql { msg: "JSON path must be text" },
+            }
+            let segs = match json_parse_path(path) {
+                .Some(v) => v,
+                .None => fail Error.Sql { msg: "malformed JSON path" },
+            }
+            json_locate(root, segs)
+        };
+        return match located {
+            .Some(.JArr(items)) => Value.Int(items.len().to_i64()),
+            .Some(_) => Value.Int(0),
+            .None => Value.Null,
+        }
+    }
+    if ci_eq(name, "json_extract") {
+        if vals.len() < 2 { fail Error.Sql { msg: "json_extract() expects JSON and at least one path" } }
+        if vals.len() == 2 {
+            let path = match vals[1] {
+                .Text(t) => t.clone(),
+                .Null => return Value.Null,
+                _ => fail Error.Sql { msg: "JSON path must be text" },
+            }
+            let segs = match json_parse_path(path) {
+                .Some(v) => v,
+                .None => fail Error.Sql { msg: "malformed JSON path" },
+            };
+            return match json_locate(root, segs) {
+                .Some(v) => json_to_sql_value(move v),
+                .None => Value.Null,
+            }
+        }
+        let results: Vec<JsonVal> = []
+        let i: u64 = 1
+        while i < vals.len() {
+            let path = match vals[i] {
+                .Text(t) => t.clone(),
+                .Null => "",
+                _ => fail Error.Sql { msg: "JSON path must be text" },
+            };
+            let segs_opt: Option<Vec<JsonSeg>> = if path.len() == 0 { .None } else { json_parse_path(path) };
+            let located: Option<JsonVal> = match segs_opt {
+                .Some(segs) => json_locate(root.clone(), segs),
+                .None => .None,
+            };
+            match located {
+                .Some(v) => results.push(v),
+                .None => results.push(JsonVal.JNull),
+            }
+            i += 1
+        }
+        return Value.Text(json_serialize(JsonVal.JArr(results)))
+    }
+    fail Error.Sql { msg: "unknown JSON function: $name" }
+}
+
 priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, name: str, args: Vec<u64>, params: Vec<Value>) -> Value needs { ShmLockSys } fails { Error } {
     if ci_eq(name, "uuidv4") {
         if args.len() != 0 { fail Error.Sql { msg: "uuidv4() expects 0 arguments" } }
@@ -6253,11 +6578,24 @@ priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, 
         if args.len() != 0 { fail Error.Sql { msg: "last_insert_rowid() expects 0 arguments" } }
         return Value.Int(scope.last_rowid)
     }
+    if ci_eq(name, "date") || ci_eq(name, "time") || ci_eq(name, "datetime") ||
+       ci_eq(name, "julianday") || ci_eq(name, "unixepoch") || ci_eq(name, "strftime") {
+        let vals: Vec<Value> = []
+        let i: u64 = 0
+        while i < args.len() {
+            vals.push(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, args[i], params)?)
+            i += 1
+        }
+        return eval_datetime_func(name, vals)
+    }
     let vals: Vec<Value> = []
     let i: u64 = 0
     while i < args.len() {
         vals.push(eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, args[i], params)?)
         i += 1
+    }
+    if ci_eq(name, "json_valid") || ci_eq(name, "json_extract") || ci_eq(name, "json_type") || ci_eq(name, "json_array_length") {
+        return eval_json_func(name, vals)?
     }
     if ci_eq(name, "lower") || ci_eq(name, "upper") || ci_eq(name, "trim") || ci_eq(name, "ltrim") || ci_eq(name, "rtrim") ||
        ci_eq(name, "length") || ci_eq(name, "abs") {
@@ -6358,20 +6696,20 @@ priv fn resolve_where_cols_scope(scope: ColumnScope, cond: Where) -> Vec<Resolve
     let i: u64 = 0
     while i < cond.nodes.len() {
         match cond.nodes[i] {
-            .Pred { col, op: _, value: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
-            .ColCmp { left, op: _, right } => col_map.push(ResolvedCols { left: scope_col_index(scope, left)?, right: scope_col_index(scope, right)? }),
+            .Pred { col, op: _, value: _ } => col_map.push(resolve_scope_col_ref(scope, col, 0)?),
+            .ColCmp { left, op: _, right } => col_map.push(resolve_scope_col_ref(scope, left, scope_col_index(scope, right)?)?),
             .AggCmp { call, op: _, value: _ } => {
                 if call.star {
                     col_map.push(ResolvedCols { left: 0, right: 0 })
                 } else {
-                    col_map.push(ResolvedCols { left: scope_col_index(scope, call.col)?, right: 0 })
+                    col_map.push(resolve_scope_col_ref(scope, call.col, 0)?)
                 }
             },
-            .IsNull { col, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
-            .In { col, values: _, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
-            .Between { col, low: _, high: _, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
-            .Like { col, pattern: _, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
-            .InSub { col, sub: _, not: _ } => col_map.push(ResolvedCols { left: scope_col_index(scope, col)?, right: 0 }),
+            .IsNull { col, not: _ } => col_map.push(resolve_scope_col_ref(scope, col, 0)?),
+            .In { col, values: _, not: _ } => col_map.push(resolve_scope_col_ref(scope, col, 0)?),
+            .Between { col, low: _, high: _, not: _ } => col_map.push(resolve_scope_col_ref(scope, col, 0)?),
+            .Like { col, pattern: _, not: _ } => col_map.push(resolve_scope_col_ref(scope, col, 0)?),
+            .InSub { col, sub: _, not: _ } => col_map.push(resolve_scope_col_ref(scope, col, 0)?),
             .Exists { sub: _ } => col_map.push(ResolvedCols { left: 0, right: 0 }),
             .Scalar { expr: _ } => col_map.push(ResolvedCols { left: 0, right: 0 }),
             _ => col_map.push(ResolvedCols { left: 0, right: 0 }),

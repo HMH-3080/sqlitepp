@@ -437,7 +437,11 @@ priv fn scalar_func_supported(name: str) -> bool {
     ci_eq(name, "ltrim") || ci_eq(name, "rtrim") || ci_eq(name, "abs") ||
     ci_eq(name, "round") || ci_eq(name, "coalesce") || ci_eq(name, "ifnull") ||
     ci_eq(name, "nullif") || ci_eq(name, "last_insert_rowid") ||
-    ci_eq(name, "uuidv4") || ci_eq(name, "uuidv7")
+    ci_eq(name, "uuidv4") || ci_eq(name, "uuidv7") ||
+    ci_eq(name, "date") || ci_eq(name, "time") || ci_eq(name, "datetime") ||
+    ci_eq(name, "julianday") || ci_eq(name, "unixepoch") || ci_eq(name, "strftime") ||
+    ci_eq(name, "json_valid") || ci_eq(name, "json_extract") || ci_eq(name, "json_type") ||
+    ci_eq(name, "json_array_length")
 }
 
 priv fn parse_scalar_primary(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {
@@ -1438,6 +1442,14 @@ priv fn parse_col_kind(mut p: Parser) -> ColKind fails { Error } {
         .Bool
     } else if ci_eq(tname, "UUID") {
         .Uuid
+    } else if ci_eq(tname, "DATE") {
+        .Date
+    } else if ci_eq(tname, "TIME") {
+        .Time
+    } else if ci_eq(tname, "TIMESTAMP") || ci_eq(tname, "DATETIME") {
+        .Timestamp
+    } else if ci_eq(tname, "JSON") {
+        .Json
     } else {
         fail Error.Sql { msg: "unsupported column type: $tname" }
     }

@@ -3638,3 +3638,94 @@ test "SQL BOOLEAN, UUID, uuidv4/v7 and dynamic defaults (F2 steps 1-4)" {
         assert Value.render(r7[0][1].clone()).len() == 24
     }
 }
+
+test "SQL DATE/TIME/TIMESTAMP strict types and date functions (F2 steps 5-6)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f2-temporal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE tm (id INTEGER PRIMARY KEY, d DATE, t TIME, ts TIMESTAMP)")?)?
+        t_changed(db.exec("INSERT INTO tm VALUES (1, '2024-02-29', '12:34:56.7', '2024-01-01T12:00:00+02:00'), (2, '2024-03-01', '01:02:03', '2024-01-01T09:30:00Z')")?)?
+        let (_, r) = t_rows(db.exec("SELECT d, t, ts FROM tm ORDER BY ts")?)?
+        assert r.len() == 2
+        assert t_is_text(r[0][2], "2024-01-01T09:30:00.000Z")
+        assert t_is_text(r[1][2], "2024-01-01T10:00:00.000Z")
+        assert t_is_text(r[1][0], "2024-02-29") && t_is_text(r[1][1], "12:34:56.700")
+        // Invalid calendar/time/offset values are rejected on write.
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2023-02-29', '12:00:00', '2024-01-01T00:00:00Z')")?
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2024-01-01', '24:00:00', '2024-01-01T00:00:00Z')")?
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2024-01-01', '12:00:00', '2024-13-01T00:00:00Z')")?
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2024-01-01', '12:00:00', '2024-01-01T00:00:00+25:00')")?
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2024-01-01', 12, '2024-01-01T00:00:00Z')")?
+        // Literals in predicates are normalized to UTC canonical form.
+        let (_, q1) = t_rows(db.exec("SELECT id FROM tm WHERE ts = '2024-01-01T10:00:00Z'")?)?
+        assert q1.len() == 1 && t_is_int(q1[0][0], 1)
+        let (_, q2) = t_rows(db.exec("SELECT id FROM tm WHERE d = '2024-02-29' AND t = '12:34:56.700'")?)?
+        assert q2.len() == 1 && t_is_int(q2[0][0], 1)
+        // SQLite-reference fixture results for date/time/datetime/julianday/
+        // unixepoch/strftime and basic modifiers.
+        let (_, f) = t_rows(db.exec("SELECT date('2024-01-01T12:00:00+02:00'), datetime('2024-01-01T12:00:00+02:00'), time('2024-01-01 12:34:56.789'), julianday('2000-01-01'), unixepoch('2000-01-01T00:00:00Z'), strftime('%Y-%m-%d %H:%M:%S %f %w %j %s','2024-01-02 03:04:05.123'), date('2024-01-01','+1 day'), datetime('2024-01-01 23:00:00','+2 hours'), date('2024-03-15','start of month') FROM tm WHERE id = 1")?)?
+        assert f.len() == 1
+        assert t_is_text(f[0][0], "2024-01-01")
+        assert t_is_text(f[0][1], "2024-01-01 10:00:00")
+        assert t_is_text(f[0][2], "12:34:56")
+        match f[0][3] { .Real(x) => assert x == 2451544.5, _ => assert false }
+        assert t_is_int(f[0][4], 946684800)
+        assert t_is_text(f[0][5], "2024-01-02 03:04:05 05.123 2 002 1704164645")
+        assert t_is_text(f[0][6], "2024-01-02")
+        assert t_is_text(f[0][7], "2024-01-02 01:00:00")
+        assert t_is_text(f[0][8], "2024-03-01")
+        let (_, nowr) = t_rows(db.exec("SELECT date(), datetime(), julianday(), unixepoch() FROM tm WHERE id = 1")?)?
+        assert nowr.len() == 1 && Value.render(nowr[0][0].clone()).len() == 10
+        assert Value.render(nowr[0][1].clone()).len() == 19
+    }
+}
+
+test "SQL JSON strict validation and JSON functions (F2 steps 7-8)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f2-json")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE js (id INTEGER PRIMARY KEY, j JSON)")?)?
+        t_changed(db.exec("INSERT INTO js VALUES (1, '{\"a\":1,\"b\":[10,20],\"c\":{\"x\":true},\"s\":\"hi\\n\"}'), (2, ' [1, 2, 3] ')")?)?
+        // RFC 8259 strict validation on writes.
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '{\"a\":1,}')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '{\"a\":1} trailing')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '01')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '\"bad\\q\"')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '\"line\nbreak\"')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '[1,2')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, 123)")?
+        // String escapes and unicode surrogates validate and extract.
+        t_changed(db.exec("INSERT INTO js VALUES (3, '\"\\u00e9 \\ud83d\\ude00\"')")?)?
+        let (_, u) = t_rows(db.exec("SELECT json_extract(j, '$'), json_valid(j) FROM js WHERE id = 3")?)?
+        assert u.len() == 1 && t_is_text(u[0][0], "é 😀") && t_is_int(u[0][1], 1)
+        // JSON functions match SQLite reference outputs.
+        let (_, r) = t_rows(db.exec("SELECT json_extract(j,'$.a'), json_extract(j,'$.b'), json_extract(j,'$.c'), json_extract(j,'$.a','$.z'), json_type(j), json_type(j,'$.a'), json_type(j,'$.c.x'), json_type(j,'$.s'), json_array_length(j,'$.b'), json_array_length(j), json_extract(j,'$.\"b\"[1]') FROM js WHERE id = 1")?)?
+        assert r.len() == 1
+        assert t_is_int(r[0][0], 1)
+        assert t_is_text(r[0][1], "[10,20]")
+        assert t_is_text(r[0][2], "{\"x\":true}")
+        assert t_is_text(r[0][3], "[1,null]")
+        assert t_is_text(r[0][4], "object")
+        assert t_is_text(r[0][5], "integer")
+        assert t_is_text(r[0][6], "true")
+        assert t_is_text(r[0][7], "text")
+        assert t_is_int(r[0][8], 2)
+        assert t_is_int(r[0][9], 0)
+        assert t_is_int(r[0][10], 20)
+        let (_, n) = t_rows(db.exec("SELECT json_extract(j,'$.missing'), json_type(j,'$.missing'), json_array_length(j,'$.missing'), json_valid(j), json_valid('{x}') FROM js WHERE id = 1")?)?
+        assert n.len() == 1
+        assert t_is_null(n[0][0]) && t_is_null(n[0][1]) && t_is_null(n[0][2])
+        assert t_is_int(n[0][3], 1) && t_is_int(n[0][4], 0)
+        // Malformed JSON input to functions fails explicitly.
+        assert t_sql_fails(mut db, "SELECT json_extract('{bad}', '$.a') FROM js")?
+        assert t_sql_fails(mut db, "SELECT json_extract(j, 'bad') FROM js WHERE id = 1")?
+        let (_, q) = t_rows(db.exec("SELECT id FROM js WHERE json_extract(j,'$.a') = 1")?)?
+        assert q.len() == 1 && t_is_int(q[0][0], 1)
+    }
+}

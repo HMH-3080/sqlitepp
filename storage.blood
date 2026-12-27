@@ -28,11 +28,20 @@ pub enum ColKind {
     Real
     Blob
     Uuid
+    Date
+    Time
+    Timestamp
+    Json
 }
 
 /// Whether a column kind stores integers (BOOLEAN is a strict INT 0/1).
 pub fn col_kind_is_int(kind: ColKind) -> bool {
     kind is .Int || kind is .Bool
+}
+
+/// Whether a column kind stores canonical text (TEXT and temporal strict types).
+pub fn col_kind_is_text(kind: ColKind) -> bool {
+    kind is .Text || kind is .Date || kind is .Time || kind is .Timestamp || kind is .Json
 }
 
 /// A SQL value: NULL, a 64-bit integer, or a UTF-8 text string.
@@ -168,6 +177,8 @@ pub struct Column {
     pub not_null: bool
     pub unique: bool
     pub default_value: Option<Value> = .None
+    /// DECIMAL scale (digits after decimal point), packed in catalog flags.
+    pub scale: u8 = 0
     /// Dynamic default kind (0 literal/none, 1 uuidv4(), 2 uuidv7(),
     /// 3 CURRENT_TIMESTAMP); catalog tags 6/7/8.
     pub default_dynamic: u8 = 0
@@ -432,6 +443,10 @@ priv fn kind_byte(kind: ColKind) -> u8 {
         .Real => 3,
         .Blob => 4,
         .Uuid => 6,
+        .Date => 7,
+        .Time => 8,
+        .Timestamp => 9,
+        .Json => 10,
     }
 }
 
@@ -612,6 +627,14 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
                 .Bool
             } else if kb == 6 {
                 .Uuid
+            } else if kb == 7 {
+                .Date
+            } else if kb == 8 {
+                .Time
+            } else if kb == 9 {
+                .Timestamp
+            } else if kb == 10 {
+                .Json
             } else {
                 fail Error.Corrupt
             }
