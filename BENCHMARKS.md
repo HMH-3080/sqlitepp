@@ -1719,3 +1719,35 @@ reductions (see `ROADMAP.md`).
 Verification: 148 Blood tests (+1 read-path suite), lint 0, header identical,
 drivers 23 Python + 10 Node + 11 Go, differential 85 statements × 4 seeds,
 soak tmpfs balance, `perf_gate` PASS.
+
+### Pass 4 P1b NVMe refresh (2026-12-27)
+
+Same-host NVMe re-measurement of the three historical NVMe benchmark panels
+after merging the read-path pass; local encrypted btrfs (`/home` scratch,
+~28 GiB free, cleaned to 0 leftover after each run), 12 logical cores.
+
+- **Go direct stress (16 writers × 3,000 client goroutines, 2 s, median of 3,
+  alternating order, seed 42):** Sqlite++ **1,938 req/s** (1,922/1,938/2,157),
+  p50 1.36 s, p95 **1.80 s**, p99 2.80 s, max 3.47 s, retries ~436, 0 failures,
+  invariants OK vs SQLite3 Go 452 req/s (445/452/457), p50 3.82 s, p95 7.81 s,
+  p99 8.22 s, max 8.71 s = **4.28× throughput / 4.34× lower p95**. The pass-3
+  run recorded 2,364 vs 410 req/s (5.77×); difference is within this noisy
+  host's spread (±7–15%).
+- **Python mixed OLTP (8 workers × 150 requests, warmup 20, median of 3,
+  alternating order, seed 42, startup-excluded):** Sqlite++ **1,597 req/s**
+  (1,597/1,461/1,777) vs SQLite3 WAL 438 req/s (438/451/368) = **3.65×**;
+  combined p50/p95 1.22/10.17 ms vs 0.30/4.61 ms; read p50/p95 0.25/1.42 ms vs
+  0.03/0.32 ms; write p50/p95 8.87/10.63 ms vs 4.15/5.72 ms; retries 38 vs 0;
+  cross-engine tables identical, invariants OK.
+- **FastAPI strong stress (16 workers × 3,000 k6 VUs × 5 s, 3,000 accounts,
+  mixed, SQLPP_LANE_QUOTA=8388608):** Sqlite++ **16,245 requests / 2,387 req/s**
+  (0 failed, avg 1.00 s, p95 2.02 s, max 2.68 s, 3,422 orders) vs SQLite3
+  **7,306 requests / 456 req/s** (0 failed, avg 4.08 s, p95 13.87 s, max
+  15.14 s, 2,920 orders) = **5.24× throughput**; balance conserved, checkpoint
+  during traffic Done, backup/restore PASS. Both cross k6 p95<1.5 s because
+  3,000 VUs saturate the host (stress example, not SLO).
+- Earlier recorded Express strong-stress row (2,028 vs 601 req/s) was not rerun
+  in this refresh; Express was not part of the landing-page panels.
+
+The landing-page `BenchmarkTabs.astro` panels were refreshed with these numbers
+on the same day. Host is noisy: treat single-run values as directional.

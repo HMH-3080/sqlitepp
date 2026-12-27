@@ -255,15 +255,16 @@ CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
   --seed 42 --dir /path/on/NVMe
 ```
 
-Recorded NVMe median of 3 **after performance pass 3 (P4)**: Sqlite++ **2,364 req/s**,
-p50 1.14 s, p95 **1.32 s**, max 3.38 s, retries ~305 vs SQLite3 Go 410 req/s,
-p50 4.18 s, p95 8.62 s, max 9.40 s (5.77× throughput / 6.56× lower p95); all
-invariants OK, 0 failures, temp files cleaned up. Before pass 1 the same harness
-gave 911 req/s / p95 4.86 s. Composite prefix join micro read 151 µs → 17.7 µs;
-EXPLAIN QUERY PLAN and ordered composite prefix/range/ORDER BY are now covered
-by Blood tests and the 72-statement differential suite. On tmpfs small CRUD
-SQLite3 Go still wins (11,532 vs 5,868 req/s at 4×20 on a noisy run, ~2× gap)
-because fsync is free and SQLite's native C path is still cheaper per statement.
+Latest NVMe refresh (2026-12-27), median of 3: Sqlite++ **1,938 req/s**
+(1,922/1,938/2,157), p50 1.36 s, p95 **1.80 s**, max 3.47 s, retries ~436 vs
+SQLite3 Go 452 req/s, p50 3.82 s, p95 7.81 s, max 8.71 s (4.28× throughput /
+4.34× lower p95); all invariants OK, 0 failures, temp files cleaned up. The same
+harness in pass 3 recorded 2,364 vs 410 req/s (5.77×); variance is host noise.
+Before pass 1 the same harness gave 911 req/s / p95 4.86 s. Composite prefix
+join micro read 151 µs → 17.7 µs; the read-path pass (`perf/read-gap`) later cut
+the benchmark join query 520→51 µs at 10k orders and raised tmpfs mixed
+throughput ~2.4×. On tmpfs small CRUD SQLite3 Go still wins because fsync is
+free and SQLite's native C path is cheaper per statement.
 Details/caveats: [go_stress_bench/README.md](go_stress_bench/README.md).
 
 ## 8) Differential SQL check

@@ -83,13 +83,15 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 | Express | req/s | **2,028** | 601 | **3.38×** |
 | Express | failed checks | **0** | 12 (0.22%) | — |
 | Express | avg / p95 latency | **1.15 s / 5.16 s** | 3.33 s / 5.97 s | avg 2.90× lower |
-| FastAPI | req/s | **2,447** | 531 | **4.61×** |
+| FastAPI | req/s | **2,387** | 456 | **5.24×** |
 | FastAPI | failed checks | **0** | 0 | — |
-| FastAPI | avg / p95 latency | **0.96 s / 1.53 s** | 3.65 s / 8.45 s | avg 3.78× lower |
+| FastAPI | avg / p95 latency | **1.00 s / 2.02 s** | 4.08 s / 13.87 s | avg 4.08× lower |
+
+Latest NVMe refresh (2026-12-27): FastAPI 16 workers × 3,000 VUs × 5 s measured 2,387 vs 456 req/s (5.24×), p95 2.02 s vs 13.87 s; Express row is the earlier recorded NVMe run.
 
 Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host (FastAPI Sqlite++ p95 1.53 s after removing the global RLock via a per-worker pool). Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. **After performance pass 3 (P4)** (nested ordered composite indexes, ORDER BY index, EXPLAIN QUERY PLAN, plus pass-1/2 caches/join pushdown/leaf merge): Sqlite++ **2,364 req/s** (2,239/2,364/2,442), p95 **1.32 s**, max 3.38 s, retries ~305, 0 failures, invariants OK vs SQLite3 Go 410 req/s (410/316/441, noisy run), p95 8.62 s, max 9.40 s = **5.77×** throughput / **6.56× lower p95**. Run-to-run NVMe spread is ~±7–15% on this noisy encrypted 89%-full btrfs host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised tmpfs mixed throughput ~2.4×. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. Latest NVMe refresh (2026-12-27): Sqlite++ **1,938 req/s** (1,922/1,938/2,157), p95 **1.80 s**, max 3.47 s, retries ~436, 0 failures, invariants OK vs SQLite3 Go 452 req/s, p95 7.81 s, max 8.71 s = **4.28× throughput / 4.34× lower p95**. The same harness in pass 3 measured 2,364 vs 410 req/s (5.77×); run-to-run NVMe spread is ~±7–15% on this noisy encrypted 89%-full btrfs host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised tmpfs mixed throughput ~2.4×. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Realistic mixed OLTP + analytics workload — `/tmp` tmpfs (steady-state, startup-excluded)
 
