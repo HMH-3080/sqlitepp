@@ -12,12 +12,24 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <sys/random.h>
+#include <sys/vfs.h>
 typedef struct {
     uint32_t active;
     uint32_t owner;
     uint64_t txid;
     uint64_t token;
 } SqlppSnapSlot;
+#define SQLPP_RING_CAP 256
+#define SQLPP_RING_MAX_PAGES 4
+typedef struct {
+    uint64_t txid;
+    uint64_t new_pages;
+    uint64_t page_count;
+    uint64_t pages[SQLPP_RING_MAX_PAGES];
+    uint64_t offsets[SQLPP_RING_MAX_PAGES];
+    uint64_t lane_ids[SQLPP_RING_MAX_PAGES];
+    uint64_t crcs[SQLPP_RING_MAX_PAGES];
+} SqlppRingEntry;
 typedef struct {
     uint64_t magic;
     uint32_t locked;
@@ -58,9 +70,17 @@ typedef struct {
        The old 24-byte SqlppSnapSlot records remain the payload arrays. */
     uint64_t ckpt_state;
     uint64_t snap_ctrl[1024];
+    /* --- v5 additions (append-only; offsets above unchanged) ---
+       Fixed-size ring mirroring recent committed WAL-index entries so a
+       committing engine can refresh its in-memory version index from shm
+       without any file syscalls (page_count <= 4; larger commits fall back
+       to the WAL-index file). */
+    SqlppRingEntry ring[SQLPP_RING_CAP];
+    /* --- v6: seqlock around the published (last_txid, wal_end) frontier --- */
+    uint64_t pub_seq;
 } SqlppShmLock;
 #define SQLPP_SHM_MAGIC 0x33504c505053484dULL
-#define SQLPP_SHM_LEN 602112ULL
+#define SQLPP_SHM_LEN 641032ULL
 #define SQLPP_SNAP_SLOTS 1024
 #define SQLPP_FREE_CAP 65536ULL
 #define SQLPP_FREE_RET_CAP 4096ULL
@@ -96,6 +116,10 @@ int32_t sqlpp_shm_set_gc_limit(uint64_t ptr, uint64_t gc_limit) {
     return 0;
 }
 static int sqlpp_pid_dead(uint32_t pid);
+static inline int32_t futex_wait_ms(uint32_t *p, uint32_t val, int ms);
+static inline void futex_wake_all(uint32_t *p);
+static inline void cpu_relax(void);
+uint64_t sqlpp_now_ns(void);
 static inline uint64_t *snap_epoch_ptr(SqlppShmLock *s, uint64_t slot) {
     return slot < 256 ? &s->snap_epochs[slot] : &s->snap_epochs_hi[slot - 256];
 }
@@ -214,10 +238,14 @@ uint64_t sqlpp_shm_min_snap_epoch(uint64_t ptr) {
 int32_t sqlpp_shm_pub_set(uint64_t ptr, uint64_t last_txid, uint64_t wal_end) {
     if (ptr == 0) return -1;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    uint64_t seq = __atomic_load_n(&s->pub_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->pub_seq, seq + 1ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&s->pub_wal_end, wal_end, __ATOMIC_RELAXED);
-    __atomic_store_n(&s->pub_last_txid, last_txid, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->pub_last_txid, last_txid, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->pub_seq, seq + 2ULL, __ATOMIC_RELEASE);
     return 0;
 }
+uint64_t sqlpp_shm_pub_seq(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_seq, __ATOMIC_ACQUIRE); }
 uint64_t sqlpp_shm_pub_last_txid(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_last_txid, __ATOMIC_ACQUIRE); }
 uint64_t sqlpp_shm_pub_wal_end(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_wal_end, __ATOMIC_ACQUIRE); }
 uint64_t sqlpp_shm_free_push(uint64_t ptr, uint64_t id) {
@@ -406,6 +434,98 @@ uint64_t sqlpp_shm_ckpt_active(uint64_t ptr) {
     if (snap_pid_dead_owner(owner)) return 0;
     return 1;
 }
+/* --- v5 commit ring --- */
+uint64_t sqlpp_shm_ring_begin(uint64_t ptr, uint64_t txid, uint64_t new_pages, uint64_t count) {
+    if (ptr == 0 || count > SQLPP_RING_MAX_PAGES) return UINT64_MAX;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    SqlppRingEntry *e = &s->ring[txid % SQLPP_RING_CAP];
+    __atomic_store_n(&e->txid, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->new_pages, new_pages, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->page_count, count, __ATOMIC_RELAXED);
+    for (uint64_t i = 0; i < SQLPP_RING_MAX_PAGES; ++i) {
+        __atomic_store_n(&e->pages[i], 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->offsets[i], 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->lane_ids[i], 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->crcs[i], 0ULL, __ATOMIC_RELAXED);
+    }
+    return txid % SQLPP_RING_CAP;
+}
+int32_t sqlpp_shm_ring_set(uint64_t ptr, uint64_t slot, uint64_t field, uint64_t idx, uint64_t val) {
+    if (ptr == 0 || slot >= SQLPP_RING_CAP || idx >= SQLPP_RING_MAX_PAGES) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    SqlppRingEntry *e = &s->ring[slot];
+    switch (field) {
+        case 3: __atomic_store_n(&e->pages[idx], val, __ATOMIC_RELAXED); break;
+        case 4: __atomic_store_n(&e->offsets[idx], val, __ATOMIC_RELAXED); break;
+        case 5: __atomic_store_n(&e->lane_ids[idx], val, __ATOMIC_RELAXED); break;
+        case 6: __atomic_store_n(&e->crcs[idx], val, __ATOMIC_RELAXED); break;
+        default: return -1;
+    }
+    return 0;
+}
+int32_t sqlpp_shm_ring_commit(uint64_t ptr, uint64_t slot, uint64_t txid) {
+    if (ptr == 0 || slot >= SQLPP_RING_CAP) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    __atomic_store_n(&s->ring[slot].txid, txid, __ATOMIC_RELEASE);
+    return 0;
+}
+uint64_t sqlpp_shm_ring_get(uint64_t ptr, uint64_t txid, uint64_t field, uint64_t idx) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    SqlppRingEntry *e = &s->ring[txid % SQLPP_RING_CAP];
+    if (__atomic_load_n(&e->txid, __ATOMIC_ACQUIRE) != txid) return 0;
+    switch (field) {
+        case 0: return 1;
+        case 1: return __atomic_load_n(&e->new_pages, __ATOMIC_RELAXED);
+        case 2: return __atomic_load_n(&e->page_count, __ATOMIC_RELAXED);
+        case 3: return idx < SQLPP_RING_MAX_PAGES ? __atomic_load_n(&e->pages[idx], __ATOMIC_RELAXED) : 0;
+        case 4: return idx < SQLPP_RING_MAX_PAGES ? __atomic_load_n(&e->offsets[idx], __ATOMIC_RELAXED) : 0;
+        case 5: return idx < SQLPP_RING_MAX_PAGES ? __atomic_load_n(&e->lane_ids[idx], __ATOMIC_RELAXED) : 0;
+        case 6: return idx < SQLPP_RING_MAX_PAGES ? __atomic_load_n(&e->crcs[idx], __ATOMIC_RELAXED) : 0;
+        default: return 0;
+    }
+}
+int32_t sqlpp_shm_ring_publish(uint64_t ptr, uint64_t txid, uint64_t new_pages, uint64_t count,
+                               uint64_t p0, uint64_t o0, uint64_t l0, uint64_t c0,
+                               uint64_t p1, uint64_t o1, uint64_t l1, uint64_t c1,
+                               uint64_t p2, uint64_t o2, uint64_t l2, uint64_t c2,
+                               uint64_t p3, uint64_t o3, uint64_t l3, uint64_t c3) {
+    if (ptr == 0 || count > SQLPP_RING_MAX_PAGES) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    SqlppRingEntry *e = &s->ring[txid % SQLPP_RING_CAP];
+    __atomic_store_n(&e->txid, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->new_pages, new_pages, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->page_count, count, __ATOMIC_RELAXED);
+    uint64_t ps[4] = {p0, p1, p2, p3};
+    uint64_t os[4] = {o0, o1, o2, o3};
+    uint64_t ls[4] = {l0, l1, l2, l3};
+    uint64_t cs[4] = {c0, c1, c2, c3};
+    for (uint64_t i = 0; i < SQLPP_RING_MAX_PAGES; ++i) {
+        __atomic_store_n(&e->pages[i], i < count ? ps[i] : 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->offsets[i], i < count ? os[i] : 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->lane_ids[i], i < count ? ls[i] : 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&e->crcs[i], i < count ? cs[i] : 0ULL, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&e->txid, txid, __ATOMIC_RELEASE);
+    return 0;
+}
+int64_t sqlpp_shm_ring_get_entry(uint64_t ptr, uint64_t txid, uint8_t *out, size_t out_len) {
+    if (ptr == 0 || out_len < 144) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    SqlppRingEntry *e = &s->ring[txid % SQLPP_RING_CAP];
+    if (__atomic_load_n(&e->txid, __ATOMIC_ACQUIRE) != txid) return 0;
+    uint64_t vals[18];
+    vals[0] = __atomic_load_n(&e->new_pages, __ATOMIC_RELAXED);
+    vals[1] = __atomic_load_n(&e->page_count, __ATOMIC_RELAXED);
+    for (uint64_t k = 0; k < SQLPP_RING_MAX_PAGES; ++k) {
+        vals[2 + k * 4] = __atomic_load_n(&e->pages[k], __ATOMIC_RELAXED);
+        vals[3 + k * 4] = __atomic_load_n(&e->offsets[k], __ATOMIC_RELAXED);
+        vals[4 + k * 4] = __atomic_load_n(&e->lane_ids[k], __ATOMIC_RELAXED);
+        vals[5 + k * 4] = __atomic_load_n(&e->crcs[k], __ATOMIC_RELAXED);
+    }
+    memcpy(out, vals, sizeof(vals));
+    return 1;
+}
 static inline void cpu_relax(void) {
 #if defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
@@ -465,7 +585,7 @@ int32_t sqlpp_shm_lock(uint64_t ptr) {
     if (ptr == 0) return -1;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
     uint32_t pid = (uint32_t)getpid();
-    for (int i = 0; i < 8192; ++i) {
+    for (int i = 0; i < 2048; ++i) {
         if (try_lock(s, pid)) return 0;
         cpu_relax();
     }
@@ -676,5 +796,12 @@ int32_t sqlpp_sleep_us(uint64_t us) {
     req.tv_sec = (time_t)(us / 1000000ULL);
     req.tv_nsec = (long)((us % 1000000ULL) * 1000ULL);
     while (nanosleep(&req, &rem) == -1 && errno == EINTR) req = rem;
+    return 0;
+}
+int32_t sqlpp_fd_is_memory(int32_t fd) {
+    struct statfs st;
+    if (fd < 0) return 0;
+    if (fstatfs(fd, &st) != 0) return 0;
+    if (st.f_type == 0x01021994 || st.f_type == 0x858458f6) return 1; /* tmpfs, ramfs */
     return 0;
 }

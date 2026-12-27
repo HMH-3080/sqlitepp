@@ -841,14 +841,14 @@ test "shm lock recovers from a dead owner pid" {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-dead")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "lock.shm")?
-        let initb = std.bytes.Bytes.zeroed(602112)
+        let initb = std.bytes.Bytes.zeroed(641032)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         let raw = std.os.into_raw(move fd)
         defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, 602112)
+        let ptr = ShmLockSys.map(raw, 641032)
         assert ptr != 0
-        defer { let _ = ShmLockSys.unmap(ptr, 602112) }
+        defer { let _ = ShmLockSys.unmap(ptr, 641032) }
         let _ = ShmLockSys.init(ptr)
         assert ShmLockSys.lock(ptr) == 0
         assert ShmLockSys.unlock(ptr) == 0
@@ -875,7 +875,9 @@ test "shared sync modes and WAL-direct commit path" {
         let e = Engine.open_shared(path)?
         defer Engine.close(move e)
 
-        // Shared mode defaults to WAL-direct full-page commits and SyncMode.Full.
+        // Force the WAL-direct full-page commit path (memory-backed filesystems
+        // default to compact lane staging; durable filesystems default to WAL pages).
+        Engine.set_wal_direct(mut e, true)
         assert Engine.wal_direct(e)
         assert Engine.sync_mode(e) is .Full
         Engine.set_commit_profile(mut e, true)
@@ -992,14 +994,14 @@ test "shm snapshot registry: lock-free claim/release, epoch and checkpoint guard
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-snap-lf")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "snap.shm")?
-        let initb = std.bytes.Bytes.zeroed(602112)
+        let initb = std.bytes.Bytes.zeroed(641032)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         let raw = std.os.into_raw(move fd)
         defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, 602112)
+        let ptr = ShmLockSys.map(raw, 641032)
         assert ptr != 0
-        defer { let _ = ShmLockSys.unmap(ptr, 602112) }
+        defer { let _ = ShmLockSys.unmap(ptr, 641032) }
         let _ = ShmLockSys.init(ptr)
         let pid = std.os.current_pid().to_u64()
 
@@ -1105,9 +1107,9 @@ test "shared engines: lock-free read fast path stays epoch-safe across checkpoin
         let shm_fd = std.sys.Fs.open("$path-shm", .ReadWrite)?
         let shm_raw = std.os.into_raw(move shm_fd)
         defer std.sys.close_quiet(std.os.from_raw(shm_raw))
-        let shm_ptr = ShmLockSys.map(shm_raw, 602112)
+        let shm_ptr = ShmLockSys.map(shm_raw, 641032)
         assert shm_ptr != 0
-        defer { let _ = ShmLockSys.unmap(shm_ptr, 602112) }
+        defer { let _ = ShmLockSys.unmap(shm_ptr, 641032) }
 
         // e2 is current: this read takes the lock-free pin fast path.
         let old_reader = e2.begin_read()?

@@ -217,10 +217,17 @@ priv fn mw_expect_one(res: ExecResult) fails { Error } {
     }
 }
 
-priv fn bench_wal_direct_enabled() -> bool needs { std.sys.Env } {
+priv fn bench_wal_direct_override() -> Option<bool> needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("SQLPP_WAL_DIRECT") {
-        .Some(v) => !(v == "0") && !(std.text.ascii_lower_str(v) == "off") && !(std.text.ascii_lower_str(v) == "false"),
-        .None => true,
+        .Some(v) => .Some(!(v == "0") && !(std.text.ascii_lower_str(v) == "off") && !(std.text.ascii_lower_str(v) == "false")),
+        .None => .None,
+    }
+}
+
+priv fn bench_apply_wal_direct(mut db: Db) needs { std.sys.Env } {
+    match bench_wal_direct_override() {
+        .Some(v) => Db.set_wal_direct(mut db, v),
+        .None => {},
     }
 }
 
@@ -293,7 +300,7 @@ priv fn mw_setup(path: str, mode: str, workers: u64, txns: u64) needs { std.sys.
 }
 
 priv fn mw_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
-    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
+    bench_apply_wal_direct(mut db)
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -619,7 +626,7 @@ priv fn mw2_remove_quiet(path: str) needs { std.sys.Fs, ShmLockSys } {
 /// writer has finished. Stats line: `committed conflicts attempts elapsed_ns
 /// selects`.
 priv fn mw2_worker_run(mut db: Db, path: str, mode: str, worker_id: u64, txns: u64, writers: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
-    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
+    bench_apply_wal_direct(mut db)
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -941,7 +948,7 @@ priv fn app_setup(path: str, workers: u64) needs { std.sys.Fs, ShmLockSys } fail
 }
 
 priv fn app_worker_run(mut db: Db, worker_id: u64, txns: u64, think_us: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
-    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
+    bench_apply_wal_direct(mut db)
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -1184,7 +1191,7 @@ priv fn profile_parse_stats(text: str) -> Option<ProfileStats> {
 }
 
 priv fn profile_worker_run(mut db: Db, worker_id: u64, txns: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
-    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
+    bench_apply_wal_direct(mut db)
     let t_start = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0
@@ -1449,7 +1456,7 @@ priv fn heavy_setup(path: str, mode: str, workers: u64, txns: u64, batch: u64) n
 }
 
 priv fn heavy_worker_run(mut db: Db, mode: str, worker_id: u64, txns: u64, batch: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, ShmLockSys } fails { Error } {
-    Db.set_wal_direct(mut db, bench_wal_direct_enabled())
+    bench_apply_wal_direct(mut db)
     let t0 = bench_now()
     let conflicts: u64 = 0
     let attempts: u64 = 0

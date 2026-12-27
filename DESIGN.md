@@ -840,3 +840,27 @@ freelist claims). File `-meta`/`-snaps` fallback paths stay locked. Results:
 `--bench-scaling 2000` 16w **50,910→71,786 tx/s (+41%)**, profile 16w
 **49,580→72,427 tx/s** with begin **95→1–4 µs**, mixed readers
 **39,574→270,547 sel/s (6.8×)**; commit publish lock remains for Phase 2.
+
+Pass 5 phase 2 (shortened commit hull + adaptive staging): shm v5 appends a
+256-entry commit ring mirroring WAL-index entries (page_count <= 4; larger
+commits fall back to WAL scanning) and v6 adds a seqlock (`pub_seq`) around the
+published `(last_txid, wal_end)` frontier. `refresh_locked` applies recent
+commits from the ring with zero file syscalls, falls back to a direct WAL-tail
+scan, and no longer trusts the WAL-index sidecar for runtime correctness.
+WAL-direct page records and payload CRCs are prebuilt outside the publish
+lock; inside the lock only txid/new_pages headers and CRCs are patched before
+one WAL write. WAL-index sidecar entries are reserved under the lock and
+written after unlock (best-effort cache; open/runtime recover from WAL).
+Snapshot release and lane GC moved outside the lock; lock spin tuned
+8192→2048 pauses. Shared engines on tmpfs/ramfs default to compact lane
+staging (payload write+fsync outside lock, tiny WAL lane records) while
+durable filesystems default to WAL-direct; `Engine.set_wal_direct` and
+`SQLPP_WAL_DIRECT` override, and benchmarks only force the env override when
+set. A cross-process publish batch queue (leader reconstructing/publishing
+staged commits) was prototyped and reverted: 49–69k tx/s vs 145k direct and
+intermittent corruption in long runs; existing explicit leader/follower WAL
+fsync batching remains. G2 tmpfs median-of-3: scaling 16w **70,411→147,575
+tx/s (73%→166% of 1w)**, profile 16w **73,036→141,226 tx/s** with critical
+**12→4 µs**, writers16 disjoint/ranges/hot **49.3k/56.6k/17.7k →
+145.9k/138.0k/21.5k**, mw2 mixed **21.4k→44.7k tx/s**, readers
+**253k→544k sel/s**. Suite **151 tests**.

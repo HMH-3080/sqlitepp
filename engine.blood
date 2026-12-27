@@ -39,6 +39,10 @@ pub shareable extern service ShmLockSys {
     fn pub_set(ptr: u64, last_txid: u64, wal_end: u64) -> i32 = "sqlpp_shm_pub_set";
     fn pub_last_txid(ptr: u64) -> u64 = "sqlpp_shm_pub_last_txid";
     fn pub_wal_end(ptr: u64) -> u64 = "sqlpp_shm_pub_wal_end";
+    fn pub_seq(ptr: u64) -> u64 = "sqlpp_shm_pub_seq";
+    fn ring_publish(ptr: u64, txid: u64, new_pages: u64, count: u64, p0: u64, o0: u64, l0: u64, c0: u64, p1: u64, o1: u64, l1: u64, c1: u64, p2: u64, o2: u64, l2: u64, c2: u64, p3: u64, o3: u64, l3: u64, c3: u64) -> i32 = "sqlpp_shm_ring_publish";
+    fn ring_get_entry(ptr: u64, txid: u64, mut out: [u8]) -> i64 = "sqlpp_shm_ring_get_entry";
+    fn fd_is_memory(fd: i32) -> i32 = "sqlpp_fd_is_memory";
     fn snap_claim(ptr: u64, hint: u64, epoch: u64, txid: u64, token: u64, pid: u64) -> u64 = "sqlpp_shm_snap_claim";
     fn snap_claim_safe(ptr: u64, hint: u64, epoch: u64, txid: u64, token: u64, pid: u64) -> u64 = "sqlpp_shm_snap_claim_safe";
     fn snap_release(ptr: u64, slot: u64, token: u64) -> i32 = "sqlpp_shm_snap_release";
@@ -99,7 +103,7 @@ priv const WAL_IDX_KIND_LANE: u64 = 3
 priv const LANE_MAGIC: u64 = 0x314e_4c50_5051_4c53
 priv const LANE_VERSION: u64 = 2
 priv const LANE_HEADER_SIZE: u64 = 64
-priv const SHM_FILE_SIZE: u64 = 602112
+priv const SHM_FILE_SIZE: u64 = 641032
 priv const SHM_META_MAGIC: u64 = 0x3154_454d_5050_5153
 priv const SHM_META_VERSION: u64 = 2
 priv const SHM_META_FILE_SIZE: u64 = 2096
@@ -299,6 +303,9 @@ pub struct Engine {
     /// Per-engine random seed so snapshot tokens stay unique across engines in
     /// the same process (ABA protection for lock-free slot release).
     priv snap_seed: u64
+    priv deferred_idx_off: u64
+    priv deferred_idx_data: Vec<u8>
+    priv has_deferred_idx: bool
     priv stat_merged_commits: u64
     priv stat_conflict_commits: u64
     /// Page cache handed back from the most recently consumed transaction
@@ -1663,6 +1670,79 @@ priv fn apply_idx_entries(mut e: Engine, move raw: Vec<u8>) -> bool needs { std.
     true
 }
 
+/// Reads the published (last_txid, wal_end) frontier through the shm
+/// seqlock, retrying if a publisher was mid-update.
+priv fn read_pub_frontier(ptr: u64) -> Option<(u64, u64)> needs { ShmLockSys } {
+    let i: u64 = 0
+    while i < 16 {
+        let s1 = ShmLockSys.pub_seq(ptr)
+        if (s1 & 1u64) == 0 {
+            let l = ShmLockSys.pub_last_txid(ptr)
+            let w = ShmLockSys.pub_wal_end(ptr)
+            let s2 = ShmLockSys.pub_seq(ptr)
+            if s1 == s2 && (s2 & 1u64) == 0 { return .Some((l, w)) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Applies one ring entry buffer (144 bytes, layout from ring_get_entry) to
+/// the in-memory version index for `txid`.
+priv fn apply_one_ring_entry(mut e: Engine, txid: u64, b: [u8]) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let new_pages = get_u64_le(b, 0)
+    let count = get_u64_le(b, 8)
+    if count > 4 { return false }
+    let pi: u64 = 0
+    while pi < count {
+        let pg = get_u64_le(b, 16 + pi * 32)
+        let off = get_u64_le(b, 24 + pi * 32)
+        let lid = get_u64_le(b, 32 + pi * 32)
+        let crc = get_u64_le(b, 40 + pi * 32).to_u32()
+        if lid != 0 { ensure_lane_fd(mut e, lid)? }
+        add_version(mut e.versions, pg, Version { txid, offset: off, lane_id: lid, crc })
+        pi += 1
+    }
+    e.sizes.push(SizeMark { txid, pages: new_pages })
+    e.last_txid = txid
+    e.page_count = new_pages
+    e.idx_end += (count + 1) * WAL_IDX_ENTRY
+    true
+}
+
+/// Applies committed transactions mirrored in the shm ring from
+/// `e.last_txid+1` through `l1` (bounded to the ring capacity). Caller holds
+/// the shared main lock, so ring entries cannot change under us; validation
+/// runs before mutation for multi-transaction gaps.
+priv fn apply_ring_gap(mut e: Engine, l1: u64, w: u64) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if e.shm_ptr == 0 || l1 <= e.last_txid || w <= e.wal_end { return false }
+    let gap = l1 - e.last_txid
+    if gap > 256 { return false }
+    if gap == 1 {
+        let buf: [u8; 144] = [0u8; 144]
+        if ShmLockSys.ring_get_entry(e.shm_ptr, l1, mut buf[0u64..144u64]) == 0 { return false }
+        if !apply_one_ring_entry(mut e, l1, buf)? { return false }
+        e.wal_end = w
+        return true
+    }
+    let probe = e.last_txid + 1
+    while probe <= l1 {
+        let chk: [u8; 144] = [0u8; 144]
+        if ShmLockSys.ring_get_entry(e.shm_ptr, probe, mut chk[0u64..144u64]) == 0 { return false }
+        if get_u64_le(chk, 8) > 4 { return false }
+        probe += 1
+    }
+    let t = e.last_txid + 1
+    while t <= l1 {
+        let buf: [u8; 144] = [0u8; 144]
+        if ShmLockSys.ring_get_entry(e.shm_ptr, t, mut buf[0u64..144u64]) == 0 { return false }
+        let _ = apply_one_ring_entry(mut e, t, buf)?
+        t += 1
+    }
+    e.wal_end = w
+    true
+}
+
 /// Re-reads the WAL header and catches the in-memory index up to the file:
 /// a changed header salt (`base_*`) means another process checkpointed and reset
 /// the WAL, so the index is rebuilt from the new base; otherwise only newly
@@ -1678,23 +1758,35 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { E
         e.wal_raw = new_raw
         wal_reopened = true
     }
-    // Fast path v2 (shm): committers publish the (last_txid, wal_end)
-    // frontier under this same lock, so a stable pair equal to ours at
-    // the same epoch proves currency with mmap reads only — no syscalls.
-    // Any doubt falls through to the index-size check below.
+    // Fast path v2 (shm): consistent published (last_txid, wal_end) frontier
+    // at the same epoch proves currency with mmap reads only.
     if e.shared && !wal_reopened && e.shm_ptr != 0 {
-        let l1 = ShmLockSys.pub_last_txid(e.shm_ptr)
-        let w = ShmLockSys.pub_wal_end(e.shm_ptr)
-        let l2 = ShmLockSys.pub_last_txid(e.shm_ptr)
-        if l1 == l2 && l1 == e.last_txid && w == e.wal_end && shm_epoch(e)? == e.epoch {
-            return
+        match read_pub_frontier(e.shm_ptr) {
+            .Some(f) => {
+                let (l1, w) = f
+                if l1 == e.last_txid && w == e.wal_end && shm_epoch(e)? == e.epoch { return }
+            },
+            .None => {},
         }
     }
-    // Fast path (shared, lock held): committers append WAL-index entries
-    // under this same lock, so an unchanged index size at an unchanged
-    // epoch means no commit landed since our last refresh — skip the WAL
-    // fstat and header pread. Any doubt falls through to the full path.
-    if e.shared && !wal_reopened && e.idx_raw != 0 && file_size_raw(e.idx_raw)? == e.idx_end {
+    // Shared same-epoch fast path: catch up from the shm commit ring; if the
+    // ring gap is too large/missing, scan the WAL tail directly (the WAL is
+    // authoritative; the index sidecar is only an optional cache).
+    if e.shared && !wal_reopened && e.shm_ptr != 0 && shm_epoch(e)? == e.epoch {
+        let fr = read_pub_frontier(e.shm_ptr)
+        if fr is .Some(f) {
+            let (l1, w) = f
+            if l1 > e.last_txid && w > e.wal_end {
+                if apply_ring_gap(mut e, l1, w)? {
+                    return
+                }
+                let scan_ok = scan_wal_headers_buffered(mut e, e.wal_end, w, false)?
+                if scan_ok && e.wal_end == w {
+                    return
+                }
+            }
+        }
+    } else if e.shared && !wal_reopened && e.idx_raw != 0 && e.shm_ptr == 0 && file_size_raw(e.idx_raw)? == e.idx_end {
         return
     }
     let wal_size = file_size_raw(e.wal_raw)?
@@ -2045,6 +2137,7 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
             std.sys.close_quiet(std.os.from_raw(alloc_raw)); std.sys.close_quiet(std.os.from_raw(lanes_raw)); fail err
         } }
     } else { -1 }
+    let auto_wal_direct = if shared { ShmLockSys.fd_is_memory(db_raw) == 0 } else { false }
     let e = Engine {
         db_raw,
         wal_raw,
@@ -2088,9 +2181,12 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         prof_wal_write_ns: 0,
         prof_idx_write_ns: 0,
         sync_mode: SyncMode.Full,
-        wal_direct: shared,
+        wal_direct: auto_wal_direct,
         snap_hint: SNAP_SLOTS,
         snap_seed: ShmLockSys.random_u64() | 1u64,
+        deferred_idx_off: 0,
+        deferred_idx_data: [],
+        has_deferred_idx: false,
         stat_merged_commits: 0,
         stat_conflict_commits: 0,
         last_tx_cache: .None,
@@ -2307,10 +2403,13 @@ pub fn Engine.snapshot_pages(e: view Engine, snapshot: u64) -> u64 { pages_at(e,
 priv fn fast_snapshot_pin(mut e: Engine) -> Option<(u64, u64)> needs { ShmLockSys } {
     if e.shm_ptr == 0 { return .None }
     let ep = e.epoch
-    let l1 = ShmLockSys.pub_last_txid(e.shm_ptr)
-    let w = ShmLockSys.pub_wal_end(e.shm_ptr)
-    let l2 = ShmLockSys.pub_last_txid(e.shm_ptr)
-    if l1 != l2 || l1 != e.last_txid || w != e.wal_end { return .None }
+    match read_pub_frontier(e.shm_ptr) {
+        .Some(f) => {
+            let (l1, w) = f
+            if l1 != e.last_txid || w != e.wal_end { return .None }
+        },
+        .None => return .None,
+    }
     if ShmLockSys.epoch(e.shm_ptr) != ep { return .None }
     if ShmLockSys.ckpt_active(e.shm_ptr) != 0 { return .None }
     let token = next_snap_token(mut e)
@@ -2903,7 +3002,40 @@ priv fn flush_pending_wal_sync(mut e: Engine) needs { std.sys.Fs, ShmLockSys } f
     let _ = ShmLockSys.sync_complete_all(e.shm_ptr, e.epoch, e.wal_end)
 }
 
-priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64, force_wal_pages: bool) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+/// Builds WAL-index sidecar entries for a lane-record transaction without
+/// writing the file (written after the publish lock is released).
+priv fn build_idx_lane_bytes(txid: u64, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed((dirty_pages.len() + 1) * WAL_IDX_ENTRY)
+    let i: u64 = 0
+    while i < dirty_pages.len() {
+        let at = i * WAL_IDX_ENTRY
+        b.put_u64_le(at, WAL_IDX_KIND_LANE)
+        b.put_u64_le(at + 8, txid)
+        b.put_u64_le(at + 16, dirty_pages[i])
+        b.put_u64_le(at + 24, offsets[i])
+        b.put_u64_le(at + 32, lane_id)
+        b.put_u64_le(at + 40, crcs[i].to_u64())
+        i += 1
+    }
+    let at = dirty_pages.len() * WAL_IDX_ENTRY
+    b.put_u64_le(at, WAL_IDX_KIND_COMMIT)
+    b.put_u64_le(at + 8, txid)
+    b.put_u64_le(at + 16, new_pages)
+    b.into_vec()
+}
+
+priv fn patch_prebuilt_record_crc(mut b: std.bytes.Bytes, rec_at: u64, payload_len: u64) {
+    let header_crc: u32 = std.hash.crc32(b.view_range(rec_at, rec_at + 28))
+    let crc: u32 = if payload_len == 0 {
+        let none: Vec<u8> = []
+        std.hash.crc32_from(header_crc, none.view_of())
+    } else {
+        std.hash.crc32_from(header_crc, b.view_range(rec_at + RECORD_HEADER_SIZE, rec_at + RECORD_HEADER_SIZE + payload_len))
+    }
+    b.put_u32_le(rec_at + 28, crc)
+}
+
+priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64, force_wal_pages: bool, has_prebuilt: bool, move prebuilt_data: Vec<u8>, prebuilt_recs: Vec<u64>, prebuilt_crcs: Vec<u32>) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
     let cache_out = std.mem.replace(mut tx.cache, PageCache.new())
     e.last_tx_cache = .Some(move cache_out)
@@ -2918,59 +3050,72 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     let pub_pages: Vec<u64> = if fl_changed { tx.dirty.keys() } else { dirty_pages.clone() }
     let final_crcs: Vec<u32> = []
     let use_wal_pages = force_wal_pages || fl_changed || (resolved is .Merged && dirty_pages.len() > 0)
-    let t_crc0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
-    if use_wal_pages {
-        // Merged leaf pages changed after lane staging. Write their final bytes
-        // directly into the WAL as full page records (covered by the single WAL
-        // sync) instead of doing a serialized lane restage+fsync under the lock.
-        // CRC is recomputed only for pages leaf-merge rewrote; pages untouched
-        // since staging reuse their staged CRC (lane mode) — in WAL-direct
-        // mode crcs is empty and every page is computed exactly once here.
-        for i in 0..pub_pages.len() {
-            match tx.dirty.get_view(pub_pages[i]) {
-                .Some(data) => {
-                    let was_merged = false
-                    let mi: u64 = 0
-                    while mi < tx.merged_pages.len() {
-                        if tx.merged_pages[mi] == pub_pages[i] { was_merged = true }
-                        mi += 1
-                    }
-                    if !fl_changed && i < crcs.len() && !was_merged {
-                        final_crcs.push(crcs[i])
-                    } else {
-                        final_crcs.push(std.hash.crc32(data.view_of()))
-                    }
-                },
-                .None => final_crcs.push(0u32),
-            }
-        }
-    } else {
-        for i in 0..pub_pages.len() {
-            if i < crcs.len() { final_crcs.push(crcs[i]) } else { final_crcs.push(0u32) }
-        }
-    }
     let txid: u64 = e.last_txid + 1
     let start: u64 = e.wal_end
-    let per_page: u64 = if use_wal_pages { RECORD_HEADER_SIZE + PAGE_SIZE } else { RECORD_HEADER_SIZE + 24 }
-    let batch = std.bytes.Bytes.with_capacity(pub_pages.len() * per_page + RECORD_HEADER_SIZE)
+    let prebuilt_ok = use_wal_pages && has_prebuilt && resolved is .Clean && !fl_changed && pub_pages.len() == prebuilt_recs.len() && pub_pages.len() > 0
+    let batch = std.bytes.Bytes.with_capacity(0)
     let used_offsets: Vec<u64> = []
-    if use_wal_pages {
+    let used_lane_id: u64 = if use_wal_pages { 0u64 } else { lane_id }
+    let t_crc0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
+    if prebuilt_ok {
         for i in 0..pub_pages.len() {
-            let payload_at: u64 = start + batch.len() + RECORD_HEADER_SIZE
-            used_offsets.push(payload_at)
-            match tx.dirty.get_view(pub_pages[i]) {
-                .Some(data) => append_page_record(mut batch, txid, pub_pages[i], data.view_of()),
-                .None => {},
+            used_offsets.push(start + prebuilt_recs[i] + RECORD_HEADER_SIZE)
+            final_crcs.push(prebuilt_crcs[i])
+        }
+        batch = std.bytes.Bytes.from_vec(move prebuilt_data)
+        for i in 0..pub_pages.len() {
+            let rec_at = prebuilt_recs[i]
+            batch.put_u64_le(rec_at + 8, txid)
+            patch_prebuilt_record_crc(mut batch, rec_at, PAGE_SIZE)
+        }
+        let commit_at = batch.len() - RECORD_HEADER_SIZE
+        batch.put_u64_le(commit_at + 8, txid)
+        batch.put_u64_le(commit_at + 16, new_pages)
+        patch_prebuilt_record_crc(mut batch, commit_at, 0)
+    } else {
+        if use_wal_pages {
+            for i in 0..pub_pages.len() {
+                match tx.dirty.get_view(pub_pages[i]) {
+                    .Some(data) => {
+                        let was_merged = false
+                        let mi: u64 = 0
+                        while mi < tx.merged_pages.len() {
+                            if tx.merged_pages[mi] == pub_pages[i] { was_merged = true }
+                            mi += 1
+                        }
+                        if !fl_changed && i < crcs.len() && !was_merged {
+                            final_crcs.push(crcs[i])
+                        } else {
+                            final_crcs.push(std.hash.crc32(data.view_of()))
+                        }
+                    },
+                    .None => final_crcs.push(0u32),
+                }
+            }
+        } else {
+            for i in 0..pub_pages.len() {
+                if i < crcs.len() { final_crcs.push(crcs[i]) } else { final_crcs.push(0u32) }
             }
         }
-    } else {
-        for i in 0..pub_pages.len() {
-            used_offsets.push(offsets[i])
-            append_lane_record(mut batch, txid, pub_pages[i], lane_id, offsets[i], final_crcs[i])
+        let per_page: u64 = if use_wal_pages { RECORD_HEADER_SIZE + PAGE_SIZE } else { RECORD_HEADER_SIZE + 24 }
+        batch = std.bytes.Bytes.with_capacity(pub_pages.len() * per_page + RECORD_HEADER_SIZE)
+        if use_wal_pages {
+            for i in 0..pub_pages.len() {
+                let payload_at: u64 = start + batch.len() + RECORD_HEADER_SIZE
+                used_offsets.push(payload_at)
+                match tx.dirty.get_view(pub_pages[i]) {
+                    .Some(data) => append_page_record(mut batch, txid, pub_pages[i], data.view_of()),
+                    .None => {},
+                }
+            }
+        } else {
+            for i in 0..pub_pages.len() {
+                used_offsets.push(offsets[i])
+                append_lane_record(mut batch, txid, pub_pages[i], lane_id, offsets[i], final_crcs[i])
+            }
         }
+        append_commit_record(mut batch, txid, new_pages)
     }
-    let used_lane_id: u64 = if use_wal_pages { 0u64 } else { lane_id }
-    append_commit_record(mut batch, txid, new_pages)
     // WAL bytes are written under the lock, but the durability fsync is done
     // by Engine.commit after releasing the lock so concurrent writers' fsyncs
     // can batch/coalesce (group-commit friendly).
@@ -2989,19 +3134,11 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         },
         .None => {},
     }
-    let t_iw0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
-    let idx_res: Result<(), Error> = try {
-        idx_append_lane_tx(e, txid, pub_pages, used_offsets, used_lane_id, final_crcs, new_pages)?
-        .Ok(())
-    } catch { err => .Err(err) }
-    if e.prof_enabled { e.prof_idx_write_ns += ShmLockSys.now_ns() - t_iw0 }
-    match idx_res {
-        .Ok(_) => { e.idx_end += (pub_pages.len() + 1) * WAL_IDX_ENTRY },
-        .Err(err) => {
-            e.poisoned = true
-            fail err
-        },
-    }
+    let idx_off = e.idx_end
+    e.idx_end += (pub_pages.len() + 1) * WAL_IDX_ENTRY
+    e.deferred_idx_off = idx_off
+    e.deferred_idx_data = build_idx_lane_bytes(txid, pub_pages, used_offsets, used_lane_id, final_crcs, new_pages)
+    e.has_deferred_idx = true
     finish_shared_freelist(e, fl_plan)
     for i in 0..pub_pages.len() {
         add_version(mut e.versions, pub_pages[i], Version { txid, offset: used_offsets[i], lane_id: used_lane_id, crc: final_crcs[i] })
@@ -3010,6 +3147,22 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     e.last_txid = txid
     e.page_count = new_pages
     e.wal_end = start + batch.len()
+    if e.shm_ptr != 0 && pub_pages.len() <= 4 {
+        let cnt = pub_pages.len()
+        let rp0 = if cnt > 0 { pub_pages[0] } else { 0u64 }
+        let ro0 = if cnt > 0 { used_offsets[0] } else { 0u64 }
+        let rc0 = if cnt > 0 { final_crcs[0].to_u64() } else { 0u64 }
+        let rp1 = if cnt > 1 { pub_pages[1] } else { 0u64 }
+        let ro1 = if cnt > 1 { used_offsets[1] } else { 0u64 }
+        let rc1 = if cnt > 1 { final_crcs[1].to_u64() } else { 0u64 }
+        let rp2 = if cnt > 2 { pub_pages[2] } else { 0u64 }
+        let ro2 = if cnt > 2 { used_offsets[2] } else { 0u64 }
+        let rc2 = if cnt > 2 { final_crcs[2].to_u64() } else { 0u64 }
+        let rp3 = if cnt > 3 { pub_pages[3] } else { 0u64 }
+        let ro3 = if cnt > 3 { used_offsets[3] } else { 0u64 }
+        let rc3 = if cnt > 3 { final_crcs[3].to_u64() } else { 0u64 }
+        let _ = ShmLockSys.ring_publish(e.shm_ptr, txid, new_pages, cnt, rp0, ro0, used_lane_id, rc0, rp1, ro1, used_lane_id, rc1, rp2, ro2, used_lane_id, rc2, rp3, ro3, used_lane_id, rc3)
+    }
     shm_publish(e)
     if !use_wal_pages && pub_pages.len() > 0 {
         e.lane_cursor = offsets[0] + pub_pages.len() * PAGE_SIZE
@@ -3095,6 +3248,22 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
 /// when a page they read (but did not write) changed after the snapshot.
 /// Shared engines take `<path>-lock` and refresh the index from the WAL before
 /// validating, so commits from other processes are seen.
+/// Writes the deferred WAL-index sidecar entries after the publish lock was
+/// released. Runtime refresh does not depend on this cache; open rebuilds it
+/// from the WAL when stale/corrupt, so concurrent checkpoint rewrites cannot
+/// affect correctness.
+priv fn flush_deferred_idx(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if !e.has_deferred_idx { return }
+    let off = e.deferred_idx_off
+    let data = std.mem.replace(mut e.deferred_idx_data, [])
+    e.has_deferred_idx = false
+    let res: Result<(), Error> = try { write_at_raw(e.idx_raw, off, data.view_of())?; .Ok(()) } catch { err => .Err(err) }
+    match res {
+        .Ok(_) => {},
+        .Err(err) => { e.poisoned = true; fail err },
+    }
+}
+
 pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.poisoned { fail Error.Io }
     // Flush deferred freelist frees into this transaction's write set
@@ -3114,6 +3283,33 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let crcs: Vec<u32> = []
         let offsets: Vec<u64> = []
         let mut_t_after_write = t_stage0
+        let prebuilt_data: Vec<u8> = []
+        let prebuilt_recs: Vec<u64> = []
+        let prebuilt_crcs: Vec<u32> = []
+        let has_prebuilt = false
+        if e.wal_direct && dirty_pages.len() > 0 {
+            let pb = std.bytes.Bytes.with_capacity(dirty_pages.len() * (RECORD_HEADER_SIZE + PAGE_SIZE) + RECORD_HEADER_SIZE)
+            let recs: Vec<u64> = []
+            let pcrcs: Vec<u32> = []
+            let ok = true
+            for i in 0..dirty_pages.len() {
+                match tx.dirty.get_view(dirty_pages[i]) {
+                    .Some(data) => {
+                        recs.push(pb.len())
+                        pcrcs.push(std.hash.crc32(data.view_of()))
+                        append_page_record(mut pb, 0u64, dirty_pages[i], data.view_of())
+                    },
+                    .None => { ok = false },
+                }
+            }
+            if ok {
+                append_commit_record(mut pb, 0u64, 0u64)
+                prebuilt_data = pb.into_vec()
+                prebuilt_recs = recs
+                prebuilt_crcs = pcrcs
+                has_prebuilt = true
+            }
+        }
         if !e.wal_direct {
         if page_bytes > 0 {
             let stage = std.bytes.Bytes.with_capacity(page_bytes)
@@ -3194,7 +3390,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let prev_end = e.wal_end
         let t_pub0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
         let outcome_res: Result<CommitOutcome, Error> = try {
-            .Ok(publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, crcs, new_pages, force_wal_pages)?)
+            .Ok(publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, crcs, new_pages, force_wal_pages, has_prebuilt, prebuilt_data, prebuilt_recs, prebuilt_crcs)?)
         } catch { err => {
             let _ = snap_release(e, slot, token)
             shared_unlock(e)
@@ -3207,10 +3403,24 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             if e.wal_direct { e.lane_cursor += page_bytes }
             if e.sync_mode is .Full { let _ = ShmLockSys.sync_register(e.shm_ptr, commit_epoch, prev_end, commit_end) }
         }
-        let _ = snap_release(e, slot, token)
-        maybe_gc_lanes(e)
         if e.prof_enabled { e.prof_publish_ns += ShmLockSys.now_ns() - t_pub0 }
-        shared_unlock(e)
+        if e.shm_ptr == 0 {
+            maybe_gc_lanes(e)
+            shared_unlock(e)
+            let _ = snap_release(e, slot, token)
+            flush_deferred_idx(mut e)?
+        } else {
+            shared_unlock(e)
+            let _ = snap_release(e, slot, token)
+            flush_deferred_idx(mut e)?
+            if ShmLockSys.gc_limit(e.shm_ptr) > 1 {
+                let locked_gc: bool = shared_lock_quiet(e)
+                if locked_gc {
+                    maybe_gc_lanes(e)
+                    shared_unlock(e)
+                }
+            }
+        }
         // Explicit leader/follower group commit outside the publish lock.
         match outcome {
             .Committed { txid } => {
@@ -3681,8 +3891,9 @@ priv fn shared_checkpoint_split(mut e: Engine) -> CheckpointOutcome needs { std.
 /// simply skips; checkpoint errors poison this handle like explicit ones.
 priv fn maybe_auto_checkpoint(mut e: Engine) needs { std.sys.Fs, ShmLockSys } {
     if !e.shared || e.lane_quota == 0 { return }
-    if e.wal_end <= WAL_HEADER_SIZE { return }
-    if e.wal_end - WAL_HEADER_SIZE < e.lane_quota { return }
+    let wal_foot: u64 = if e.wal_end > WAL_HEADER_SIZE { e.wal_end - WAL_HEADER_SIZE } else { 0u64 }
+    let foot: u64 = if wal_foot > e.lane_cursor { wal_foot } else { e.lane_cursor }
+    if foot < e.lane_quota { return }
     if !try_lock_raw(e.sum_raw) { return }
     let res: Result<CheckpointOutcome, Error> = try {
         .Ok(shared_checkpoint_split(mut e)?)

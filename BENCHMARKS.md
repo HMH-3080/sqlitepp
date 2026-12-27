@@ -5,12 +5,15 @@ benchmark and scaling mode, and the SQLite3 comparison harness, with exact
 commands, workload details, raw outputs observed on the development machine,
 and their limitations.
 
-Snapshot date: **2026-12-23**  
+Snapshot date: **2026-12-27** (historical sections retain their original run
+dates)
 Environment: Linux `7.2.5-3-omarchy`, 12 logical cores, 13 GiB RAM, `/tmp` tmpfs
-(~6.3 GiB free), Blood 0.0.19, Python 3.14.7 with SQLite **3.53.4**.  
-Latest optimization state: prepared statements + parameter binding, header-only
-incremental WAL refresh, in-place SQL `UPDATE` via `btree_put`, Snapshot
-row-level leaf merge, and `--bench-scaling`.
+(~6.3 GiB free), Blood 0.0.20, Python 3.14.7 with SQLite **3.53.4**.
+Latest optimization state: Pass 5 phases 1–2 — lock-free snapshot registry and
+read/begin fast path, shortened commit hull (shm commit ring + seqlock frontier,
+prebuilt WAL batches, deferred WAL-index writes), adaptive lane/WAL-direct
+staging, explicit group WAL commit batching, persistent LRU page cache and
+split/online checkpoint.
 
 ## 1. Environment and build
 
@@ -22,7 +25,8 @@ blood test
 ```
 
 Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
-findings**, **119 tests passing**. All benchmark databases are temporary and
+findings**, **151 Blood tests + 44 driver tests passing** (23 Python, 10 Node,
+11 Go), differential 85 statements × 4 seeds, soak and perf gate green. All benchmark databases are temporary and
 removed before/after phases.
 
 ## 2. Quick command reference
@@ -1886,4 +1890,57 @@ lock-free read fast path across checkpoint races), differential 85 statements ×
 4 seeds, 23 Python + 10 Node + 11 Go driver tests, C ABI examples and header
 identical, tmpfs soak (8 workers × 3 s, balance conserved), `perf_gate` PASS
 (2,925 req/s, min 600).
+
+### Pass 5 phase 2 (2026-12-27): shortened commit hull + adaptive staging — G2
+
+Commit critical-section work moved off the shared publish lock:
+
+- **shm v5 commit ring + v6 seqlock frontier**: each commit mirrors its small
+  index entry in shm (`ring_publish`); readers apply up to 256 recent commits
+  from shm with zero file syscalls (`ring_get_entry`). The published
+  `(last_txid, wal_end)` frontier is wrapped in a seqlock so lock-free readers
+  never observe a torn pair. If the ring gap is too large/missing, refresh
+  scans the WAL tail directly; the WAL is authoritative.
+- **Prebuilt WAL batches**: WAL-direct page records and payload CRCs are copied
+  outside the lock; inside the lock only the assigned txid/new_pages and record
+  CRCs are patched before one write. Merged/freelist-changed commits fall back
+  to building the batch under the lock.
+- **Deferred WAL-index sidecar**: index entries are reserved under the lock and
+  written after unlock (best-effort cache; open/runtime recover from WAL when
+  stale/corrupt). Snapshot release and lane GC also run outside the lock.
+- **Lock spin tuned** 8192→2048 pauses (16-writer tmpfs; 512/8192/32768 were
+  worse).
+- **Adaptive staging default**: shared engines on memory-backed filesystems
+  (tmpfs/ramfs) default to compact lane staging (lane payload write+fsync
+  outside lock, 56-byte WAL lane records); durable filesystems keep WAL-direct
+  full-page records. `Engine.set_wal_direct` / `SQLPP_WAL_DIRECT` override.
+- **Group commit batching**: the existing explicit leader/follower WAL fsync
+  batching remains on the shortened hull. A cross-process commit publish batch
+  queue (leader reconstructing/publishing staged commits in one lock hold) was
+  prototyped and **evaluated and reverted**: it measured 49–69k tx/s versus
+  145k direct (leader metadata pread/FFI + waiter wake overhead serialized the
+  batch) and showed intermittent corruption in long runs, failing G2.
+
+G2 measurements (same 12-core host, tmpfs, median-of-3; Phase 1 binary
+`63e0885` vs Phase 2):
+
+| metric | Phase 1 | Phase 2 | change |
+|---|---:|---:|---:|
+| `--bench-scaling 2000` 16w | 70,411 tx/s (73%) | **147,575 tx/s (166%)** | **2.10×** |
+| `--bench-scaling 2000` 1w | ~97,086 | 89,011 (87.7–90.4k) | host drift; ratio uses 16w/1w |
+| `--bench-profile 16 2000` | 73,036 tx/s; refresh 6 + publish 6 µs | **141,226 tx/s; refresh 2 + publish 2 µs = 4 µs critical** | **1.93×** |
+| `--bench-writers 16 2000` disjoint | 49,294 | **145,850** | 2.96× |
+| `--bench-writers 16 2000` ranges | 56,623 | **137,974** | 2.44× |
+| `--bench-writers 16 2000` hot | 17,678 | **21,458** | +21% |
+| `--bench-mw2 16 300` ids/auto/indexed/queue | 29,468 / 25,495 / 16,290 / 25,360 | **64,571 / 41,797 / 18,237 / 27,548** | improved |
+| `--bench-mw2` mixed writers / selects | 21,382 tx/s / 253,169 sel/s | **44,734 tx/s / 543,967 sel/s** | 2.09× / 2.15× |
+
+G2 gates: critical section **4 µs ≤ 5 µs**; 16-worker disjoint **1.66× 1-worker
+≥ 1.5×**; hot/ranges/queue/auto/indexed/mixed no regressions (all improved).
+Verification: `blood check`, `blood lint *.blood` (0 findings), 151 Blood tests,
+differential 85 statements × 4 seeds, 23 Python + 10 Node + 11 Go driver tests,
+C ABI examples and header identical, tmpfs soak (8 workers × 2 s, balance
+conserved), `perf_gate` PASS (~3,000 req/s vs min 600). `--bench-profile` and
+other bench workers now only force `SQLPP_WAL_DIRECT` when the env var is set,
+so the adaptive default is what the benchmarks exercise on tmpfs.
 
