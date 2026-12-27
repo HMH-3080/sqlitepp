@@ -3,8 +3,10 @@
 Direct Go/cgo DB benchmark, no HTTP server or k6 in the measured path:
 16 Sqlite++ connections / 16 SQLite pooled connections, 3,000 virtual-client
 goroutines, mixed reads + explicit order transactions, latency percentiles and
-invariant verification. SQLite comparison uses `github.com/mattn/go-sqlite3`
-(WAL, `synchronous=FULL`, `busy_timeout=5000`, `BEGIN IMMEDIATE`, pool 16).
+invariant verification. Dataset: **5,000 accounts / 1,000 products / 5,000 seed
+orders** (enlarged from 3,000/200/500 to reduce hot-row conflicts). SQLite
+comparison uses `github.com/mattn/go-sqlite3` (WAL, `synchronous=FULL`,
+`busy_timeout=5000`, `BEGIN IMMEDIATE`, pool 16).
 Sqlite++ retries use deterministic exponential backoff with jitter (no RNG
 consumption, same workload sequence for both engines).
 
@@ -24,12 +26,14 @@ temp files removed (0 leftover; ~28 GiB free):
 
 | engine | req/s | requests | reads/writes | retries | p50 | p95 | p99 | max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **1,012** | 65,462 | 35,978 / 29,484 | 4,932 | 2.79 s | **4.70 s** | 6.83 s | **15.96 s** | OK |
-| SQLite3 Go | 331 | 22,802 | 12,567 / 10,235 | 9 | 5.93 s | 25.40 s | 37.77 s | 67.38 s | OK |
-| ratio | **3.05×** | | | | | **5.41× lower** | | **4.22× lower** | |
+| Sqlite++ | **975** | 63,491 | 34,869 / 28,622 | 2,061 | 2.64 s | **4.73 s** | 6.88 s | **10.15 s** | OK |
+| SQLite3 Go | 325 | 22,585 | 12,469 / 10,116 | 7 | 6.04 s | 25.68 s | 38.50 s | 69.00 s | OK |
+| ratio | **3.00×** | | | | | **5.43× lower** | | **6.80× lower** | |
 
-Earlier shorter refreshes recorded 1,914–2,364 vs 410–452 req/s (4.28–5.77×);
-host variance on this noisy encrypted btrfs volume is ~±7–15%.
+Enlarging the dataset from 3,000/200/500 cut Sqlite++ retries from 4,932 to
+2,061 and max tail 15.96 s → 10.15 s. Earlier shorter refreshes recorded
+1,914–2,364 vs 410–452 req/s (4.28–5.77×); host variance on this noisy
+encrypted btrfs volume is ~±7–15%.
 
 History: before pass 1 the same harness gave Sqlite++ **911 req/s**, p95 4.86 s,
 retries 953 (2.12× vs SQLite3 Go 429 req/s). Pass 1 (catalog/session caches,

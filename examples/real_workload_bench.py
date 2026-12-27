@@ -3,10 +3,12 @@
 
 Schema: accounts (CHECK balance >= 0, UNIQUE name), products (UNIQUE sku,
 CHECK price>0, CHECK stock>=0), orders (PK id, index on account_id, product_id).
-Each worker process runs a deterministic mix of point lookups, joins, correlated
-aggregates and explicit order transactions (read account/product, update both,
-insert order, commit) with conflict/retry handling. Parent verifies balance and
-stock invariants and reports throughput + read/write latency split.
+Default dataset: 5,000 accounts, 1,000 products, 5,000 seeded orders (override
+with --accounts/--products/--seed-orders). Each worker process runs a
+deterministic mix of point lookups, joins, correlated aggregates and explicit
+order transactions (read account/product, update both, insert order, commit)
+with conflict/retry handling. Parent verifies balance and stock invariants and
+reports throughput + read/write latency split.
 
 Measurement methodology:
   * Workers run a warmup phase (4 read shapes + a full order transaction rolled
@@ -19,9 +21,16 @@ Measurement methodology:
     coordinator skew but exclusive of process startup/shutdown).
 
 Usage:
+  # fixed request count (default dataset 5,000 accounts / 1,000 products / 5,000 orders)
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
     python3 examples/real_workload_bench.py --workers 4 --requests 5000 \
       --warmup 20 --dir /tmp --json-out /tmp/bench.json
+
+  # exact 60-second measurement window per worker
+  PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
+    python3 examples/real_workload_bench.py --workers 12 --duration 60 \
+      --accounts 5000 --products 1000 --seed-orders 5000 \
+      --warmup 20 --seed 42 --dir /path/on/NVMe --json-out /tmp/bench.json
 """
 import argparse
 import json
@@ -49,9 +58,9 @@ SCHEMA = (
     "CREATE INDEX idx_orders_account ON orders (account_id, id);"
     "CREATE INDEX idx_orders_product ON orders (product_id);"
 )
-SEED_ACCOUNTS = 100
-SEED_PRODUCTS = 100
-SEED_ORDERS = 500
+SEED_ACCOUNTS = 5000
+SEED_PRODUCTS = 1000
+SEED_ORDERS = 5000
 
 READ_QUERIES = (
     (
@@ -431,6 +440,8 @@ def run_engine(args, tmpdir, engine):
             sys.executable, os.path.abspath(__file__), "--worker",
             "--engine", engine, "--db", db_path,
             "--worker-id", str(wid), "--workers", str(args.workers),
+            "--accounts", str(args.accounts), "--products", str(args.products),
+            "--seed-orders", str(args.seed_orders),
             "--requests", str(args.requests), "--duration", str(args.duration),
             "--seed", str(args.seed), "--warmup", str(args.warmup),
             "--result", result_path, "--ready", ready_path, "--go", go_path,
@@ -649,6 +660,9 @@ def run_all(args):
                 },
                 "options": {
                     "workers": args.workers,
+                    "accounts": args.accounts,
+                    "products": args.products,
+                    "seed_orders": args.seed_orders,
                     "requests": args.requests,
                     "duration": args.duration,
                     "warmup": args.warmup,
@@ -673,8 +687,12 @@ def run_all(args):
 
 
 def main():
+    global SEED_ACCOUNTS, SEED_PRODUCTS, SEED_ORDERS
     ap = argparse.ArgumentParser(description="Realistic mixed OLTP + analytics benchmark with startup-excluded timing")
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--accounts", type=int, default=SEED_ACCOUNTS)
+    ap.add_argument("--products", type=int, default=SEED_PRODUCTS)
+    ap.add_argument("--seed-orders", type=int, default=SEED_ORDERS)
     ap.add_argument("--requests", type=int, default=5000)
     ap.add_argument("--duration", type=float, default=0.0, help="run each worker for this many seconds instead of --requests")
     ap.add_argument("--warmup", type=int, default=20)
@@ -691,6 +709,9 @@ def main():
     ap.add_argument("--ready", default="")
     ap.add_argument("--go", default="")
     args = ap.parse_args()
+    SEED_ACCOUNTS = args.accounts
+    SEED_PRODUCTS = args.products
+    SEED_ORDERS = args.seed_orders
     if args.worker:
         if args.engine == "sqlpp" and sqlpp is None:
             sys.stderr.write("sqlpp Python driver import failed\n")

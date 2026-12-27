@@ -116,10 +116,14 @@ releases.
   version and reads rows via `sqlpp_fetch_row_pack` with lazy `lastrowid`.
   Same-host paired 4×5,000-request median of 3 improved **2,965→5,988 req/s
   (~2.02×)**; ratio vs SQLite3 **0.24×→0.49×**, read p50 **0.65→0.14 ms**,
-  read p95 **8.48→5.15 ms**, write p50 **0.31→0.19 ms**. Headline panels were
-  rerun at exact 60-second windows (see `BENCHMARKS.md`): Go 1,012 vs 331
-  req/s (3.05×), Python NVMe 1,018 vs 345 (2.95×), FastAPI 1,819 vs 294
-  (6.19×), tmpfs mixed 1,637 vs 2,529 (0.65×, growing table).
+  read p95 **8.48→5.15 ms**, write p50 **0.31→0.19 ms**. A follow-up 60-second
+  refresh enlarged default datasets (Python/Go **5,000 accounts / 1,000
+  products / 5,000 seed orders**; FastAPI **10,000 accounts**) and tuned workers
+  (Python NVMe 12, tmpfs 4; Go writers 16 and FastAPI 16 confirmed by probes),
+  cutting conflicts (mixed 2,371→17, Python NVMe 5,112→55, Go retries
+  4,932→2,061). Final exact 60-second panels (`BENCHMARKS.md`): Go **975 vs
+  325 req/s (3.00×)**, Python NVMe **1,104 vs 306 (3.61×)**, FastAPI **2,012
+  vs 285 (7.06×)**, tmpfs mixed **1,414 vs 2,260 (0.63×, growing table)**.
 ### Fixed
 
 - Shared freelist snapshot reuse: `Engine.claim_shared_free_page` could return

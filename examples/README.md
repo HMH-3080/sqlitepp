@@ -38,10 +38,12 @@ sync mode and WAL-direct flag; `.integrity_check` scans tables/indexes and print
 ## 3) Realistic mixed OLTP + analytics workload benchmark
 
 `examples/real_workload_bench.py` runs the same explicit schema + dataset on Sqlite++
-and SQLite3 with separate worker processes. Mix: point lookups, joins, correlated
-subqueries, grouped analytics scans, and explicit order transactions (read account +
-product, update balance + stock, insert order, commit) with conflict/retry handling.
-Parent verifies balance/stock invariants, order totals, and prints throughput/latency.
+and SQLite3 with separate worker processes. Default dataset: **5,000 accounts,
+1,000 products, 5,000 seeded orders** (override with `--accounts`, `--products`,
+`--seed-orders`). Mix: point lookups, joins, correlated subqueries, grouped
+analytics scans, and explicit order transactions (read account + product, update
+balance + stock, insert order, commit) with conflict/retry handling. Parent
+verifies balance/stock/order invariants and prints throughput/latency.
 
 **Methodology (startup-excluded):** each worker performs `--warmup` (default 20)
 iterations of the 4 read query shapes plus a full order transaction that is always
@@ -62,21 +64,23 @@ python3 examples/real_workload_bench.py --workers 4 --requests 5000 --warmup 20 
 ```
 
 For a real-disk run pass `--dir /path/on/your/SSD` (the script creates/removes its temp
-dir there). Latest local **`/tmp` tmpfs** 60-second run after the read-path pass
-(`perf/read-gap`, similar commit `6c3e6ae`; 4 workers for 60 s each with
-`--duration 60`, `seed=42`, `warmup=20`; duration mode verifies per-engine
-balance/stock/order invariants; the orders table grows during the run):
+dir there). Latest local **`/dev/shm` tmpfs** 60-second run after the read-path
+pass with the enlarged dataset (4 workers for 60 s each, `--duration 60`,
+`--accounts 5000 --products 1000 --seed-orders 5000`, `seed=42`, `warmup=20`;
+duration mode verifies per-engine balance/stock/order invariants; the `orders`
+table grows from 5,000 to 43,201 rows for Sqlite++ during the run):
 
 | engine | req/s (60 s) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **Sqlite++** | **1,637** | 53,970 | 44,295 | 2,371 | 0.27 / 24.68 ms | 0.20 / 0.66 ms | OK |
-| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 2,529 | 83,451 | 68,391 | 0 | 0.05 / 17.69 ms | 0.04 / 0.27 ms | OK |
-| ratio | **0.65×** | | | | | | |
+| **Sqlite++** | **1,414** | 46,695 | 38,201 | 17 | 0.11 / 27.27 ms | 0.19 / 0.47 ms | OK |
+| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 2,260 | 74,605 | 61,095 | 0 | 0.02 / 19.31 ms | 0.05 / 0.36 ms | OK |
+| ratio | **0.63×** | | | | | | |
 
-On the fixed 20,000-request paired comparison (median of 3), the pass delivered
-**~2.02× Sqlite++ throughput** (2,965→5,988 req/s; read p50 0.65→0.14 ms, read
-p95 8.48→5.15 ms, write p50 0.31→0.19 ms). In 60-second mode the grouped-scan
-query over the growing `orders` table (44,795 inserted orders for Sqlite++)
+Enlarging the dataset cut conflicts from 2,371 (100/100/500 dataset) to 17. On
+the earlier small-dataset fixed 20,000-request paired comparison (median of 3),
+the read-path pass delivered **~2.02× Sqlite++ throughput** (2,965→5,988 req/s;
+read p50 0.65→0.14 ms, read p95 8.48→5.15 ms, write p50 0.31→0.19 ms). In
+60-second mode the global grouped-scan query over the growing `orders` table
 dominates read p95. The read-path pass adds
 correlated index planning, ordered PK-join LIMIT early stop, hash/simple-column
 aggregate fast paths, simple SELECT/B-tree leaf/insert fast paths, unchanged
@@ -84,8 +88,9 @@ index UPDATE skipping, and Python schema-version metadata cache + packed row
 fetch. The remaining gap is write-path B-tree/catalog overhead and fixed
 per-statement cost vs native SQLite3; see [../BENCHMARKS.md](../BENCHMARKS.md).
 
-Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
-after every repeat and must be identical; all repeats passed (+ parent balance/stock/order-total invariants).
+In fixed-request mode cross-engine final `accounts`/`products`/`orders` tables
+are compared row-for-row after every repeat and must be identical (all passed);
+duration mode verifies each engine's balance/stock/order invariants instead.
 Older numbers produced by the pre-fix harness (which included spawn time and ran on
 encrypted btrfs NVMe) are marked historical in [../BENCHMARKS.md](../BENCHMARKS.md)
 and are not directly comparable to the startup-excluded results above.
@@ -107,10 +112,11 @@ PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so python3 examples/perf_gate.py \
 Stdlib-only wrapper that runs the benchmark in a fresh temp directory (`/dev/shm`
 when writable with >64 MiB free, else `tempfile.gettempdir()`), requires exit 0,
 both engines' invariants OK, 0 worker failures, identical cross-engine final data,
-and Sqlite++ `req/s >= --min-rate`, then cleans up. `--min-rate 600` is ~31% of
-the observed CI Sqlite++ steady-state rate (~1,921 req/s on `ubuntu-latest` at
-20,000 requests): a catastrophic 3–4× regression fails while ordinary runner
-noise passes. CI runs this gate as the `Performance gate` job.
+and Sqlite++ `req/s >= --min-rate`, then cleans up. `--min-rate 600` is a
+conservative floor (the enlarged default dataset measured ~3,100 req/s locally on
+a single gate run; earlier 100/100/500 CI runs observed ~1,921 req/s on
+`ubuntu-latest` at 20,000 requests): a catastrophic regression fails while
+ordinary runner noise passes. CI runs this gate as the `Performance gate` job.
 
 ## 4) Multi-writer microbenchmark vs SQLite3 WAL
 
@@ -221,21 +227,25 @@ Full tables and caveats: [examples/web/README.md](web/README.md).
 
 ### Strong stress test: 16 writers × 3,000 virtual clients (Express + k6, local NVMe)
 
-Pre-seeds 3,000 users/accounts once, runs 16 Express cluster workers and k6
-with 3,000 VUs for 5 s mixed read/order/transfer traffic on local NVMe
+Pre-seeds accounts once (10,000 for the latest FastAPI 60 s run; 3,000 for the
+historical Express 5 s run), runs 16 Express cluster/uvicorn workers and k6 with
+3,000 VUs of mixed read/order/transfer traffic on local NVMe
 (`--dir /path/on/NVMe`), same app for SQLite3:
 
 ```sh
 SQLPP_LIBRARY=/tmp/libsqlpp.so SQLPP_LANE_QUOTA=8388608 \
+python3 examples/web/loadtest.py --app fastapi --python /tmp/sqlpp-web-venv/bin/python \
+  --workers 16 --vus 3000 --duration 60s --accounts 10000 --mix mixed --dir /path/on/NVMe
+python3 examples/web/loadtest.py --app fastapi-sqlite --python /tmp/sqlpp-web-venv/bin/python \
+  --workers 16 --vus 3000 --duration 60s --accounts 10000 --mix mixed --dir /path/on/NVMe
+# historical Express 5 s run:
 python3 examples/web/loadtest.py --app express --workers 16 --vus 3000 --duration 5s \
-  --accounts 3000 --mix mixed --dir /path/on/NVMe
-python3 examples/web/loadtest.py --app express-sqlite --workers 16 --vus 3000 --duration 5s \
   --accounts 3000 --mix mixed --dir /path/on/NVMe
 ```
 
 Recorded NVMe runs:
 - Express: Sqlite++ **13,199 requests / 2,028 req/s**, 0 failed checks, avg 1.15 s, p95 5.16 s, 2,637 orders, PASS; SQLite3 5,225 requests / 601 req/s, 12 failed checks (0.22%), avg 3.33 s, p95 5.97 s, 1,042 orders, PASS.
-- FastAPI (latest 60 s run): Sqlite++ **114,719 requests / 1,819 req/s**, 0 failed, avg 1.58 s, p95 2.97 s, max 5.59 s, 23,467 orders, PASS; SQLite3 20,970 requests / 294 req/s, 0 failed, avg 9.34 s, p95 26.86 s, max 40.10 s, 4,736 orders, PASS. Express above is the earlier 5 s recorded run.
+- FastAPI (latest 60 s run, 10,000 accounts): Sqlite++ **126,252 requests / 2,012 req/s**, 0 failed, avg 1.44 s, p95 2.92 s, max 5.98 s, 25,765 orders, PASS; SQLite3 21,977 requests / 285 req/s, 0 failed, avg 9.17 s, p95 27.78 s, max 44.43 s, 5,079 orders, PASS. Express above is the earlier 5 s recorded run.
 Both exceed k6's p95<1.5s threshold because 3,000 VUs saturate the 12-core host
 (stress/contention example, not latency SLO).
 
@@ -255,12 +265,14 @@ CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
   --seed 42 --dir /path/on/NVMe
 ```
 
-Latest NVMe run (2026-12-27), 60 s window: Sqlite++ **1,012 req/s**
-(65,462 requests), p50 2.79 s, p95 **4.70 s**, max 15.96 s, retries 4,932 vs
-SQLite3 Go 331 req/s (22,802 requests), p50 5.93 s, p95 25.40 s, max 67.38 s
-(3.05× throughput / 5.41× lower p95); all invariants OK, 0 failures, temp
-files cleaned up. Earlier shorter refreshes recorded 1,914–2,364 vs 410–452
-req/s (4.28–5.77×); variance is host noise.
+Latest NVMe run (2026-12-27), 60 s window with enlarged dataset (5,000
+accounts / 1,000 products / 5,000 seed orders): Sqlite++ **975 req/s**
+(63,491 requests), p50 2.64 s, p95 **4.73 s**, max 10.15 s, retries 2,061 vs
+SQLite3 Go 325 req/s (22,585 requests), p50 6.04 s, p95 25.68 s, max 69.00 s
+(3.00× throughput / 5.43× lower p95); all invariants OK, 0 failures, temp
+files cleaned up. Retries fell from 4,932 with the earlier 3000/200/500
+dataset. Earlier shorter refreshes recorded 1,914–2,364 vs 410–452 req/s
+(4.28–5.77×); variance is host noise.
 Before pass 1 the same harness gave 911 req/s / p95 4.86 s. Composite prefix
 join micro read 151 µs → 17.7 µs; the read-path pass (`perf/read-gap`) later cut
 the benchmark join query 520→51 µs at 10k orders and raised paired 20k tmpfs
