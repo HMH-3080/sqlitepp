@@ -35,6 +35,9 @@ pub struct Pred {
     pub col: str
     pub op: CmpOp
     pub value: Value
+    /// True when `value` already carries the column's canonical stored form
+    /// (e.g. a runtime outer-row value extracted from a correlated predicate).
+    pub pre_normalized: bool = false
 }
 
 @derive(Copy, Eq)

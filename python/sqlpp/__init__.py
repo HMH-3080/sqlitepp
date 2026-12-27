@@ -11,6 +11,7 @@ import datetime as _dt
 import decimal as _decimal
 import os
 import random
+import struct as _struct
 import threading
 import time
 import uuid as _uuid
@@ -176,6 +177,7 @@ def _get_lib() -> ctypes.CDLL:
     sig("sqlpp_column_count", ctypes.c_uint32, [ctypes.c_uint64])
     sig("sqlpp_column_name", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32, u8p, ctypes.c_size_t])
     sig("sqlpp_column_type", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint32])
+    sig("sqlpp_fetch_row_pack", ctypes.c_int64, [ctypes.c_uint64, u8p, ctypes.c_size_t])
     sig("sqlpp_column_i64", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32])
     sig("sqlpp_column_real", ctypes.c_double, [ctypes.c_uint64, ctypes.c_uint32])
     sig("sqlpp_column_blob", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32, u8p, ctypes.c_size_t])
@@ -188,6 +190,7 @@ def _get_lib() -> ctypes.CDLL:
     sig("sqlpp_commit", ctypes.c_int32, [ctypes.c_uint64])
     sig("sqlpp_rollback", ctypes.c_int32, [ctypes.c_uint64])
     sig("sqlpp_in_transaction", ctypes.c_uint32, [ctypes.c_uint64])
+    sig("sqlpp_schema_version", ctypes.c_uint64, [ctypes.c_uint64])
     sig("sqlpp_checkpoint", ctypes.c_int32, [ctypes.c_uint64])
     sig("sqlpp_set_lane_quota", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint64])
     sig("sqlpp_lane_bytes", ctypes.c_uint64, [ctypes.c_uint64])
@@ -230,6 +233,9 @@ class Connection:
         # from another connection/process (including same-count RENAME COLUMN)
         # cannot be observed locally, so descriptions are rebuilt per execute.
         self._bind_count_cache: dict[str, int] = {}
+        # Schema-versioned metadata cache keyed by SQL text:
+        # sql -> (schema_version, description, column_count).
+        self._meta_cache: dict[str, tuple[int, Optional[tuple], int]] = {}
         # Reusable scratch buffer for text/blob/error reads (serialized by _lock).
         self._scratch_cap = 512
         self._scratch = (ctypes.c_uint8 * self._scratch_cap)()
@@ -321,8 +327,12 @@ class Connection:
             return cur
 
     def execute(self, sql: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
-        cur = self.cursor()
-        return cur.execute(sql, parameters)
+        cur = Cursor(self)
+        with self._lock:
+            self._check_open()
+            self._cursors.add(cur)
+            cur._execute_locked(sql, parameters)
+            return cur
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Sequence[Any]]) -> "Cursor":
         cur = self.cursor()
@@ -484,6 +494,12 @@ class Connection:
 
 
 class Cursor:
+    __slots__ = (
+        "connection", "_lib", "_stmt", "_stmt_sql", "_closed", "_description",
+        "_rowcount", "_lastrowid", "_status", "arraysize", "_column_count",
+        "_last_has_more", "__weakref__",
+    )
+
     def __init__(self, connection: Connection) -> None:
         self.connection = connection
         self._lib = connection._lib
@@ -496,6 +512,7 @@ class Cursor:
         self._status = SQLPP_DONE
         self.arraysize = 1
         self._column_count = 0
+        self._last_has_more = False
 
     # PEP 249 optional attribute aliases
     @property
@@ -508,6 +525,8 @@ class Cursor:
 
     @property
     def lastrowid(self) -> Optional[int]:
+        if self._lastrowid is None:
+            return int(self._lib.sqlpp_last_insert_rowid(self.connection._conn))
         return self._lastrowid
 
     def _check(self) -> None:
@@ -536,26 +555,35 @@ class Cursor:
         ncol = self._column_count
         if ncol == 0:
             return None
-        lib = self._lib
-        stmt = self._stmt
         conn = self.connection
+        data = conn._read_scratch(self._lib.sqlpp_fetch_row_pack, self._stmt)
         row: list[Any] = []
-        for col in range(ncol):
-            typ = lib.sqlpp_column_type(stmt, col)
-            if typ == SQLPP_NULL:
+        pos = 0
+        unpack = _struct.unpack_from
+        for _ in range(ncol):
+            tag = data[pos]
+            pos += 1
+            if tag == 0:
                 row.append(None)
-            elif typ == SQLPP_INTEGER:
-                row.append(int(lib.sqlpp_column_i64(stmt, col)))
-            elif typ == SQLPP_TEXT:
-                row.append(_decode_utf8(conn._read_scratch(lib.sqlpp_column_text, stmt, col)))
-            elif typ == SQLPP_REAL:
-                row.append(float(lib.sqlpp_column_real(stmt, col)))
-            elif typ == SQLPP_BLOB:
-                row.append(conn._read_scratch(lib.sqlpp_column_blob, stmt, col))
-            elif typ < 0:
-                raise InterfaceError(conn._stmt_error(stmt) or "column access failed")
+            elif tag == 1:
+                row.append(unpack("<q", data, pos)[0])
+                pos += 8
+            elif tag == 2:
+                ln = unpack("<I", data, pos)[0]
+                pos += 4
+                row.append(_decode_utf8(data[pos:pos + ln]))
+                pos += ln
+            elif tag == 3:
+                row.append(unpack("<d", data, pos)[0])
+                pos += 8
+            elif tag == 4:
+                ln = unpack("<I", data, pos)[0]
+                pos += 4
+                row.append(data[pos:pos + ln])
+                pos += ln
             else:
-                raise NotSupportedError(f"unsupported column type {typ}")
+                raise InterfaceError(f"invalid packed row tag {tag}")
+        self._last_has_more = data[pos] == 1
         return tuple(row)
 
     def _bind_params(self, params: Sequence[Any], expected: int) -> None:
@@ -613,21 +641,38 @@ class Cursor:
                 conn._raise_conn(rc)
 
     def _refresh_metadata(self) -> None:
-        """Build description from the current statement on every execute.
+        """Reuse column metadata while the connection's schema is unchanged.
 
-        Rebuilding column names/count per execute (not per row) keeps cross-
-        connection and cross-process DDL—including same-count RENAME COLUMN—
-        visible without stale metadata, while per-row reads reuse
-        ``self._column_count``.
+        The core bumps ``sqlpp_schema_version`` on local DDL and when a peer
+        connection's DDL changes the rendered catalog schema, so cached names
+        stay accurate across cross-connection RENAME COLUMN / add / drop
+        column while avoiding per-execute column-name C calls on the hot path.
         """
-        ncol = int(self._lib.sqlpp_column_count(self._stmt))
-        if ncol > 0:
-            desc: Optional[tuple] = tuple(
-                (self._current_column_name(i), None, None, None, None, None, None)
-                for i in range(ncol)
-            )
+        conn = self.connection
+        lib = self._lib
+        sql = self._stmt_sql
+        cached = conn._meta_cache.get(sql) if sql is not None else None
+        if cached is not None and cached[1] is None and cached[2] == 0:
+            self._description = None
+            self._column_count = 0
+            return
+        ver = int(lib.sqlpp_schema_version(conn._conn))
+        if cached is not None and cached[0] == ver:
+            desc = cached[1]
+            ncol = cached[2]
         else:
-            desc = None
+            ncol = int(lib.sqlpp_column_count(self._stmt))
+            if ncol > 0:
+                desc = tuple(
+                    (self._current_column_name(i), None, None, None, None, None, None)
+                    for i in range(ncol)
+                )
+            else:
+                desc = None
+            if sql is not None:
+                if len(conn._meta_cache) >= 256:
+                    conn._meta_cache.clear()
+                conn._meta_cache[sql] = (ver, desc, ncol)
         self._description = desc
         self._column_count = ncol
 
@@ -644,33 +689,36 @@ class Cursor:
 
     def execute(self, sql: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
         with self.connection._lock:
-            self._check()
+            return self._execute_locked(sql, parameters)
+
+    def _execute_locked(self, sql: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
+        self._check()
+        self._close_stmt()
+        self._description = None
+        self._rowcount = -1
+        self._lastrowid = None
+        self._column_count = 0
+        if not isinstance(sql, str):
+            raise ProgrammingError("SQL must be a string")
+        conn = self.connection
+        self._stmt = conn._acquire_stmt(sql)
+        self._stmt_sql = sql
+        expected = conn._expected_bind_count(sql, self._stmt)
+        try:
+            self._bind_params(parameters or (), expected)
+            self._status = self._lib.sqlpp_step(self._stmt)
+        except Exception:
             self._close_stmt()
-            self._description = None
-            self._rowcount = -1
-            self._lastrowid = None
-            self._column_count = 0
-            if not isinstance(sql, str):
-                raise ProgrammingError("SQL must be a string")
-            conn = self.connection
-            self._stmt = conn._acquire_stmt(sql)
-            self._stmt_sql = sql
-            expected = conn._expected_bind_count(sql, self._stmt)
-            try:
-                self._bind_params(parameters or (), expected)
-                self._status = self._lib.sqlpp_step(self._stmt)
-            except Exception:
-                self._close_stmt()
-                raise
-            if self._status not in (SQLPP_ROW, SQLPP_DONE):
-                msg = conn._stmt_error(self._stmt)
-                self._close_stmt()
-                raise _exception_for(self._status, msg or f"step failed: {self._status}")
-            self._refresh_metadata()
-            if self._description is None:
-                self._rowcount = int(self._lib.sqlpp_changes(conn._conn))
-            self._lastrowid = int(self._lib.sqlpp_last_insert_rowid(conn._conn))
-            return self
+            raise
+        if self._status not in (SQLPP_ROW, SQLPP_DONE):
+            msg = conn._stmt_error(self._stmt)
+            self._close_stmt()
+            raise _exception_for(self._status, msg or f"step failed: {self._status}")
+        self._refresh_metadata()
+        if self._description is None:
+            self._rowcount = int(self._lib.sqlpp_changes(conn._conn))
+        self._lastrowid = None
+        return self
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Sequence[Any]]) -> "Cursor":
         with self.connection._lock:
@@ -716,10 +764,7 @@ class Cursor:
         if self._status != SQLPP_ROW:
             raise InterfaceError(f"unexpected cursor state {self._status}")
         row = self._read_row()
-        self._status = self._lib.sqlpp_step(self._stmt)
-        if self._status not in (SQLPP_ROW, SQLPP_DONE):
-            msg = self.connection._stmt_error(self._stmt)
-            raise _exception_for(self._status, msg or f"step failed: {self._status}")
+        self._status = SQLPP_ROW if self._last_has_more else SQLPP_DONE
         return row
 
     def fetchone(self) -> Optional[tuple]:
@@ -740,15 +785,21 @@ class Cursor:
         return rows
 
     def fetchall(self) -> list[tuple]:
-        rows: list[tuple] = []
-        with self.connection._lock:
+        conn = self.connection
+        with conn._lock:
             self._check()
-            while True:
-                row = self._fetchone_locked()
-                if row is None:
-                    break
+            if self._stmt == 0:
+                raise ProgrammingError("no statement executed")
+            if self._description is None or self._status == SQLPP_DONE:
+                return []
+            if self._status != SQLPP_ROW:
+                raise InterfaceError(f"unexpected cursor state {self._status}")
+            rows: list[tuple] = []
+            while self._status == SQLPP_ROW:
+                row = self._read_row()
+                self._status = SQLPP_ROW if self._last_has_more else SQLPP_DONE
                 rows.append(row)
-        return rows
+            return rows
 
     def __iter__(self) -> "Cursor":
         return self

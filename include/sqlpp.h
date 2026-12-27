@@ -70,6 +70,7 @@ extern int32_t sqlpp_column_type(uint64_t stmt, uint32_t col);
 extern int32_t sqlpp_commit(uint64_t conn);
 extern int64_t sqlpp_errmsg(uint64_t conn, uint8_t *out_ptr, size_t out_len);
 extern int32_t sqlpp_exec(uint64_t conn, const uint8_t *sql_ptr, size_t sql_len);
+extern int64_t sqlpp_fetch_row_pack(uint64_t stmt, uint8_t *out_ptr, size_t out_len);
 extern uint32_t sqlpp_in_transaction(uint64_t conn);
 extern uint64_t sqlpp_lane_bytes(uint64_t conn);
 extern int64_t sqlpp_last_insert_rowid(uint64_t conn);
@@ -78,6 +79,7 @@ extern int32_t sqlpp_prepare(uint64_t conn, const uint8_t *sql_ptr, size_t sql_l
 extern int64_t sqlpp_query(const uint8_t *db_path_ptr, size_t db_path_len, const uint8_t *sql_ptr, size_t sql_len, uint8_t *out_ptr, size_t out_len);
 extern int32_t sqlpp_reset(uint64_t stmt);
 extern int32_t sqlpp_rollback(uint64_t conn);
+extern uint64_t sqlpp_schema_version(uint64_t conn);
 extern int32_t sqlpp_set_lane_quota(uint64_t conn, uint64_t bytes);
 extern int32_t sqlpp_set_sync_mode(uint64_t conn, int32_t mode);
 extern int32_t sqlpp_step(uint64_t stmt);

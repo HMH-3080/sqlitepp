@@ -325,8 +325,10 @@ pub fn encode_row(values: Vec<Value>) -> std.bytes.Bytes {
 }
 
 pub fn decode_row(cell: std.bytes.Bytes) -> Vec<Value> fails { Error } {
-    let out: Vec<Value> = []
     let n: u64 = cell.len()
+    let raw_est = n / 4
+    let est: u64 = if raw_est > 32 { 32 } else if raw_est < 4 { 4 } else { raw_est }
+    let out: Vec<Value> = Vec.with_capacity(est)
     let pos: u64 = 0
     while pos < n {
         let tag = cell.byte(pos)

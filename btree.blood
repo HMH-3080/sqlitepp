@@ -134,7 +134,7 @@ priv fn encode_leaf_stored(entries: Vec<StoredEntry>) -> std.bytes.Bytes fails {
 priv fn decode_leaf_stored(p: std.bytes.Bytes) -> Vec<StoredEntry> fails { Error } {
     if btree_page_kind(p) != NODE_LEAF { fail Error.Corrupt }
     let count = b_u16(p, 2).to_u64()
-    let out: Vec<StoredEntry> = []
+    let out: Vec<StoredEntry> = Vec.with_capacity(count)
     let at: u64 = NODE_HEADER
     let i: u64 = 0
     while i < count {
@@ -820,6 +820,74 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
+        if value.len() <= INLINE_MAX {
+            let count = b_u16(page, 2).to_u64()
+            let scan: u64 = NODE_HEADER
+            let i: u64 = 0
+            let placed = false
+            let found = false
+            let old_is_ovf = false
+            let pos_at: u64 = NODE_HEADER
+            let old_entry_len: u64 = 0
+            while i < count {
+                if scan + 12 > PAGE_SIZE { fail Error.Corrupt }
+                let ekey = b_u64(page, scan)
+                let raw_len = b_u32(page, scan + 8)
+                let is_ovf = (raw_len & OVERFLOW_BIT) != 0
+                let payload_len = (raw_len & PAYLOAD_MASK).to_u64()
+                if is_ovf && payload_len != OVERFLOW_PTR_LEN { fail Error.Corrupt }
+                if !is_ovf && payload_len > INLINE_MAX { fail Error.Corrupt }
+                if scan + 12 + payload_len > PAGE_SIZE { fail Error.Corrupt }
+                let total = 12 + payload_len
+                if !placed {
+                    if ekey == key {
+                        if !allow_replace { fail Error.Sql { msg: "duplicate key in index" } }
+                        found = true
+                        old_is_ovf = is_ovf
+                        pos_at = scan
+                        old_entry_len = total
+                        placed = true
+                    } else if ekey > key {
+                        pos_at = scan
+                        placed = true
+                    }
+                }
+                scan += total
+                i += 1
+            }
+            let old_end = scan
+            if !placed {
+                pos_at = old_end
+                placed = true
+            }
+            let new_entry_len = 12 + value.len()
+            let new_total = old_end + new_entry_len - old_entry_len
+            if new_total <= PAGE_SIZE {
+                if found && old_is_ovf {
+                    let old_head = b_u64(page, pos_at + 12)
+                    free_overflow_chain(e, mut tx, old_head)?
+                }
+                let out = std.bytes.Bytes.zeroed(PAGE_SIZE)
+                out.set(0, NODE_LEAF)
+                out.put_u16_le(2, if found { count } else { count + 1 }.to_u16())
+                let prefix_len = pos_at - NODE_HEADER
+                if prefix_len > 0 {
+                    out.copy_from_slice(NODE_HEADER, page.view_of(), NODE_HEADER, prefix_len)
+                }
+                out.put_u64_le(pos_at, key)
+                out.put_u32_le(pos_at + 8, value.len().to_u32())
+                if value.len() > 0 {
+                    out.copy_from_slice(pos_at + 12, value, 0, value.len())
+                }
+                let suffix_start = pos_at + old_entry_len
+                let suffix_len = old_end - suffix_start
+                if suffix_len > 0 {
+                    out.copy_from_slice(pos_at + new_entry_len, page.view_of(), suffix_start, suffix_len)
+                }
+                tx.write(page_id, out.view_of())?
+                return .None
+            }
+        }
         let entries = decode_leaf_stored(page)?
         let pos: u64 = entries.len()
         let found = false
@@ -958,14 +1026,36 @@ pub fn btree_get(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> Option
         let page = std.bytes.Bytes.from_vec(move pv)
         let kind = btree_page_kind(page)
         if kind == NODE_LEAF {
-            let entries = decode_leaf_stored(page)?
-            for ent in move entries {
-                if ent.key == key {
-                    let le = materialize_stored(e, mut tx, move ent)?
-                    found = .Some(le.value)
+            let count = b_u16(page, 2).to_u64()
+            let at: u64 = NODE_HEADER
+            let idx: u64 = 0
+            while idx < count {
+                if at + 12 > PAGE_SIZE { fail Error.Corrupt }
+                let ekey = b_u64(page, at)
+                let raw_len = b_u32(page, at + 8)
+                let is_ovf = (raw_len & OVERFLOW_BIT) != 0
+                let payload_len = (raw_len & PAYLOAD_MASK).to_u64()
+                if is_ovf && payload_len != OVERFLOW_PTR_LEN { fail Error.Corrupt }
+                if !is_ovf && payload_len > INLINE_MAX { fail Error.Corrupt }
+                if at + 12 + payload_len > PAGE_SIZE { fail Error.Corrupt }
+                if ekey == key {
+                    if is_ovf {
+                        let head = b_u64(page, at + 12)
+                        let total = b_u32(page, at + 20).to_u64()
+                        let value = read_overflow(e, mut tx, head, total)?
+                        found = .Some(value)
+                    } else {
+                        let value: Vec<u8> = []
+                        if payload_len > 0 {
+                            value.push_bytes(page.view_range(at + 12, at + 12 + payload_len))
+                        }
+                        found = .Some(value)
+                    }
                     break
                 }
-                if ent.key > key { break }
+                if ekey > key { break }
+                at += 12 + payload_len
+                idx += 1
             }
             done = true
         } else if kind == NODE_INTERNAL {
@@ -1001,11 +1091,35 @@ priv fn scan_rec(e: view Engine, mut tx: WriteTx, page_id: u64, bounds: KeyBound
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
-        let entries = decode_leaf_stored(page)?
-        for ent in move entries {
-            if bounds.has_lo && ent.key < bounds.lo { continue }
-            if bounds.has_hi && ent.key > bounds.hi { break }
-            out.push(materialize_stored(e, mut tx, move ent)?)
+        let count = b_u16(page, 2).to_u64()
+        let at: u64 = NODE_HEADER
+        let i: u64 = 0
+        while i < count {
+            if at + 12 > PAGE_SIZE { fail Error.Corrupt }
+            let ekey = b_u64(page, at)
+            let raw_len = b_u32(page, at + 8)
+            let is_ovf = (raw_len & OVERFLOW_BIT) != 0
+            let payload_len = (raw_len & PAYLOAD_MASK).to_u64()
+            if is_ovf && payload_len != OVERFLOW_PTR_LEN { fail Error.Corrupt }
+            if !is_ovf && payload_len > INLINE_MAX { fail Error.Corrupt }
+            if at + 12 + payload_len > PAGE_SIZE { fail Error.Corrupt }
+            if (!bounds.has_lo || ekey >= bounds.lo) && (!bounds.has_hi || ekey <= bounds.hi) {
+                if is_ovf {
+                    let head = b_u64(page, at + 12)
+                    let total = b_u32(page, at + 20).to_u64()
+                    let value = read_overflow(e, mut tx, head, total)?
+                    out.push(LeafEntry { key: ekey, value })
+                } else {
+                    let value: Vec<u8> = []
+                    if payload_len > 0 {
+                        value.push_bytes(page.view_range(at + 12, at + 12 + payload_len))
+                    }
+                    out.push(LeafEntry { key: ekey, value })
+                }
+            }
+            if bounds.has_hi && ekey > bounds.hi { break }
+            at += 12 + payload_len
+            i += 1
         }
         return
     }
@@ -1037,9 +1151,32 @@ priv fn collect_rec(e: view Engine, mut tx: WriteTx, page_id: u64, mut out: Vec<
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
-        let entries = decode_leaf_stored(page)?
-        for ent in move entries {
-            out.push(materialize_stored(e, mut tx, move ent)?)
+        let count = b_u16(page, 2).to_u64()
+        let at: u64 = NODE_HEADER
+        let i: u64 = 0
+        while i < count {
+            if at + 12 > PAGE_SIZE { fail Error.Corrupt }
+            let ekey = b_u64(page, at)
+            let raw_len = b_u32(page, at + 8)
+            let is_ovf = (raw_len & OVERFLOW_BIT) != 0
+            let payload_len = (raw_len & PAYLOAD_MASK).to_u64()
+            if is_ovf && payload_len != OVERFLOW_PTR_LEN { fail Error.Corrupt }
+            if !is_ovf && payload_len > INLINE_MAX { fail Error.Corrupt }
+            if at + 12 + payload_len > PAGE_SIZE { fail Error.Corrupt }
+            if is_ovf {
+                let head = b_u64(page, at + 12)
+                let total = b_u32(page, at + 20).to_u64()
+                let value = read_overflow(e, mut tx, head, total)?
+                out.push(LeafEntry { key: ekey, value })
+            } else {
+                let value: Vec<u8> = []
+                if payload_len > 0 {
+                    value.push_bytes(page.view_range(at + 12, at + 12 + payload_len))
+                }
+                out.push(LeafEntry { key: ekey, value })
+            }
+            at += 12 + payload_len
+            i += 1
         }
         return
     }

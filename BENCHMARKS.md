@@ -1666,3 +1666,55 @@ Same-host measurements (tmpfs, `/dev/shm`):
 Verification: 147 Blood tests (lint 0), drivers 23 Python + 10 Node + 11 Go,
 C stateful example and header identical, differential 85 statements × 4 seeds,
 soak tmpfs balance, `perf_gate` PASS.
+
+### Pass 4 P1b (2026-12-27): read-heavy gap pass (planner, B-tree, driver)
+
+This pass attacks the read-heavy mixed-workload gap against SQLite3 with
+correctness-preserving fast paths rather than new SQL features:
+
+1. **SQL planner/execution**: correlated `inner.col <op> outer.col` predicates
+   are bound from the outer row and fed to the base-table index planner (q0
+   correlated SUM at 10k orders: **3,716→173 µs**); single INNER/LEFT PK joins
+   with a base index matching ORDER BY + LIMIT scan in index order and stop at
+   LIMIT+OFFSET after join filtering (q2: **520→51 µs**); single-integer
+   GROUP BY uses a hash map and simple-column aggregates accumulate directly
+   without row clones/value vectors (q3 at 10k: **9,922→3,355 µs**); simple
+   single-table SELECTs skip general scope/projection setup (q1 SKU lookup:
+   **39→17.6 µs** including Python driver).
+2. **B-tree hot paths**: `btree_get` leaf lookup scans the stored page bytes
+   directly; `btree_collect`/`btree_scan_range` decode leaves directly into
+   `LeafEntry`; inline leaf insert/replace shuffles raw page ranges without
+   decode/encode. Raw in-tx insert **52.7→28.4 µs**; update **41→13.7 µs**
+   after UPDATE skips untouched index/unique maintenance.
+3. **Python driver/C ABI**: schema-versioned column-metadata cache (metadata
+   path **9.4→1.1 µs/query**), `sqlpp_fetch_row_pack` (packed values + advance,
+   one C call per row instead of per-column type/value calls + step), slots
+   for `Cursor`, single-lock `Connection.execute`, fast `fetchall`, lazy
+   `lastrowid`.
+
+**Micro profile (single connection, 10,000 orders, µs/query, before→after;
+SQLite3 in parentheses):** q0 3,716→173 (25); q1 39→17.6 (4.5); q2 520→51
+(7.3); q3 9,922→3,355 (2,503); total 14,197→3,597 (2,534) = **3.95× faster
+on the four read shapes**, now ~1.4× SQLite3 on the aggregate scan and ~5–7×
+on point/correlated shapes.
+
+**Mixed workload (`examples/perf_gate.py`; before = `ccf6aef` baseline;
+same host; 4 workers, 20 warmup):**
+
+| Run | Sqlite++ req/s | SQLite3 req/s | ratio | read p50/p95 ms | write p50/p95 ms |
+|---|---:|---:|---:|---|---|
+| baseline 4×3,000 median of 3 | 4,265 | 16,667 | 0.26× | 0.44 / 5.26 | 0.31 / 0.52 |
+| after 4×3,000 median of 3 | **10,354** | 17,406 | **0.59×** | **0.11 / 2.57** | **0.18 / 0.34** |
+| baseline 4×5,000 single | 2,869 | 12,833 | 0.22× | 0.65 / 8.63 | 0.31 / 0.54 |
+| after 4×5,000 single | **7,153** | 13,692 | **0.52×** | **0.12 / 4.51** | **0.18 / 0.36** |
+
+Host variance is significant (SQLite3 12.8–17.9k on tmpfs); the 3k median
+pair shows **~2.4× Sqlite++ throughput** and the 20k pair **~2.5×**, cutting
+the gap but not fully closing it. Remaining gap is dominated by write-path
+B-tree/catalog write amplification and per-statement fixed overhead vs
+SQLite3's compiled C/bytecode engine; next work: core prepared-plan/write-path
+reductions (see `ROADMAP.md`).
+
+Verification: 148 Blood tests (+1 read-path suite), lint 0, header identical,
+drivers 23 Python + 10 Node + 11 Go, differential 85 statements × 4 seeds,
+soak tmpfs balance, `perf_gate` PASS.

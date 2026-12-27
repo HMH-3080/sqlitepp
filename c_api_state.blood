@@ -530,6 +530,56 @@ priv fn current_value(st: CStmt, col: u32) -> Option<Value> {
     .Some(row[col.to_u64()].clone())
 }
 
+@export("sqlpp_fetch_row_pack")
+pub fn c_fetch_row_pack(stmt: u64, mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
+        if !s.data[0].has_result || s.data[0].done || s.data[0].row_idx >= s.data[0].rows.len() {
+            put_stmt(move s)
+            return -1
+        }
+        let row = s.data[0].rows[s.data[0].row_idx]
+        let b = std.bytes.Bytes.with_capacity(64)
+        for v in row {
+            match v {
+                .Null => b.push_byte(0),
+                .Int(n) => {
+                    b.push_byte(1)
+                    b.push_u64_le(n.to_u64())
+                },
+                .Text(t) => {
+                    b.push_byte(2)
+                    b.push_u32_le(t.len().to_u32())
+                    b.push_str(t)
+                },
+                .Real(x) => {
+                    b.push_byte(3)
+                    b.push_u64_le(std.f64.to_bits(x))
+                },
+                .Blob(bytes) => {
+                    b.push_byte(4)
+                    b.push_u32_le(bytes.len().to_u32())
+                    b.push_bytes(bytes.view_of())
+                },
+                .Param(_) => b.push_byte(0),
+            }
+        }
+        let next = s.data[0].row_idx + 1
+        let has_more = next < s.data[0].rows.len()
+        b.push_byte(if has_more { 1 } else { 0 })
+        let n = copy_bytes_out(b.view_of(), mut out)
+        if n >= 0 {
+            if has_more {
+                s.data[0].row_idx = next
+            } else {
+                s.data[0].done = true
+            }
+        }
+        put_stmt(move s)
+        n
+    }
+}
+
 @export("sqlpp_column_count")
 pub fn c_column_count(stmt: u64) -> u32 {
     provide { std.sys.SystemFs, ShmLockSys } {
@@ -712,6 +762,16 @@ pub fn c_in_transaction(conn: u64) -> u32 {
         let active = if Db.in_transaction(c.data[0].db) { 1u32 } else { 0u32 }
         put_conn(move c)
         active
+    }
+}
+
+@export("sqlpp_schema_version")
+pub fn c_schema_version(conn: u64) -> u64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
+        let v = Db.schema_version(c.data[0].db)
+        put_conn(move c)
+        v
     }
 }
 

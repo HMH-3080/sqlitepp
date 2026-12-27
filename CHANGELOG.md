@@ -98,8 +98,26 @@ releases.
 - `BENCHMARKS.md`: same-host baseline matrix for the multi-writer work
   ("Pass 4 baseline", 2026-12-25).
 
+### Added
+
+- C ABI `sqlpp_schema_version` (schema-change token for driver metadata
+  caches) and `sqlpp_fetch_row_pack` (packed row fetch + cursor advance used by
+  the Python driver; additive exports in `include/sqlpp.h`).
+
 ### Changed
 
+- Read-heavy path optimization pass: correlated outer-column predicates now
+  feed the base-table index planner; single INNER/LEFT PK joins with an ordered
+  base index and LIMIT stop early; single-integer GROUP BY uses a hash map and
+  simple-column aggregates accumulate directly; simple single-table SELECTs
+  bypass general scope/projection setup; B-tree point lookups, leaf collection
+  and inline leaf inserts use direct page-byte fast paths; UPDATE skips
+  unchanged index/unique maintenance; Python caches column metadata by schema
+  version and reads rows via `sqlpp_fetch_row_pack` with lazy `lastrowid`.
+  Same-host 4×3,000-request median improved **4,265→~10,300 req/s (~2.4×)**;
+  20k mixed run **2,869→7,153 req/s (~2.5×)** with read p50 **0.44→0.11 ms**
+  and write p50 **0.31→0.18 ms** (see `BENCHMARKS.md`; still ~0.5–0.65×
+  SQLite3 on tmpfs).
 - Persistent version-validated LRU page cache (512 pages) per connection:
   cache entries are keyed by committed page version + logical page count, now
   carried across auto-commit reads/writes, explicit `SqlTx` transactions and
