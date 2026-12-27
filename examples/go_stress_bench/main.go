@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	seedAccounts = 3000
-	seedProducts = 200
-	seedOrders   = 500
+	seedAccounts = 5000
+	seedProducts = 1000
+	seedOrders   = 5000
 )
 
 var schema = []string{

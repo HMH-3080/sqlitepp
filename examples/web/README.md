@@ -119,11 +119,14 @@ backup/restore PASS. See `BENCHMARKS.md` for full caveats.
 ### Strong stress test: 16 app workers × 3,000 virtual clients (local NVMe)
 
 Same Express schema/API, pre-seeded once by `loadtest.py` (3,000 users +
-3,000 accounts), 16 cluster workers (`WORKERS` cap raised to 32), k6 3,000 VUs
-for 5 s, `--mix mixed` (reads + orders + transfers), temp DB under an encrypted
-btrfs NVMe directory (`--dir`). SQLite3 app uses WAL/FULL/`busy_timeout=5000`/
-`BEGIN IMMEDIATE`. Both runs verified balance conservation (`3,000,000,000`),
-checkpoint during traffic, binary backup + restore.
+3,000 accounts for the historical Express 5 s run; **10,000** for the latest
+FastAPI 60 s run), 16 cluster/uvicorn workers (`WORKERS` cap raised to 32), k6
+3,000 VUs (5 s Express / 60 s FastAPI), `--mix mixed` (reads + orders +
+transfers), temp DB under an encrypted btrfs NVMe directory (`--dir`). SQLite3
+app uses WAL/FULL/`busy_timeout=5000`/`BEGIN IMMEDIATE`. Latest Express run
+verified balance conservation `3,000,000,000`; latest FastAPI run verified
+`10,000,000,000`; both checkpointed during traffic and passed binary backup +
+restore.
 
 | stack (16 workers × 3,000 VUs × 5 s Express; 60 s FastAPI, mixed, NVMe) | Sqlite++ | SQLite3 | ratio |
 |---|---:|---:|---:|
@@ -132,17 +135,18 @@ checkpoint during traffic, binary backup + restore.
 | Express failed checks | **0** (0.00%) | 12 (0.22%) | — |
 | Express avg / p95 / max | **1.15 s / 5.16 s / 6.13 s** | 3.33 s / 5.97 s / 8.34 s | avg 2.90× lower |
 | Express orders created | **2,637** | 1,042 | 2.53× |
-| FastAPI requests (latest 60 s run) | **114,719** | 20,970 | **5.47×** |
-| FastAPI req/s | **1,819** | 294 | **6.19×** |
+| FastAPI requests (latest 60 s run) | **126,252** | 21,977 | **5.74×** |
+| FastAPI req/s | **2,012** | 285 | **7.06×** |
 | FastAPI failed checks | **0** (0.00%) | 0 (0.00%) | — |
-| FastAPI avg / p95 / max | **1.58 s / 2.97 s / 5.59 s** | 9.34 s / 26.86 s / 40.10 s | avg 5.91× lower |
-| FastAPI orders created | **23,467** | 4,736 | 4.95× |
+| FastAPI avg / p95 / max | **1.44 s / 2.92 s / 5.98 s** | 9.17 s / 27.78 s / 44.43 s | avg 6.37× lower |
+| FastAPI orders created | **25,765** | 5,079 | 5.07× |
 | balance/checkpoint/backup | PASS | PASS | — |
 
 FastAPI Sqlite++ result is after removing the global `threading.RLock` and using
 a per-worker connection pool (`SQLPP_CONN_POOL`, default 2; uvicorn 16 workers ×
-2 = 32 writers). Latest 60 s run measured 1,819 vs 294 req/s
-(p95 2.97 s vs 26.86 s); Express rows above are the earlier 5 s recorded run.
+2 = 32 writers). Latest 60 s run with 10,000 accounts measured 2,012 vs 285
+req/s (p95 2.92 s vs 27.78 s); Express rows above are the earlier 5 s recorded
+run with 3,000 accounts.
 Both stacks crossed the k6 p95<1.5s threshold because 3,000 VUs saturate the
 local 12-core host; this is a contention/soak stress example, not a latency SLO
 benchmark. Reproduce:
@@ -155,9 +159,9 @@ python3 examples/web/loadtest.py --app express --workers 16 --vus 3000 --duratio
 python3 examples/web/loadtest.py --app express-sqlite --workers 16 --vus 3000 --duration 5s \
   --accounts 3000 --mix mixed --dir /path/on/SSD/sqlpp-web
 python3 examples/web/loadtest.py --app fastapi --python /tmp/sqlpp-web-venv/bin/python \
-  --workers 16 --vus 3000 --duration 5s --accounts 3000 --mix mixed --dir /path/on/SSD/sqlpp-web
+  --workers 16 --vus 3000 --duration 60s --accounts 10000 --mix mixed --dir /path/on/SSD/sqlpp-web
 python3 examples/web/loadtest.py --app fastapi-sqlite --python /tmp/sqlpp-web-venv/bin/python \
-  --workers 16 --vus 3000 --duration 5s --accounts 3000 --mix mixed --dir /path/on/SSD/sqlpp-web
+  --workers 16 --vus 3000 --duration 60s --accounts 10000 --mix mixed --dir /path/on/SSD/sqlpp-web
 ```
 
 ### k6 scripts
