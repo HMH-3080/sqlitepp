@@ -3503,3 +3503,63 @@ test "ordered composite index prefix/range, ORDER BY index and EXPLAIN QUERY PLA
         assert rm.len() == 2 && t_is_int(rm[0][0], 1) && t_is_int(rm[1][0], 3)
     }
 }
+
+test "SQL rowid virtual column and last_insert_rowid API" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-rowid-api")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        // No INTEGER PRIMARY KEY column: hidden rowid is the storage key.
+        t_changed(db.exec("CREATE TABLE u (a TEXT, b INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO u VALUES ('q', 7), ('r', 8)")?)?
+        assert Db.last_insert_rowid(db) == 2
+        // SELECT * must not expose the hidden rowid column.
+        let (cstar, rstar) = t_rows(db.exec("SELECT * FROM u ORDER BY rowid")?)?
+        assert cstar == ["a", "b"] && rstar.len() == 2
+        let (_, lr) = t_rows(db.exec("SELECT last_insert_rowid() FROM u")?)?
+        assert lr.len() == 2 && t_is_int(lr[0][0], 2)
+        // Virtual column aliases, expressions, predicates, qualified names.
+        let (c1, r1) = t_rows(db.exec("SELECT rowid, oid, _rowid_, a FROM u ORDER BY rowid DESC")?)?
+        assert c1 == ["rowid", "oid", "_rowid_", "a"]
+        assert r1.len() == 2
+        assert t_is_int(r1[0][0], 2) && t_is_int(r1[0][1], 2) && t_is_int(r1[0][2], 2) && t_is_text(r1[0][3], "r")
+        assert t_is_int(r1[1][0], 1)
+        let (_, r2) = t_rows(db.exec("SELECT a FROM u WHERE rowid = 2")?)?
+        assert r2.len() == 1 && t_is_text(r2[0][0], "r")
+        let (_, r3) = t_rows(db.exec("SELECT a FROM u WHERE oid BETWEEN 1 AND 2 ORDER BY _rowid_ DESC")?)?
+        assert r3.len() == 2 && t_is_text(r3[0][0], "r") && t_is_text(r3[1][0], "q")
+        let (_, r4) = t_rows(db.exec("SELECT x.rowid + 10, x.a FROM u AS x WHERE x.rowid = 1")?)?
+        assert r4.len() == 1 && t_is_int(r4[0][0], 11) && t_is_text(r4[0][1], "q")
+        let (_, r5) = t_rows(db.exec("SELECT COUNT(*) FROM u WHERE rowid > 0")?)?
+        assert r5.len() == 1 && t_is_int(r5[0][0], 2)
+        // An explicit column named rowid shadows the virtual column.
+        t_changed(db.exec("CREATE TABLE shadow (rowid TEXT, v INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO shadow (v) VALUES (5)")?)?
+        let (_, rs) = t_rows(db.exec("SELECT rowid, v FROM shadow")?)?
+        assert rs.len() == 1 && t_is_null(rs[0][0]) && t_is_int(rs[0][1], 5)
+        // Explicit id, multi-row insert, UPDATE, failed insert, UPSERT.
+        t_changed(db.exec("CREATE TABLE w (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO w (id, v) VALUES (10, 'x')")?)?
+        assert Db.last_insert_rowid(db) == 10
+        t_changed(db.exec("INSERT INTO w (id, v) VALUES (10, 'y') ON CONFLICT(id) DO UPDATE SET v = 'z'")?)?
+        assert Db.last_insert_rowid(db) == 10
+        t_changed(db.exec("INSERT INTO w (id, v) VALUES (11, 'y')")?)?
+        assert Db.last_insert_rowid(db) == 11
+        t_changed(db.exec("UPDATE w SET v = 'u' WHERE id = 11")?)?
+        assert Db.last_insert_rowid(db) == 11
+        assert t_sql_fails(mut db, "INSERT INTO w (id, v) VALUES (11, 'dup')")?
+        assert Db.last_insert_rowid(db) == 11
+        t_changed(db.exec("INSERT INTO w (v) VALUES ('n1'), ('n2')")?)?
+        assert Db.last_insert_rowid(db) == 13
+        let (_, rl) = t_rows(db.exec("SELECT rowid, id FROM w WHERE id = 12")?)?
+        assert rl.len() == 1 && t_is_int(rl[0][0], 12) && t_is_int(rl[0][1], 12)
+        // Session rollback keeps the connection's last inserted rowid.
+        t_changed(db.exec("BEGIN")?)?
+        t_changed(db.exec("INSERT INTO w (v) VALUES ('tx')")?)?
+        assert Db.last_insert_rowid(db) == 14
+        t_changed(db.exec("ROLLBACK")?)?
+        assert Db.last_insert_rowid(db) == 14
+    }
+}

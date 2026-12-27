@@ -111,17 +111,17 @@ Done in M6c (Node N-API + Go cgo drivers):
 
 Done in M6b (Python DB-API 2.0 driver):
 
-- `python/sqlpp/__init__.py`: pure-`ctypes` PEP 249 driver over the stateful C ABI. `apilevel="2.0"`, `paramstyle="qmark"`, `threadsafety=1`; `connect(path, shared=True, lane_quota=None)` returns `Connection` with `cursor/execute/executemany/executescript/begin/commit/rollback/in_transaction/checkpoint/set_lane_quota/lane_bytes/backup/close` + context manager. `Cursor` supports qmark binds (`None`, `int`/`bool`, `str`; `float`/`bytes` raise `NotSupportedError`), `execute/executemany`, `description` (7-tuples), `rowcount`, `lastrowid=None`, `fetchone/fetchmany/fetchall`, iteration, `close`, no-op `setinputsizes/setoutputsizes`.
+- `python/sqlpp/__init__.py`: pure-`ctypes` PEP 249 driver over the stateful C ABI. `apilevel="2.0"`, `paramstyle="qmark"`, `threadsafety=1`; `connect(path, shared=True, lane_quota=None)` returns `Connection` with `cursor/execute/executemany/executescript/begin/commit/rollback/in_transaction/checkpoint/set_lane_quota/lane_bytes/backup/close` + context manager. `Cursor` supports qmark binds (`None`, `int`/`bool`, `str`; `float`/`bytes` raise `NotSupportedError`), `execute/executemany`, `description` (7-tuples), `rowcount`, `lastrowid` (SQLite++ `sqlpp_last_insert_rowid`), `fetchone/fetchmany/fetchall`, iteration, `close`, no-op `setinputsizes/setoutputsizes`.
 - Exceptions hierarchy per PEP 249 (`Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`) with mapping from `SQLPP_*` codes/messages (constraint messages -> `IntegrityError`, parse errors -> `ProgrammingError`, busy/conflict/IO/stale -> `OperationalError`, corrupt -> `DatabaseError`, unsupported -> `NotSupportedError`). C buffers use `-(needed+2)` retry; rows materialized on first step; per-connection `RLock` serializes calls (one operation at a time) and connection close closes tracked cursors.
 - Library discovery via `SQLPP_LIBRARY` (or package/`/tmp/libsqlpp.so`); tests in `python/tests/test_sqlpp.py` (10 tests: module contract, CRUD/description/fetch, fetchmany/iteration, executemany/tx commit-rollback, null/type errors, SQL/unique errors, executescript/checkpoint/backup, closed handles/context manager, serialized multithread connection, concurrent connections) all pass via `PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so python3 -m unittest discover -s python/tests -v`.
 - Limit: rows materialized in memory; REAL/BLOB parameters unsupported until engine types exist (M7); no SQLAlchemy dialect yet (post-M7). Blood suite remains **100 tests**.
 
 Done in M6a (stateful C ABI):
 
-- `c_api_state.blood` exports opaque handle-based C API using `std.hot` boxed linear slots (`Vec<CConn>`, `Vec<CStmt>` keys): `sqlpp_open(path, flags, &conn)` (shared/exclusive), `sqlpp_close`, `sqlpp_exec` (script, accumulates `changes`), `sqlpp_prepare`, `sqlpp_bind_i64/text/null` (1-based slots; `real`/`blob` return `SQLPP_UNSUPPORTED` until types exist), `sqlpp_reset`, `sqlpp_clear_bindings`, `sqlpp_step` (ROW=100/DONE=101 with materialized row cursor), `sqlpp_column_count/name/type/i64/text` (fixed output buffers return `-(needed+2)` when too small), `sqlpp_changes`, `sqlpp_errmsg/sqlpp_stmt_errmsg`, `sqlpp_begin/commit/rollback/in_transaction` (SQL session transactions), `sqlpp_checkpoint` (0 done/1 busy), `sqlpp_set_lane_quota`, `sqlpp_lane_bytes`, `sqlpp_backup`, `sqlpp_abi_version`, plus `SQLPP_*` error/type/flag constants.
+- `c_api_state.blood` exports opaque handle-based C API using `std.hot` boxed linear slots (`Vec<CConn>`, `Vec<CStmt>` keys): `sqlpp_open(path, flags, &conn)` (shared/exclusive), `sqlpp_close`, `sqlpp_exec` (script, accumulates `changes`), `sqlpp_prepare`, `sqlpp_bind_i64/text/null` (1-based slots; `real`/`blob` return `SQLPP_UNSUPPORTED` until types exist), `sqlpp_reset`, `sqlpp_clear_bindings`, `sqlpp_step` (ROW=100/DONE=101 with materialized row cursor), `sqlpp_column_count/name/type/i64/text` (fixed output buffers return `-(needed+2)` when too small), `sqlpp_changes`, `sqlpp_last_insert_rowid`, `sqlpp_errmsg/sqlpp_stmt_errmsg`, `sqlpp_begin/commit/rollback/in_transaction` (SQL session transactions), `sqlpp_checkpoint` (0 done/1 busy), `sqlpp_set_lane_quota`, `sqlpp_lane_bytes`, `sqlpp_backup`, `sqlpp_abi_version`, plus `SQLPP_*` error/type/flag constants.
 - Errors map to `SQLPP_SQL/BUSY/CONFLICT/IO/CORRUPT/NOTFOUND/STALE/BADPAGE/MISUSE/RANGE/UNSUPPORTED`; concurrent claims on the same handle return `SQLPP_BUSY`; invalid/retired handles return `SQLPP_MISUSE`. Statement step calls `Db.exec_prepared` (auto-commit or active session transaction) and stores the materialized `ExecResult` rows for column access. `Db.set_lane_quota`/`lane_bytes` wrappers added.
 - `include/sqlpp.h` regenerated with all stateful declarations/constants; `package.blood` ffi symbols use `"sqlpp_*"`/`"SQLPP_*"` wildcards. New `examples/c_api_state_example.c` exercises open/exec/changes/prepare/bind/step/columns/transactions/errors/checkpoint/backup and passes against `/tmp/libsqlpp.so`; new `c_api_tests.blood` tests the same in `blood test`. Suite **100 tests**.
-- Limits: REAL/BLOB bindings return UNSUPPORTED (engine has Null/Int/Text only); `last_insert_rowid` not exposed yet; rows are materialized in memory on first step (no streaming cursor); C handle must be finalized before close; single connection one in-flight call at a time (concurrent calls get BUSY).
+- Limits: REAL/BLOB bindings were UNSUPPORTED at M6a (since added); rows are materialized in memory on first step (no streaming cursor); C handle must be finalized before close; single connection one in-flight call at a time (concurrent calls get BUSY).
 
 Done in M5c (group-commit-friendly WAL sync + merged-leaf WAL pages):
 
@@ -271,6 +271,22 @@ transaction helpers on the same schedule — Python
 (Atomics.wait sync sleep), Go `Conn.Transact` + `IsRetryable`.
 Explicit-transaction caller loops are unchanged by design. Driver
 tests: 21 Python + 8 Node + 9 Go. E1 complete; E2 (rowid API) next.
+
+Pass 4 E2 (rowid API): `Db` tracks a per-connection `last_rowid` updated
+only by successful INSERTs (last row of a multi-row INSERT, explicit or
+automatic id; UPSERT DO UPDATE leaves it unchanged; UPDATE/DELETE/SELECT,
+failed statements and rollbacks leave it unchanged). Exposed as
+`Db.last_insert_rowid()`, C ABI `sqlpp_last_insert_rowid(conn)`, SQL
+`last_insert_rowid()`, Python `cursor.lastrowid`, Node
+`db.lastInsertRowid()`, and Go `Conn.LastInsertRowid()`. A hidden virtual
+`rowid` column (aliases `oid`/`_rowid_`, qualified `table.rowid`) is
+available for single base-table queries in SELECT projections/WHERE/
+ORDER BY and UPDATE/DELETE WHERE; it shadows only when the table has no
+real column with that name, uses the same rowid order key as storage, and
+is omitted from `SELECT *`. Auto-commit retries restore the pre-statement
+rowid on conflict exhaustion. Tests: 137 Blood + 22 Python + 9 Node + 10 Go;
+differential 77 statements x 4 seeds. E2 complete; C2b (published freelist
+head) next.
 
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 

@@ -397,6 +397,7 @@ class Database {
     return this;
   }
   changes() { this._checkOpen(); return this._api.changes(this._handle); }
+  lastInsertRowid() { this._checkOpen(); return this._api.lastInsertRowid(this._handle); }
   close() {
     if (this._closed) return;
     for (const st of [...this._stmts]) {

@@ -178,6 +178,7 @@ def _get_lib() -> ctypes.CDLL:
     sig("sqlpp_column_blob", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32, u8p, ctypes.c_size_t])
     sig("sqlpp_column_text", ctypes.c_int64, [ctypes.c_uint64, ctypes.c_uint32, u8p, ctypes.c_size_t])
     sig("sqlpp_changes", ctypes.c_uint64, [ctypes.c_uint64])
+    sig("sqlpp_last_insert_rowid", ctypes.c_int64, [ctypes.c_uint64])
     sig("sqlpp_errmsg", ctypes.c_int64, [ctypes.c_uint64, u8p, ctypes.c_size_t])
     sig("sqlpp_stmt_errmsg", ctypes.c_int64, [ctypes.c_uint64, u8p, ctypes.c_size_t])
     sig("sqlpp_begin", ctypes.c_int32, [ctypes.c_uint64])
@@ -616,6 +617,7 @@ class Cursor:
         if rc != SQLPP_OK:
             self.connection._raise_conn(rc)
         self._rowcount = int(self._lib.sqlpp_changes(self.connection._conn))
+        self._lastrowid = int(self._lib.sqlpp_last_insert_rowid(self.connection._conn))
 
     def execute(self, sql: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
         with self.connection._lock:
@@ -644,6 +646,7 @@ class Cursor:
             self._refresh_metadata()
             if self._description is None:
                 self._rowcount = int(self._lib.sqlpp_changes(conn._conn))
+            self._lastrowid = int(self._lib.sqlpp_last_insert_rowid(conn._conn))
             return self
 
     def executemany(self, sql: str, seq_of_parameters: Iterable[Sequence[Any]]) -> "Cursor":
@@ -677,6 +680,7 @@ class Cursor:
                 self._close_stmt()
                 raise
             self._rowcount = total
+            self._lastrowid = int(self._lib.sqlpp_last_insert_rowid(conn._conn))
             return self
 
     def _fetchone_locked(self) -> Optional[tuple]:

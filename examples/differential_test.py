@@ -120,6 +120,8 @@ def main():
             item_ins.append(f"INSERT INTO items VALUES ({i}, {(i - 1) % 4 + 1}, {i * 7}, 'k{i % 5}')")
         setup += ";\n".join(item_ins) + ";\n"
         setup += "CREATE INDEX ix_items_ab ON items (a, b);\n"
+        setup += "CREATE TABLE np (a INTEGER, b TEXT);\n"
+        setup += "INSERT INTO np VALUES (10, 'p'), (20, 'q'), (30, 'r');\n"
 
         p = subprocess.run([args.sqlpp, sp_db, setup], text=True, capture_output=True)
         if p.returncode != 0:
@@ -164,6 +166,11 @@ def main():
             "SELECT id, a, b FROM items WHERE a = 3 ORDER BY b DESC, id",
             "DELETE FROM items WHERE a = 4 AND b > 200",
             "SELECT id, a, b FROM items ORDER BY a, b, id",
+            "SELECT rowid, id FROM t WHERE id <= 5 ORDER BY rowid",
+            "SELECT oid, _rowid_, name FROM t WHERE rowid = 7",
+            "SELECT rowid FROM t ORDER BY rowid DESC LIMIT 5",
+            "SELECT id, rowid + val FROM t WHERE rowid BETWEEN 2 AND 6 ORDER BY rowid",
+            "SELECT rowid, a, b FROM np WHERE rowid >= 2 ORDER BY _rowid_ DESC",
         ]
         for _ in range(30):
             queries.append(f"SELECT id, grp, name, val FROM t WHERE {build_expr(rng, 2)} ORDER BY id")

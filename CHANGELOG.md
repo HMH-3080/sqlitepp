@@ -42,6 +42,12 @@ releases.
 - `--bench-profile` commit breakdown reports `crc`, `wal_write` and `idx_write`
   time spent inside the publish lock (WAL batch checksum/assembly, WAL append,
   WAL-index append).
+- Rowid API (Pass 4 E2): per-connection `Db.last_insert_rowid()`, C ABI
+  `sqlpp_last_insert_rowid`, SQL scalar function `last_insert_rowid()`, and
+  the hidden virtual `rowid` column (with `oid`/`_rowid_` aliases and
+  qualified `table.rowid`) for single base-table queries in SELECT/WHERE/
+  ORDER BY and UPDATE/DELETE WHERE. Drivers expose `cursor.lastrowid`
+  (Python), `db.lastInsertRowid()` (Node), and `Conn.LastInsertRowid()` (Go).
 - `BENCHMARKS.md`: same-host baseline matrix for the multi-writer work
   ("Pass 4 baseline", 2026-12-25).
 

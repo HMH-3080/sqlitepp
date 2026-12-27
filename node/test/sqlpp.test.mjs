@@ -213,3 +213,26 @@ test('transaction retries typed conflicts with backoff', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('lastInsertRowid and rowid virtual column', () => {
+  const dir = tmpDir();
+  const dbPath = path.join(dir, 'main.db');
+  try {
+    const db = sqlpp.connect(dbPath);
+    db.exec('CREATE TABLE r (a TEXT, b INTEGER);');
+    assert.equal(db.lastInsertRowid(), 0);
+    db.run("INSERT INTO r VALUES ('q', 7), ('r', 8)");
+    assert.equal(db.lastInsertRowid(), 2);
+    assert.deepEqual(db.get('SELECT last_insert_rowid() AS n FROM r'), { n: 2 });
+    assert.deepEqual(db.query('SELECT rowid, a FROM r WHERE rowid = 2'), {
+      columns: ['rowid', 'a'],
+      rows: [[2, 'r']],
+    });
+    assert.deepEqual(db.all('SELECT rowid AS rid FROM r ORDER BY rowid DESC'), [{ rid: 2 }, { rid: 1 }]);
+    db.run('UPDATE r SET b = 9 WHERE rowid = 1');
+    assert.equal(db.lastInsertRowid(), 2);
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

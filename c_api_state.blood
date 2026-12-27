@@ -639,6 +639,16 @@ pub fn c_changes(conn: u64) -> u64 {
     }
 }
 
+@export("sqlpp_last_insert_rowid")
+pub fn c_last_insert_rowid(conn: u64) -> i64 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
+        let v = Db.last_insert_rowid(c.data[0].db)
+        put_conn(move c)
+        v
+    }
+}
+
 @export("sqlpp_errmsg")
 pub fn c_errmsg(conn: u64, mut out: [u8]) -> i64 {
     provide { std.sys.SystemFs, ShmLockSys } {

@@ -326,5 +326,24 @@ class SqlppDBAPITest(unittest.TestCase):
             self.assertEqual(calls2["n"], 1)
 
 
+    def test_lastrowid_and_rowid_column(self):
+        with sqlpp.connect(self.db, shared=True) as conn:
+            cur = conn.execute("CREATE TABLE r (a TEXT, b INTEGER)")
+            self.assertEqual(cur.lastrowid, 0)
+            cur = conn.execute("INSERT INTO r VALUES ('q', 7), ('r', 8)")
+            self.assertEqual(cur.lastrowid, 2)
+            self.assertEqual(conn.execute("SELECT last_insert_rowid() FROM r").fetchone(), (2,))
+            self.assertEqual(
+                conn.execute("SELECT rowid, a FROM r WHERE rowid = 2").fetchall(),
+                [(2, "r")],
+            )
+            self.assertEqual(
+                conn.execute("SELECT rowid FROM r ORDER BY rowid DESC").fetchall(),
+                [(2,), (1,)],
+            )
+            cur = conn.execute("UPDATE r SET b = 9 WHERE rowid = 1")
+            self.assertEqual(cur.lastrowid, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,7 +30,7 @@ API:
 - `db.all(sql, params?)` -> array of objects; `db.get(...)` -> object/undefined
 - `db.prepare(sql)` -> `Statement` (`bindCount`, `bind`, `bindAll`, `reset`, `clearBindings`, `step`, `columns`, `row`, `finalize`)
 - `db.begin()/commit()/rollback()/inTransaction()/transaction(fn)`
-- `db.checkpoint() -> bool`, `db.setLaneQuota(bytes)`, `db.laneBytes`, `db.backup(path)`, `db.changes()`, `db.close()`
+- `db.checkpoint() -> bool`, `db.setLaneQuota(bytes)`, `db.laneBytes`, `db.backup(path)`, `db.changes()`, `db.lastInsertRowid()`, `db.close()`
 - Error classes: `SqlppError`, `SqlppInterfaceError`, `SqlppDatabaseError`, `SqlppOperationalError`, `SqlppIntegrityError`, `SqlppProgrammingError`, `SqlppNotSupportedError`; constants in `sqlpp.constants`.
 
 Limits:

@@ -292,6 +292,17 @@ func (c *Conn) Changes() (uint64, error) {
 	return uint64(C.sqlpp_changes(C.uint64_t(c.handle))), nil
 }
 
+// LastInsertRowid returns the rowid of the most recent successful INSERT on
+// this connection (0 before any insert, unchanged by UPDATE/DELETE/SELECT).
+func (c *Conn) LastInsertRowid() (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	return int64(C.sqlpp_last_insert_rowid(C.uint64_t(c.handle))), nil
+}
+
 // Begin starts an explicit SQL session transaction.
 func (c *Conn) Begin() error {
 	c.mu.Lock()

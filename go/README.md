@@ -39,7 +39,7 @@ func main() {
 
 API summary:
 - `Open(path, ...Option)` with `Shared(bool)` and `LaneQuota(uint64)`; `Close`.
-- `Exec(script)`, `Run(sql, args...)`, `Query(sql, args...)`, `QueryInt64`, `Changes`.
+- `Exec(script)`, `Run(sql, args...)`, `Query(sql, args...)`, `QueryInt64`, `Changes`, `LastInsertRowid`.
 - `Prepare(sql)` -> `Stmt` with `BindCount`, `Bind`, `BindAll`, `Reset`, `ClearBindings`, `Exec`, `Query`, `Close`.
 - `Rows` (fully materialized): `Columns`, `Next`, `Row`, `Scan`, `Close`, `Err`.
 - `Begin`, `Commit`, `Rollback`, `InTransaction`, `Checkpoint`, `SetLaneQuota`, `LaneBytes`, `Backup`.

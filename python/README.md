@@ -20,7 +20,7 @@ conn.close()
 ```
 
 Supported/limits:
-- PEP 249 API: `connect`, `Connection`, `Cursor`, transactions (`begin`/`commit`/`rollback`), `execute`, `executemany`, `executescript`, `fetchone/many/all`, iteration, `description`, `rowcount`, `lastrowid` (currently `None`), context manager, exceptions hierarchy, `paramstyle="qmark"`.
+- PEP 249 API: `connect`, `Connection`, `Cursor`, transactions (`begin`/`commit`/`rollback`), `execute`, `executemany`, `executescript`, `fetchone/many/all`, iteration, `description`, `rowcount`, `lastrowid` (updated from `sqlpp_last_insert_rowid` after every execute), context manager, exceptions hierarchy, `paramstyle="qmark"`.
 - Parameters: `None`, `int`/`bool`, `str`, `float` (REAL), `bytes`/`bytearray`/`memoryview` (BLOB); results map to `None`/`int`/`str`/`float`/`bytes`.
 - Connections are serialized internally with a lock (one operation at a time); `threadsafety=1`. Prefer one connection per thread for concurrency.
 - Rows are materialized in memory on first step of a SELECT; no streaming cursor yet.

@@ -270,6 +270,12 @@ static napi_value fn_column_text(napi_env env, napi_callback_info info) {
         cap = (size_t)(-n - 2);
     }
 }
+static napi_value fn_last_insert_rowid(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value argv[1];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) return throw_msg(env, "lastInsertRowid(conn)");
+    uint64_t conn = 0; if (!js_to_u64(env, argv[0], &conn)) return throw_msg(env, "bad conn");
+    napi_value r; napi_create_double(env, (double)sqlpp_last_insert_rowid(conn), &r); return r;
+}
 static napi_value fn_changes(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value argv[1];
     if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) return throw_msg(env, "changes(conn)");
@@ -377,6 +383,7 @@ NAPI_MODULE_INIT() {
     EXPORT("columnBlob", fn_column_blob);
     EXPORT("columnText", fn_column_text);
     EXPORT("changes", fn_changes);
+    EXPORT("lastInsertRowid", fn_last_insert_rowid);
     EXPORT("errmsg", fn_errmsg);
     EXPORT("stmtErrmsg", fn_stmt_errmsg);
     EXPORT("begin", fn_begin);

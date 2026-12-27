@@ -435,7 +435,7 @@ priv fn scalar_func_supported(name: str) -> bool {
     ci_eq(name, "substr") || ci_eq(name, "substring") || ci_eq(name, "trim") ||
     ci_eq(name, "ltrim") || ci_eq(name, "rtrim") || ci_eq(name, "abs") ||
     ci_eq(name, "round") || ci_eq(name, "coalesce") || ci_eq(name, "ifnull") ||
-    ci_eq(name, "nullif")
+    ci_eq(name, "nullif") || ci_eq(name, "last_insert_rowid")
 }
 
 priv fn parse_scalar_primary(mut p: Parser, mut nodes: Vec<ScalarNode>) -> u64 fails { Error } {

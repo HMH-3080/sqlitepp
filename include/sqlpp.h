@@ -72,6 +72,7 @@ extern int64_t sqlpp_errmsg(uint64_t conn, uint8_t *out_ptr, size_t out_len);
 extern int32_t sqlpp_exec(uint64_t conn, const uint8_t *sql_ptr, size_t sql_len);
 extern uint32_t sqlpp_in_transaction(uint64_t conn);
 extern uint64_t sqlpp_lane_bytes(uint64_t conn);
+extern int64_t sqlpp_last_insert_rowid(uint64_t conn);
 extern int32_t sqlpp_open(const uint8_t *path_ptr, size_t path_len, uint32_t flags, uint64_t *conn);
 extern int32_t sqlpp_prepare(uint64_t conn, const uint8_t *sql_ptr, size_t sql_len, uint64_t *stmt);
 extern int64_t sqlpp_query(const uint8_t *db_path_ptr, size_t db_path_len, const uint8_t *sql_ptr, size_t sql_len, uint8_t *out_ptr, size_t out_len);

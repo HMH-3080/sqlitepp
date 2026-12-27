@@ -401,3 +401,44 @@ func TestTransactRetriesTypedConflictsOnly(t *testing.T) {
 		t.Fatalf("rows=%d, want 1", n)
 	}
 }
+
+func TestLastInsertRowidAndRowidColumn(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE r (a TEXT, b INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	rid, err := c.LastInsertRowid()
+	if err != nil || rid != 0 {
+		t.Fatalf("initial last rowid=%d err=%v", rid, err)
+	}
+	if _, err := c.Exec("INSERT INTO r VALUES ('q', 7), ('r', 8)"); err != nil {
+		t.Fatal(err)
+	}
+	rid, err = c.LastInsertRowid()
+	if err != nil || rid != 2 {
+		t.Fatalf("after insert last rowid=%d err=%v", rid, err)
+	}
+	rows, err := c.Query("SELECT rowid, last_insert_rowid() FROM r WHERE rowid = 2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if len(rows.Data) != 1 {
+		t.Fatalf("rows=%v", rows.Data)
+	}
+	gotRowid, _ := rows.Data[0][0].(int64)
+	gotLast, _ := rows.Data[0][1].(int64)
+	if gotRowid != 2 || gotLast != 2 {
+		t.Fatalf("row=%v", rows.Data[0])
+	}
+	if _, err := c.Exec("UPDATE r SET b = 9 WHERE rowid = 1"); err != nil {
+		t.Fatal(err)
+	}
+	rid, err = c.LastInsertRowid()
+	if err != nil || rid != 2 {
+		t.Fatalf("after update last rowid=%d err=%v", rid, err)
+	}
+}

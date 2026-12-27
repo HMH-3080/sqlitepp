@@ -65,6 +65,11 @@ pub struct Db {
     /// `rowid_batches` snapshot taken at session BEGIN, restored when the
     /// session transaction conflicts or rolls back.
     priv session_batches: Vec<RowidBatch>
+    /// Rowid of the most recent successful INSERT on this connection
+    /// (SQLite-compatible `last_insert_rowid()` / `cursor.lastrowid`). Updated
+    /// only by INSERT statements; unchanged by UPDATE/DELETE/SELECT, failed
+    /// statements, and rollbacks.
+    priv last_rowid: i64
 }
 
 pub struct SqlTx {
@@ -79,16 +84,16 @@ pub struct SqlTx {
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open(path)?
-    Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [] }
+    Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [], last_rowid: 0 }
 }
 
 pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open_shared(path)?
-    Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [] }
+    Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [], last_rowid: 0 }
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
-    let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _, page_cache: _, rowid_batches: _, session_batches: _ } = db
+    let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _, page_cache: _, rowid_batches: _, session_batches: _, last_rowid: _ } = db
     let _ = path
     let e = engine
     match session {
@@ -124,6 +129,12 @@ pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs, ShmLockSys
 /// logical size; the main file shrinks on the next checkpoint).
 pub fn Db.page_count(db: Db) -> u64 {
     Engine.committed_pages(db.engine)
+}
+
+/// Rowid of the most recent successful INSERT on this connection (0 before the
+/// first insert). Unchanged by UPDATE/DELETE/SELECT and failed statements.
+pub fn Db.last_insert_rowid(db: Db) -> i64 {
+    db.last_rowid
 }
 
 /// Materializes the committed state into the main file and resets the WAL when
@@ -824,7 +835,7 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, mut db: Db, stmt: Stmt, params: Vec<Valu
         .Rollback => fail Error.Sql { msg: "ROLLBACK is not allowed inside an explicit transaction handle" },
         .Vacuum => {
             tx.cat_cache = .None
-            exec_stmt(mut db.engine, mut tx.tx, Stmt.Vacuum, [], mut db.rowid_batches)?
+            exec_stmt(mut db.engine, mut tx.tx, Stmt.Vacuum, [], mut db.rowid_batches, mut db.last_rowid)?
         },
         other => {
             let cache_bad = match tx.cat_cache {
@@ -834,7 +845,7 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, mut db: Db, stmt: Stmt, params: Vec<Valu
             if cache_bad || tx.tx.has_dirty(0) {
                 tx.cat_cache = .None
                 let res: Result<ExecResult, Error> = try {
-                    .Ok(exec_stmt(mut db.engine, mut tx.tx, other, params, mut db.rowid_batches)?)
+                    .Ok(exec_stmt(mut db.engine, mut tx.tx, other, params, mut db.rowid_batches, mut db.last_rowid)?)
                 } catch { err => .Err(err) }
                 match res {
                     .Ok(out) => {
@@ -853,7 +864,7 @@ priv fn exec_sql_tx_stmt(mut tx: SqlTx, mut db: Db, stmt: Stmt, params: Vec<Valu
                     },
                 }
                 let res: Result<ExecResult, Error> = try {
-                    .Ok(exec_stmt_with_catalog(mut db.engine, mut tx.tx, other, catalog, params, mut db.rowid_batches)?)
+                    .Ok(exec_stmt_with_catalog(mut db.engine, mut tx.tx, other, catalog, params, mut db.rowid_batches, mut db.last_rowid)?)
                 } catch { err => .Err(err) }
                 match res {
                     .Ok(out) => {
@@ -996,6 +1007,7 @@ priv fn exec_session_stmt(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecRes
 /// Runs one statement in an auto-commit transaction. Writes retry up to 16
 /// times on optimistic conflicts; SELECT runs on a snapshot and leaves no trace.
 priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let saved_last = db.last_rowid
     if stmt_is_read(stmt) {
         let cache_opt: Option<Map<u64, CacheEntry>> = move db.page_cache
         db.page_cache = .None
@@ -1009,7 +1021,7 @@ priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResu
         db.page_cache = .Some(cache_back)
         match res {
             .Ok(out) => return out,
-            .Err(err) => fail err,
+            .Err(err) => { db.last_rowid = saved_last; fail err },
         }
     }
     let attempts: u64 = 0
@@ -1021,6 +1033,7 @@ priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResu
             .Ok(r) => r,
             .Err(err) => {
                 db.rollback_tx(move tx)
+                db.last_rowid = saved_last
                 fail err
             },
         }
@@ -1030,6 +1043,7 @@ priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResu
                 break
             },
             .Conflict => {
+                db.last_rowid = saved_last
                 attempts += 1
                 if attempts < 16 {
                     // Unified retry policy: exponential backoff (50us,
@@ -1046,7 +1060,7 @@ priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResu
     }
     match result {
         .Some(r) => r,
-        .None => fail Error.Conflict,
+        .None => { db.last_rowid = saved_last; fail Error.Conflict },
     }
 }
 
@@ -1138,9 +1152,9 @@ priv fn stmt_is_read(stmt: Stmt) -> bool {
     }
 }
 
-priv fn run_in_tx(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
+priv fn run_in_tx(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
     try {
-        .Ok(exec_stmt(mut e, mut tx, stmt, params, mut batches)?)
+        .Ok(exec_stmt(mut e, mut tx, stmt, params, mut batches, mut last_rowid)?)
     } catch { err => .Err(err) }
 }
 
@@ -1218,7 +1232,7 @@ priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params
                 },
             }
             let res: Result<ExecResult, Error> = try {
-                .Ok(exec_stmt_with_catalog(mut db.engine, mut tx, other, catalog, params, mut db.rowid_batches)?)
+                .Ok(exec_stmt_with_catalog(mut db.engine, mut tx, other, catalog, params, mut db.rowid_batches, mut db.last_rowid)?)
             } catch { err => .Err(err) }
             match res {
                 .Ok(out) => {
@@ -1259,12 +1273,12 @@ priv fn run_auto_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params: Vec<Value
                     db.cat_cache = .Some(CatalogCache { cat: cat.clone(), pages: keys })
                 }
                 match db.cat_cache {
-                    .Some(cc) => .Ok(exec_stmt_with_catalog(mut db.engine, mut tx, other, cc.cat, params, mut db.rowid_batches)?),
-                    .None => .Ok(exec_stmt(mut db.engine, mut tx, other, params, mut db.rowid_batches)?),
+                    .Some(cc) => .Ok(exec_stmt_with_catalog(mut db.engine, mut tx, other, cc.cat, params, mut db.rowid_batches, mut db.last_rowid)?),
+                    .None => .Ok(exec_stmt(mut db.engine, mut tx, other, params, mut db.rowid_batches, mut db.last_rowid)?),
                 }
             } else {
                 let catalog: Catalog = cached_catalog_for(mut db, mut tx)?
-                .Ok(exec_stmt_with_catalog(mut db.engine, mut tx, other, catalog, params, mut db.rowid_batches)?)
+                .Ok(exec_stmt_with_catalog(mut db.engine, mut tx, other, catalog, params, mut db.rowid_batches, mut db.last_rowid)?)
             },
         }
     } catch { err => .Err(err) }
@@ -1467,17 +1481,17 @@ priv fn resolve_like_pattern(v: Value, params: Vec<Value>) -> Value fails { Erro
     }
 }
 
-priv fn exec_stmt(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_stmt(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Vacuum => exec_vacuum(e, mut tx)?,
         other => {
             let catalog = load_catalog(e, mut tx)?
-            exec_stmt_with_catalog(mut e, mut tx, other, catalog, params, mut batches)?
+            exec_stmt_with_catalog(mut e, mut tx, other, catalog, params, mut batches, mut last_rowid)?
         },
     }
 }
 
-priv fn exec_stmt_with_catalog(mut e: Engine, mut tx: WriteTx, stmt: Stmt, catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_stmt_with_catalog(mut e: Engine, mut tx: WriteTx, stmt: Stmt, catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match stmt {
         .Create { table, cols, if_not_exists, checks, fks } => exec_create(e, mut tx, table, cols, if_not_exists, checks, fks, catalog)?,
         .CreateIndex { name, table, cols, unique, if_not_exists } => exec_create_index(e, mut tx, name, table, cols, unique, if_not_exists, catalog)?,
@@ -1488,11 +1502,11 @@ priv fn exec_stmt_with_catalog(mut e: Engine, mut tx: WriteTx, stmt: Stmt, catal
         .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
         .AlterRenameColumn { table, old_name, new_name } => exec_alter_rename_column(e, mut tx, table, old_name, new_name, catalog)?,
         .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
-        .Insert { table, cols, rows, on_conflict } => exec_insert(mut e, mut tx, table, cols, rows, on_conflict, mut catalog.clone(), params, mut batches)?,
-        .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog.clone(), params)?,
-        .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog.clone(), params)?,
-        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, params)?,
-        .SetOp { op, all, left, right, order_by, limit, offset } => exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params)?,
+        .Insert { table, cols, rows, on_conflict } => exec_insert(mut e, mut tx, table, cols, rows, on_conflict, mut catalog.clone(), params, mut batches, mut last_rowid)?,
+        .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog.clone(), params, last_rowid)?,
+        .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog.clone(), params, last_rowid)?,
+        .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, params, last_rowid)?,
+        .SetOp { op, all, left, right, order_by, limit, offset } => exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params, last_rowid)?,
         .Vacuum => exec_vacuum(e, mut tx)?,
         .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
         .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
@@ -2926,14 +2940,15 @@ priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Ca
     true
 }
 
-priv fn exec_insert(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, on_conflict: Option<OnConflict>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, on_conflict: Option<OnConflict>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match on_conflict {
-        .Some(oc) => exec_insert_upsert(mut e, mut tx, mut catalog, table, colnames, rows, oc, params, mut batches)?,
-        .None => exec_insert_plain(mut e, mut tx, table, colnames, rows, mut catalog, params, mut batches)?,
+        .Some(oc) => exec_insert_upsert(mut e, mut tx, mut catalog, table, colnames, rows, oc, params, mut batches, mut last_rowid)?,
+        .None => exec_insert_plain(mut e, mut tx, table, colnames, rows, mut catalog, params, mut batches, mut last_rowid)?,
     }
 }
 
-priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let last_inserted: i64 = last_rowid
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
@@ -3051,6 +3066,7 @@ priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog,
                     }
                 }
                 let _ = insert_upsert_row(e, mut tx, mut catalog, ti, table_name, cols, key, row)?
+                last_inserted = btree_rowid_of_key(key)
                 affected += 1
                 changed = true
             },
@@ -3106,10 +3122,11 @@ priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog,
     if changed || auto_changed {
         write_catalog_roots(e, mut tx, catalog)?
     }
+    last_rowid = last_inserted
     .Changed { affected }
 }
 
-priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
@@ -3257,6 +3274,7 @@ priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: 
     let no_old: Set<u64> = Set.new()
     check_unique_rows(e, mut tx, catalog, root, table_name, cols, prepared, no_old)?
     let affected = prepared.len()
+    let last_inserted: i64 = if prepared.len() > 0 { btree_rowid_of_key(prepared[prepared.len() - 1].key) } else { last_rowid }
     let roots_changed = false
     let cur_root = root
     for p in move prepared {
@@ -3279,6 +3297,7 @@ priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: 
     if roots_changed || auto_changed {
         write_catalog_roots(e, mut tx, catalog)?
     }
+    last_rowid = last_inserted
     .Changed { affected }
 }
 
@@ -3614,16 +3633,16 @@ priv fn conjunct_preds(cond: Where, params: Vec<Value>) -> Vec<Pred> fails { Err
     out
 }
 
-priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    run_subquery_ctx(e, mut tx, catalog, sub, false, empty_scope(), [], params)?
+priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    run_subquery_ctx(e, mut tx, catalog, sub, false, empty_scope(), [], params, last_rowid)?
 }
 
-priv fn run_subquery_ctx(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn run_subquery_ctx(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match sub {
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } =>
-            exec_select_ctx(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, has_outer, outer_scope, outer_row, params)?,
+            exec_select_ctx(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, has_outer, outer_scope, outer_row, params, last_rowid)?,
         .SetOp { op, all, left, right, order_by, limit, offset } =>
-            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params)?,
+            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params, last_rowid)?,
         _ => fail Error.Sql { msg: "only SELECT statements are allowed as subqueries" },
     }
 }
@@ -3634,7 +3653,7 @@ priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, e
     while i < expr.nodes.len() {
         match expr.nodes[i] {
             .Subquery { sub } => {
-                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params, outer_scope.last_rowid)?
                 match res {
                     .Rows { columns, rows } => {
                         if columns.len() != 1 { fail Error.Sql { msg: "scalar subquery must return exactly one column" } }
@@ -3645,7 +3664,7 @@ priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, e
                 }
             },
             .InSub { child: _, sub, not: _ } => {
-                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params, outer_scope.last_rowid)?
                 match res {
                     .Rows { columns, rows } => {
                         if columns.len() != 1 { fail Error.Sql { msg: "IN subquery must return exactly one column" } }
@@ -3660,7 +3679,7 @@ priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, e
                 }
             },
             .Exists { sub } => {
-                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params, outer_scope.last_rowid)?
                 let yes = match res {
                     .Rows { columns: _, rows } => rows.len() > 0,
                     .Changed { .. } => false,
@@ -3680,7 +3699,7 @@ priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Wh
     while i < cond.nodes.len() {
         match cond.nodes[i] {
             .InSub { col: _, sub, not: _ } => {
-                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params, outer_scope.last_rowid)?
                 match res {
                     .Rows { columns, rows } => {
                         if columns.len() != 1 { fail Error.Sql { msg: "IN subquery must return exactly one column" } }
@@ -3695,7 +3714,7 @@ priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Wh
                 }
             },
             .Exists { sub } => {
-                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params)?
+                let res = run_subquery_ctx(e, mut tx, catalog, sub, true, outer_scope, outer_row, params, outer_scope.last_rowid)?
                 let yes = match res {
                     .Rows { columns: _, rows } => rows.len() > 0,
                     .Changed { .. } => false,
@@ -4141,19 +4160,24 @@ priv fn where_covered_by_ipk_range(cond: Where, preds: Vec<Pred>, pred_idx: Vec<
     true
 }
 
-priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let pk_col = catalog.tables[ti].pk_col
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
+    let scope_cols: Vec<Column> = cols.clone()
+    let rowid_col = cols.len()
+    scope_cols.push(Column { name: "rowid", kind: .Int, not_null: true, unique: false })
     let scope = ColumnScope {
-        cols: cols.clone(),
+        cols: scope_cols,
         joined: false,
         sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
         using_merges: [],
         outer_cols_len: 0,
         local_sources_n: 1,
+        last_rowid,
+        rowid_col: .Some(rowid_col),
     }
     let set_idx: Vec<u64> = []
     let set_vals: Vec<Value> = []
@@ -4175,8 +4199,18 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         }
         set_idx.push(ci)
     }
-    let preds = conjunct_preds(cond, params)?
-    let pred_idx = resolve_pred_cols(cols, preds)?
+    let preds_all = conjunct_preds(cond, params)?
+    let pred_idx_all = resolve_pred_cols_scope(scope, preds_all)?
+    let preds: Vec<Pred> = []
+    let pred_idx: Vec<u64> = []
+    let pfi: u64 = 0
+    while pfi < preds_all.len() {
+        if pred_idx_all[pfi] < cols.len() {
+            preds.push(preds_all[pfi].clone())
+            pred_idx.push(pred_idx_all[pfi])
+        }
+        pfi += 1
+    }
     if all_const && where_covered_by_ipk_range(cond, preds, pred_idx, pk_col) && pk_col != NO_PK && set_idx.len() > 0 {
         let rk = key_range(pk_col, preds, pred_idx)
         if rk.narrowed && !rk.empty {
@@ -4212,7 +4246,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         }
     }
     validate_where_scalars(scope, cond)?
-    let col_map = resolve_where_cols(cols, cond)?
+    let col_map = resolve_where_cols_scope(scope, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
     let old_rows: Vec<PreparedInsert> = []
     for ent in move candidates {
@@ -4220,8 +4254,10 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row, params)?
-        if row_matches_where(scope, row, cond, col_map, row_subs, params)? {
+        let eval_row = row.clone()
+        eval_row.push(Value.Int(btree_rowid_of_key(key)))
+        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, eval_row, params)?
+        if row_matches_where(scope, eval_row, cond, col_map, row_subs, params)? {
             old_rows.push(PreparedInsert { key, row })
         }
     }
@@ -4231,6 +4267,8 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     let i: u64 = 0
     while i < old_rows.len() {
         let old_row = old_rows[i].row.clone()
+        let old_eval = old_row.clone()
+        old_eval.push(Value.Int(btree_rowid_of_key(old_rows[i].key)))
         let nr = old_row.clone()
         let no_m: Vec<Vec<Value>> = []
         let no_g: Vec<u64> = []
@@ -4239,8 +4277,8 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
             let raw_val = if all_const {
                 set_vals[si].clone()
             } else {
-                let ex_subs = prepare_scalar_subs(e, mut tx, catalog, sets[si].expr, scope, old_row, params)?
-                eval_scalar_ctx(scope, sets[si].expr, old_row, no_m, no_g, false, ex_subs, sets[si].expr.root, params)?
+                let ex_subs = prepare_scalar_subs(e, mut tx, catalog, sets[si].expr, scope, old_eval, params)?
+                eval_scalar_ctx(scope, sets[si].expr, old_eval, no_m, no_g, false, ex_subs, sets[si].expr.root, params)?
             }
             let ci = set_idx[si]
             nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].name)?
@@ -4609,23 +4647,38 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
     btree_collect(e, mut tx, table_root)?
 }
 
-priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mut catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
+    let scope_cols: Vec<Column> = cols.clone()
+    let rowid_col = cols.len()
+    scope_cols.push(Column { name: "rowid", kind: .Int, not_null: true, unique: false })
     let scope = ColumnScope {
-        cols: cols.clone(),
+        cols: scope_cols,
         joined: false,
         sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
         using_merges: [],
         outer_cols_len: 0,
         local_sources_n: 1,
+        last_rowid,
+        rowid_col: .Some(rowid_col),
     }
-    let preds = conjunct_preds(cond, params)?
-    let pred_idx = resolve_pred_cols(cols, preds)?
+    let preds_all = conjunct_preds(cond, params)?
+    let pred_idx_all = resolve_pred_cols_scope(scope, preds_all)?
+    let preds: Vec<Pred> = []
+    let pred_idx: Vec<u64> = []
+    let pfi: u64 = 0
+    while pfi < preds_all.len() {
+        if pred_idx_all[pfi] < cols.len() {
+            preds.push(preds_all[pfi].clone())
+            pred_idx.push(pred_idx_all[pfi])
+        }
+        pfi += 1
+    }
     validate_where_scalars(scope, cond)?
-    let col_map = resolve_where_cols(cols, cond)?
+    let col_map = resolve_where_cols_scope(scope, cond)?
     let candidates = candidate_entries(e, mut tx, catalog, ti, preds, pred_idx)?
     let affected: u64 = 0
     let roots_changed = false
@@ -4634,8 +4687,10 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
         let cell = std.bytes.Bytes.from_vec(move ent.value)
         let row = decode_row(cell)?
         if row.len() != cols.len() { fail Error.Corrupt }
-        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, row, params)?
-        if row_matches_where(scope, row, cond, col_map, row_subs, params)? {
+        let eval_row = row.clone()
+        eval_row.push(Value.Int(btree_rowid_of_key(key)))
+        let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, eval_row, params)?
+        if row_matches_where(scope, eval_row, cond, col_map, row_subs, params)? {
             check_parent_refs(e, mut tx, catalog, table_name, row, [], false)?
             if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, row)? {
                 roots_changed = true
@@ -4882,6 +4937,11 @@ priv struct ColumnScope {
     outer_cols_len: u64
     local_sources_n: u64
     excluded_start: u64 = 0
+    /// Connection `last_insert_rowid` visible to the SQL function.
+    last_rowid: i64 = 0
+    /// Hidden rowid column at the end of `cols` for a single base table
+    /// (None for joins, derived tables/views, and write-side scopes).
+    rowid_col: Option<u64> = .None
 }
 
 priv fn empty_scope() -> ColumnScope {
@@ -4928,6 +4988,10 @@ priv fn scope_with_outer(local: ColumnScope, outer: ColumnScope) -> ColumnScope 
         merges.push(UsingMerge { name: m.name.clone(), left: m.left, right: m.right, index: m.index })
         omi += 1
     }
+    let rowid_col: Option<u64> = match local.rowid_col {
+        .Some(i) => .Some(i + base),
+        .None => .None,
+    }
     ColumnScope {
         cols,
         joined: local.joined,
@@ -4935,6 +4999,8 @@ priv fn scope_with_outer(local: ColumnScope, outer: ColumnScope) -> ColumnScope 
         using_merges: merges,
         outer_cols_len: base,
         local_sources_n: local_n,
+        last_rowid: local.last_rowid,
+        rowid_col,
     }
 }
 
@@ -4991,9 +5057,9 @@ priv struct LoadedRef {
     data: SourceData
 }
 
-priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: TableRef, params: Vec<Value>) -> LoadedRef needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: TableRef, params: Vec<Value>, last_rowid: i64) -> LoadedRef needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if tr.subs.len() > 0 {
-        let res = run_subquery(e, mut tx, catalog, tr.subs[0], params)?
+        let res = run_subquery(e, mut tx, catalog, tr.subs[0], params, last_rowid)?
         match res {
             .Rows { columns, rows } => {
                 let cols: Vec<Column> = []
@@ -5030,7 +5096,7 @@ priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: Ta
             match view_sql_for(catalog, tr.name) {
                 .Some(vsql) => {
                     let vstmt = parse_sql(vsql)?
-                    let res = run_subquery(e, mut tx, catalog, vstmt, [])?
+                    let res = run_subquery(e, mut tx, catalog, vstmt, [], last_rowid)?
                     match res {
                         .Rows { columns, rows } => {
                             let cols: Vec<Column> = []
@@ -5057,23 +5123,33 @@ priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: Ta
     }
 }
 
-priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>, params: Vec<Value>) -> ScopeBuild needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>, params: Vec<Value>, last_rowid: i64) -> ScopeBuild needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let cols: Vec<Column> = []
     let sources: Vec<JoinSource> = []
     let join_data: Vec<SourceData> = []
-    let base_loaded = load_table_ref(e, mut tx, catalog, table, params)?
+    let base_loaded = load_table_ref(e, mut tx, catalog, table, params, last_rowid)?
     let base_qual = base_loaded.qualifier
     let base_n = base_loaded.cols.len()
+    let base_is_table = match base_loaded.data {
+        .Table { ti: _ } => true,
+        .Derived { rows: _ } => false,
+    }
     let bi: u64 = 0
     while bi < base_n {
         cols.push(base_loaded.cols[bi].clone())
         bi += 1
     }
     let base_data = base_loaded.data
+    let rowid_col: Option<u64> = .None
+    if joins.len() == 0 && base_is_table {
+        let ri = cols.len()
+        cols.push(Column { name: "rowid", kind: .Int, not_null: true, unique: false })
+        rowid_col = .Some(ri)
+    }
     sources.push(JoinSource { qualifier: base_qual, start: 0, ncols: base_n })
     let ji: u64 = 0
     while ji < joins.len() {
-        let loaded = load_table_ref(e, mut tx, catalog, joins[ji].table, params)?
+        let loaded = load_table_ref(e, mut tx, catalog, joins[ji].table, params, last_rowid)?
         let jq = loaded.qualifier
         let jn = loaded.cols.len()
         let start = cols.len()
@@ -5151,7 +5227,7 @@ priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: Ta
         uj += 1
     }
     let local_sources_n = sources.len()
-    ScopeBuild { scope: ColumnScope { cols, joined: joins.len() > 0, sources, using_merges, outer_cols_len: 0, local_sources_n }, base_data, join_data }
+    ScopeBuild { scope: ColumnScope { cols, joined: joins.len() > 0, sources, using_merges, outer_cols_len: 0, local_sources_n, last_rowid, rowid_col }, base_data, join_data }
 }
 
 priv fn using_merge_opt(scope: ColumnScope, name: str) -> Option<u64> {
@@ -5173,6 +5249,10 @@ priv fn find_source_col(scope: ColumnScope, si: u64, cname: str) -> Option<u64> 
     .None
 }
 
+priv fn rowid_alias(name: str) -> bool {
+    ci_eq(name, "rowid") || ci_eq(name, "oid") || ci_eq(name, "_rowid_")
+}
+
 priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
     let parts = name.split(".")
     if parts.len() == 2 {
@@ -5191,7 +5271,13 @@ priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
             if scope.sources[si].qualifier == qual {
                 match find_source_col(scope, si, cname) {
                     .Some(idx) => return idx,
-                    .None => fail Error.Sql { msg: "no such column: $name" },
+                    .None => {
+                        match scope.rowid_col {
+                            .Some(ri) => if rowid_alias(cname) { return ri },
+                            .None => {},
+                        }
+                        fail Error.Sql { msg: "no such column: $name" }
+                    },
                 }
             }
             si += 1
@@ -5233,6 +5319,12 @@ priv fn scope_col_index(scope: ColumnScope, name: str) -> u64 fails { Error } {
             .None => fail Error.Sql { msg: "ambiguous column: $cname" },
         }
     }
+    if rowid_alias(cname) {
+        match scope.rowid_col {
+            .Some(ri) => return ri,
+            .None => {},
+        }
+    }
     let outer_count: u64 = 0
     let outer_idx: u64 = 0
     si = scope.local_sources_n
@@ -5272,7 +5364,18 @@ priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
         let si: u64 = 0
         while si < scope.local_sources_n {
             if scope.sources[si].qualifier == qual {
-                return find_source_col(scope, si, cname)
+                match find_source_col(scope, si, cname) {
+                    .Some(idx) => return .Some(idx),
+                    .None => {
+                        if rowid_alias(cname) {
+                            match scope.rowid_col {
+                                .Some(ri) => return .Some(ri),
+                                .None => {},
+                            }
+                        }
+                        return .None
+                    },
+                }
             }
             si += 1
         }
@@ -5302,6 +5405,12 @@ priv fn scope_col_opt(scope: ColumnScope, name: str) -> Option<u64> {
     }
     if local_count == 1 { return .Some(local_idx) }
     if local_count > 1 { return using_merge_opt(scope, cname) }
+    if rowid_alias(cname) {
+        match scope.rowid_col {
+            .Some(ri) => return .Some(ri),
+            .None => {},
+        }
+    }
     let outer_count: u64 = 0
     let outer_idx: u64 = 0
     si = scope.local_sources_n
@@ -5958,6 +6067,10 @@ priv fn scalar_cast(v: Value, kind: ColKind) -> Value {
 }
 
 priv fn eval_scalar_func(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, matched: Vec<Vec<Value>>, grp: Vec<u64>, allow_agg: bool, subs: Vec<SubEval>, name: str, args: Vec<u64>, params: Vec<Value>) -> Value fails { Error } {
+    if ci_eq(name, "last_insert_rowid") {
+        if args.len() != 0 { fail Error.Sql { msg: "last_insert_rowid() expects 0 arguments" } }
+        return Value.Int(scope.last_rowid)
+    }
     let vals: Vec<Value> = []
     let i: u64 = 0
     while i < args.len() {
@@ -6336,20 +6449,20 @@ priv fn find_out_col(out_names: Vec<str>, name: str) -> Option<u64> {
     .None
 }
 
-priv fn run_compound_arm(e: view Engine, mut tx: WriteTx, catalog: Catalog, arm: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn run_compound_arm(e: view Engine, mut tx: WriteTx, catalog: Catalog, arm: Stmt, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match arm {
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } =>
-            exec_select(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, params)?,
+            exec_select(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, params, last_rowid)?,
         .SetOp { op, all, left, right, order_by, limit, offset } =>
-            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params)?,
+            exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params, last_rowid)?,
         _ => fail Error.Sql { msg: "compound SELECT arms must be SELECT" },
     }
 }
 
-priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp, all: bool, left: Vec<Stmt>, right: Vec<Stmt>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp, all: bool, left: Vec<Stmt>, right: Vec<Stmt>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if left.len() == 0 || right.len() == 0 { fail Error.Sql { msg: "empty compound SELECT arm" } }
-    let lres = run_compound_arm(e, mut tx, catalog, left[0], params)?
-    let rres = run_compound_arm(e, mut tx, catalog, right[0], params)?
+    let lres = run_compound_arm(e, mut tx, catalog, left[0], params, last_rowid)?
+    let rres = run_compound_arm(e, mut tx, catalog, right[0], params, last_rowid)?
     let lcols: Vec<str> = []
     let lrows: Vec<Vec<Value>> = []
     match lres {
@@ -6924,8 +7037,8 @@ priv fn explain_stmt(catalog: Catalog, stmt: Stmt, params: Vec<Value>) -> ExecRe
     .Rows { columns: ["id", "parent", "notused", "detail"], rows }
 }
 
-priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    exec_select_ctx(e, mut tx, table, joins, sel, distinct, cond, group_by, having, order_by, limit, offset, catalog, false, empty_scope(), [], params)?
+priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    exec_select_ctx(e, mut tx, table, joins, sel, distinct, cond, group_by, having, order_by, limit, offset, catalog, false, empty_scope(), [], params, last_rowid)?
 }
 
 priv struct OrderByIndexPlan {
@@ -6986,6 +7099,10 @@ priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_lis
                     .Some(cell_v) => {
                         let cell = std.bytes.Bytes.from_vec(move cell_v)
                         let row = decode_row(cell)?
+                        match scope.rowid_col {
+                            .Some(_) => row.push(Value.Int(btree_rowid_of_key(rid))),
+                            .None => {},
+                        }
                         let full_row = prepend_outer(outer_row, row, local_start)
                         let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, full_row, params)?
                         if row_matches_where(scope, full_row, cond, col_map, row_subs, params)? {
@@ -7108,8 +7225,8 @@ priv fn order_index_plan_for(scope: ColumnScope, base_ti: u64, catalog: Catalog,
     .None
 }
 
-priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let built = build_scope(e, mut tx, catalog, table, joins, params)?
+priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let built = build_scope(e, mut tx, catalog, table, joins, params, last_rowid)?
     let ScopeBuild { scope: local_scope, base_data, join_data } = built
     let scope = if has_outer {
         scope_with_outer(local_scope, outer_scope)
@@ -7185,7 +7302,11 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
     if star_select {
         let i: u64 = local_start
         while i < all_cols.len() {
-            if !skip_using.contains(i) {
+            let skip_rowid = match scope.rowid_col {
+                .Some(ri) => i == ri,
+                .None => false,
+            }
+            if !skip_using.contains(i) && !skip_rowid {
                 let mut_merge = false
                 let mj: u64 = 0
                 while mj < scope.using_merges.len() {
@@ -7388,9 +7509,14 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
         }
         let candidates = candidate_entries(e, mut tx, catalog, base_ti, preds, pred_idx)?
         for ent in move candidates {
+            let rid_key = ent.key
             let cell = std.bytes.Bytes.from_vec(move ent.value)
             let row = decode_row(cell)?
             if row.len() != base_ncols { fail Error.Corrupt }
+            match scope.rowid_col {
+                .Some(_) => row.push(Value.Int(btree_rowid_of_key(rid_key))),
+                .None => {},
+            }
             let full_row = prepend_outer(outer_row, row, local_start)
             let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, full_row, params)?
             if row_matches_where(scope, full_row, cond, col_map, row_subs, params)? {
