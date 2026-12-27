@@ -83,15 +83,15 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 | Express | req/s | **2,028** | 601 | **3.38×** |
 | Express | failed checks | **0** | 12 (0.22%) | — |
 | Express | avg / p95 latency | **1.15 s / 5.16 s** | 3.33 s / 5.97 s | avg 2.90× lower |
-| FastAPI | req/s | **2,387** | 456 | **5.24×** |
+| FastAPI | req/s | **1,925** | 373 | **5.16×** |
 | FastAPI | failed checks | **0** | 0 | — |
-| FastAPI | avg / p95 latency | **1.00 s / 2.02 s** | 4.08 s / 13.87 s | avg 4.08× lower |
+| FastAPI | avg / p95 latency | **1.40 s / 2.92 s** | 5.83 s / 15.92 s | avg 4.16× lower |
 
-Latest NVMe refresh (2026-12-27): FastAPI 16 workers × 3,000 VUs × 5 s measured 2,387 vs 456 req/s (5.24×), p95 2.02 s vs 13.87 s; Express row is the earlier recorded NVMe run.
+Latest NVMe refresh (2026-12-27): FastAPI 16 workers × 3,000 VUs × **10 s**, median of 3 alternating runs, measured 1,925 vs 373 req/s (5.16×), p95 2.92 s vs 15.92 s; Express row is the earlier recorded NVMe run.
 
 Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host (FastAPI Sqlite++ p95 1.53 s after removing the global RLock via a per-worker pool). Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. Latest NVMe refresh (2026-12-27): Sqlite++ **1,938 req/s** (1,922/1,938/2,157), p95 **1.80 s**, max 3.47 s, retries ~436, 0 failures, invariants OK vs SQLite3 Go 452 req/s, p95 7.81 s, max 8.71 s = **4.28× throughput / 4.34× lower p95**. The same harness in pass 3 measured 2,364 vs 410 req/s (5.77×); run-to-run NVMe spread is ~±7–15% on this noisy encrypted 89%-full btrfs host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised tmpfs mixed throughput ~2.4×. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, **5-second window**, median of 3 alternating runs. Latest NVMe refresh (2026-12-27): Sqlite++ **1,914 req/s** (1,838/1,914/2,020), p50 1.46 s, p95 **1.80 s**, max 4.45 s, retries ~591, 0 failures, invariants OK vs SQLite3 Go 425 req/s (271/425/446), p50 4.38 s, p95 11.36 s, max 12.62 s = **4.50× throughput / 6.31× lower p95**. The earlier 2s refresh measured 1,938 vs 452 (4.28×), and pass 3 measured 2,364 vs 410 (5.77×); run-to-run NVMe spread is ~±7–15% on this noisy encrypted host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised paired 20k tmpfs mixed throughput ~2.0×. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Realistic mixed OLTP + analytics workload — `/tmp` tmpfs (steady-state, startup-excluded)
 
@@ -103,15 +103,16 @@ excluded from timing; Python driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE`
 + `busy_timeout=5000`, `--seed 42`. Latest read-path pass (`perf/read-gap`,
 commit `6c3e6ae`; single same-host 20k pair; host variance is significant):
 
-| engine | req/s | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
+| engine | req/s (median of 3) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
 |---|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **7,153** | 11,007 | 8,993 | 122 | 0.12 / 4.51 ms | 0.18 / 0.36 ms | OK |
-| SQLite3 WAL | 13,692 | 11,007 | 8,993 | 0 | 0.02 / 2.2 ms | 0.04 / 1.1 ms | OK |
-| ratio | **0.52×** | | | | | | |
+| Sqlite++ | **5,988** | 11,007 | 8,993 | 100 | 0.14 / 5.15 ms | 0.19 / 0.44 ms | OK |
+| SQLite3 WAL | 12,121 | 11,007 | 8,993 | 0 | 0.02 / 2.24 ms | 0.04 / 1.13 ms | OK |
+| ratio | **0.49×** | | | | | | |
 
-The same pass's 4×3,000-request paired median of 3 measured **4,265→10,354
-req/s (~2.4×)** for Sqlite++ (ratio 0.26×→0.59×; read p50 0.44→0.11 ms, read
-p95 5.26→2.57 ms, write p50 0.31→0.18 ms). Cross-engine final tables are
+The paired baseline `ccf6aef` on the same 4×5,000 median-of-3 harness measured
+2,965 vs 12,536 req/s (0.24×; read p50/p95 0.65/8.48 ms, write p50 0.31 ms),
+so the pass delivered **~2.02× Sqlite++ throughput** (ratio 0.24×→0.49×; read
+p50 0.65→0.14 ms, read p95 8.48→5.15 ms, write p50 0.31→0.19 ms). Cross-engine final tables are
 identical on every repeat. The read-path pass adds correlated index planning,
 ordered PK-join LIMIT early stop, hash/simple-column aggregate fast paths,
 simple single-table SELECT/B-tree leaf/insert fast paths, unchanged-index
@@ -250,7 +251,7 @@ node --test node/test/sqlpp.test.mjs
 - **Types:** `NULL`, `INTEGER`, `BOOLEAN` (strict 0/1), `UUID` (16-byte canonical BLOB with text parsing/projection), `DATE`/`TIME`/`TIMESTAMP` (strict UTC text), `JSON` (validated TEXT), `DECIMAL(p,s)` (exact scaled i64, p ≤ 19; AVG on DECIMAL and REAL input to DECIMAL rejected), `TEXT`, `REAL` (f64; integer literals/params are coerced to REAL in REAL columns), `BLOB` (hex `X'...'` literals + bind APIs), including REAL/BLOB compare/order/aggregate (SUM/AVG numeric; integer AVG remains integer division) and hash-based secondary/unique index maintenance (planner falls back to table scan for REAL/BLOB predicates).
 - **Not supported yet:** recursive CTEs; `CREATE VIEW` column lists; binary CAT8 and earlier databases (CAT9 magic bumped for FK delete actions + strict type catalog metadata; no migration yet); deferred FKs and `ON UPDATE` FK actions; table-level composite `UNIQUE(...)`/`PRIMARY KEY(...)` declarations (use `CREATE UNIQUE INDEX` / single-column PK); correlated compound/set-operation subqueries; `alias.*`; `ALTER TABLE DROP COLUMN` on PK/indexed/FK/CHECK-referenced columns; placeholders in identifiers/DDL; SQLite byte-format compatibility; multi-node/distributed.
 - **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go drivers cache prepared statements (64 per connection/db; explicit prepared statements also available). Type adapters are driver-specific: Python binds `uuid.UUID`/`decimal.Decimal`/`datetime`/`date`/`time`, Node binds `Date`, and Go binds/scans `time.Time`; other strict types (BOOLEAN/UUID/date-time/JSON/DECIMAL) pass as canonical text unless a native adapter exists, and the C ABI keeps the five basic value types with documented canonical-text handling for the new types. UPDATE/aggregate expression rules follow the SQL subset above.
-- **Durability/performance:** benchmarks include tmpfs and cautious local encrypted-btrfs NVMe (single-sample); `NORMAL`/`OFF` sync modes trade power-loss durability for speed (only `FULL` is power-loss-safe; checkpoints still sync), and `WAL-direct` shared commits grow the WAL by full pages until checkpoint (64 MiB default quota). `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active). `.integrity_check` verifies catalog/table-row/index-tree consistency including nested composite indexes but is not a full page-fault/checkpoint staleness audit; snapshot capacity is fixed at 1024 in shm (256-slot file fallback). Each connection keeps a persistent 512-page version-validated LRU cache across statements/transactions (no cross-process shared page cache or full plan cache yet). Read-path work adds correlated outer-column index planning, ordered PK-join LIMIT early stop, single-INT hash GROUP BY/simple-column aggregate fast paths, simple single-table SELECT fast path, B-tree leaf point/scan/insert fast paths, unchanged-index UPDATE skipping, and Python driver schema-version metadata caching + packed row fetch. On the read-heavy mixed workload this cut the gap by ~2.4× (3k-request median 4,265→~10,300 req/s; 20k single run 2,869→7,153 req/s), still ~0.5–0.65× SQLite3 on tmpfs (compiled C engine vs Blood/ctypes).
+- **Durability/performance:** benchmarks include tmpfs and cautious local encrypted-btrfs NVMe (single-sample); `NORMAL`/`OFF` sync modes trade power-loss durability for speed (only `FULL` is power-loss-safe; checkpoints still sync), and `WAL-direct` shared commits grow the WAL by full pages until checkpoint (64 MiB default quota). `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active). `.integrity_check` verifies catalog/table-row/index-tree consistency including nested composite indexes but is not a full page-fault/checkpoint staleness audit; snapshot capacity is fixed at 1024 in shm (256-slot file fallback). Each connection keeps a persistent 512-page version-validated LRU cache across statements/transactions (no cross-process shared page cache or full plan cache yet). Read-path work adds correlated outer-column index planning, ordered PK-join LIMIT early stop, single-INT hash GROUP BY/simple-column aggregate fast paths, simple single-table SELECT fast path, B-tree leaf point/scan/insert fast paths, unchanged-index UPDATE skipping, and Python driver schema-version metadata caching + packed row fetch. On the read-heavy mixed workload this delivered ~2.0× Sqlite++ throughput on a paired 4×5,000 median-of-3 run (2,965→5,988 req/s; ratio vs SQLite3 0.24×→0.49×; read p50 0.65→0.14 ms, read p95 8.48→5.15 ms, write p50 0.31→0.19 ms), still ~0.49× SQLite3 on tmpfs (compiled C engine vs Blood/ctypes).
 - **Scope:** single-server embedded database. See [DESIGN.md](DESIGN.md) for architecture, file formats, protocol and detailed limitations; [BENCHMARKS.md](BENCHMARKS.md) for full results and caveats.
 
 </details>

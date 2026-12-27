@@ -566,19 +566,21 @@ separate RNG, ready/go barrier excluding interpreter startup/import/connect/
 shutdown from timing, `max(end_ns) - min(start_ns)` across workers, read/write
 latency split, `--json-out`). Latest local **`/tmp` tmpfs** steady-state run after
 the read-path pass (Pass 4 P1b; 4 workers × 5000 requests = 20,000 total;
-11,007 reads + 8,993 writes, single same-host pair, `--seed 42`):
+11,007 reads + 8,993 writes, same-host **median of 3 alternating runs**,
+`--seed 42`):
 
-| engine | req/s | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
+| engine | req/s (median of 3) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
 |---|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **7,153** | 11,007 | 8,993 | 122 | 0.12 / 4.51 ms | 0.18 / 0.36 ms | OK (balance/stock/order-total exact) |
-| SQLite3 WAL | 13,692 | 11,007 | 8,993 | 0 | 0.02 / 2.2 ms | 0.04 / 1.1 ms | OK (balance/stock/order-total exact) |
-| ratio | **0.52×** | | | | | | | |
+| Sqlite++ | **5,988** | 11,007 | 8,993 | 100 | 0.14 / 5.15 ms | 0.19 / 0.44 ms | OK (balance/stock/order-total exact) |
+| SQLite3 WAL | 12,121 | 11,007 | 8,993 | 0 | 0.02 / 2.24 ms | 0.04 / 1.13 ms | OK (balance/stock/order-total exact) |
+| ratio | **0.49×** | | | | | | |
 
-Paired 4×3,000-request medians of 3 measured **4,265→10,354 req/s (~2.4×)**
-for Sqlite++ after the pass (ratio 0.26×→0.59×; read p50 0.44→0.11 ms, read
-p95 5.26→2.57 ms, write p50 0.31→0.18 ms). Full before/after numbers and
-variance are in the `Pass 4 P1b` section at the end of this file; host variance
-is significant on shared tmpfs runs (SQLite3 12.8–17.9k req/s across samples).
+The paired baseline `ccf6aef` on the same harness measured 2,965 vs 12,536
+req/s (0.24×; read p50/p95 0.65/8.48 ms, write p50 0.31 ms): the pass
+delivered **~2.02× Sqlite++ throughput** (ratio 0.24×→0.49×; read p50
+0.65→0.14 ms, read p95 8.48→5.15 ms, write p50 0.31→0.19 ms). Full numbers
+are in the `Pass 4 P1b` section at the end of this file; host variance is
+significant on shared tmpfs runs (SQLite3 12.1–17.9k req/s across samples).
 
 Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
 on every repeat and were identical. The read-path pass cut the gap substantially
@@ -1699,55 +1701,61 @@ SQLite3 in parentheses):** q0 3,716→173 (25); q1 39→17.6 (4.5); q2 520→51
 on the four read shapes**, now ~1.4× SQLite3 on the aggregate scan and ~5–7×
 on point/correlated shapes.
 
-**Mixed workload (`examples/perf_gate.py`; before = `ccf6aef` baseline;
-same host; 4 workers, 20 warmup):**
+**Mixed workload (`examples/real_workload_bench.py`; before = `ccf6aef`
+baseline; same host; 4 workers × 5,000 requests = 20k, warmup 20, median of 3
+alternating runs):**
 
-| Run | Sqlite++ req/s | SQLite3 req/s | ratio | read p50/p95 ms | write p50/p95 ms |
+| Build | Sqlite++ req/s | SQLite3 req/s | ratio | read p50/p95 ms | write p50/p95 ms |
 |---|---:|---:|---:|---|---|
-| baseline 4×3,000 median of 3 | 4,265 | 16,667 | 0.26× | 0.44 / 5.26 | 0.31 / 0.52 |
-| after 4×3,000 median of 3 | **10,354** | 17,406 | **0.59×** | **0.11 / 2.57** | **0.18 / 0.34** |
-| baseline 4×5,000 single | 2,869 | 12,833 | 0.22× | 0.65 / 8.63 | 0.31 / 0.54 |
-| after 4×5,000 single | **7,153** | 13,692 | **0.52×** | **0.12 / 4.51** | **0.18 / 0.36** |
+| baseline `ccf6aef` | 2,965 | 12,536 | 0.24× | 0.65 / 8.48 | 0.31 / 0.48 |
+| after read-path pass | **5,988** | 12,121 | **0.49×** | **0.14 / 5.15** | **0.19 / 0.44** |
 
-Host variance is significant (SQLite3 12.8–17.9k on tmpfs); the 3k median
-pair shows **~2.4× Sqlite++ throughput** and the 20k pair **~2.5×**, cutting
-the gap but not fully closing it. Remaining gap is dominated by write-path
-B-tree/catalog write amplification and per-statement fixed overhead vs
-SQLite3's compiled C/bytecode engine; next work: core prepared-plan/write-path
-reductions (see `ROADMAP.md`).
+Host variance is significant (SQLite3 12.1–17.9k on tmpfs); the paired 20k
+median-of-3 pair shows **~2.02× Sqlite++ throughput**, cutting the gap but not
+fully closing it. Remaining gap is dominated by write-path B-tree/catalog
+write amplification and per-statement fixed overhead vs SQLite3's compiled
+C/bytecode engine; next work: core prepared-plan/write-path reductions (see
+`ROADMAP.md`).
 
 Verification: 148 Blood tests (+1 read-path suite), lint 0, header identical,
 drivers 23 Python + 10 Node + 11 Go, differential 85 statements × 4 seeds,
 soak tmpfs balance, `perf_gate` PASS.
 
-### Pass 4 P1b NVMe refresh (2026-12-27)
+### Pass 4 P1b NVMe refresh (2026-12-27, accurate rerun)
 
 Same-host NVMe re-measurement of the three historical NVMe benchmark panels
 after merging the read-path pass; local encrypted btrfs (`/home` scratch,
-~28 GiB free, cleaned to 0 leftover after each run), 12 logical cores.
+~28 GiB free, cleaned to 0 leftover after each run), 12 logical cores. Runs use
+longer/wider samples and median of 3 to reduce host noise.
 
-- **Go direct stress (16 writers × 3,000 client goroutines, 2 s, median of 3,
-  alternating order, seed 42):** Sqlite++ **1,938 req/s** (1,922/1,938/2,157),
-  p50 1.36 s, p95 **1.80 s**, p99 2.80 s, max 3.47 s, retries ~436, 0 failures,
-  invariants OK vs SQLite3 Go 452 req/s (445/452/457), p50 3.82 s, p95 7.81 s,
-  p99 8.22 s, max 8.71 s = **4.28× throughput / 4.34× lower p95**. The pass-3
-  run recorded 2,364 vs 410 req/s (5.77×); difference is within this noisy
-  host's spread (±7–15%).
-- **Python mixed OLTP (8 workers × 150 requests, warmup 20, median of 3,
-  alternating order, seed 42, startup-excluded):** Sqlite++ **1,597 req/s**
-  (1,597/1,461/1,777) vs SQLite3 WAL 438 req/s (438/451/368) = **3.65×**;
-  combined p50/p95 1.22/10.17 ms vs 0.30/4.61 ms; read p50/p95 0.25/1.42 ms vs
-  0.03/0.32 ms; write p50/p95 8.87/10.63 ms vs 4.15/5.72 ms; retries 38 vs 0;
-  cross-engine tables identical, invariants OK.
-- **FastAPI strong stress (16 workers × 3,000 k6 VUs × 5 s, 3,000 accounts,
-  mixed, SQLPP_LANE_QUOTA=8388608):** Sqlite++ **16,245 requests / 2,387 req/s**
-  (0 failed, avg 1.00 s, p95 2.02 s, max 2.68 s, 3,422 orders) vs SQLite3
-  **7,306 requests / 456 req/s** (0 failed, avg 4.08 s, p95 13.87 s, max
-  15.14 s, 2,920 orders) = **5.24× throughput**; balance conserved, checkpoint
+- **Go direct stress (16 writers × 3,000 client goroutines, 5 s window,
+  median of 3 alternating runs, seed 42):** Sqlite++ **1,914 req/s**
+  (1,838/1,914/2,020), p50 1.46 s, p95 **1.80 s**, p99 3.01 s, max 4.45 s,
+  retries median ~591, 0 failures, invariants OK vs SQLite3 Go 425 req/s
+  (271/425/446), p50 4.38 s, p95 11.36 s, p99 12.20 s, max 12.62 s =
+  **4.50× throughput / 6.31× lower p95 / 2.84× lower max**. The earlier 2s
+  refresh recorded 1,938 vs 452 req/s (4.28×); pass 3 recorded 2,364 vs 410
+  (5.77×). Host spread is ±7–15%.
+- **Python mixed OLTP (8 workers × 500 requests = 4,000 total, warmup 20,
+  median of 3 alternating runs, seed 42, startup-excluded):** Sqlite++ **1,334
+  req/s** (1,769/1,334/1,273) vs SQLite3 WAL 430 req/s (430/430/404) =
+  **3.10×**; combined p50/p95 1.68/13.99 ms vs 0.57/5.58 ms; read p50/p95
+  0.31/1.91 ms vs 0.03/0.65 ms; write p50/p95 10.03/16.10 ms vs 4.38/11.42 ms;
+  retries median 91 vs 1; cross-engine tables identical, invariants OK.
+  (The earlier 150-request sample measured 1,597 vs 438 req/s / 3.65×.)
+- **FastAPI strong stress (16 workers × 3,000 k6 VUs × 10 s, 3,000 accounts,
+  mixed, SQLPP_LANE_QUOTA=8388608, median of 3 alternating runs):** Sqlite++
+  **~22,489 requests / 1,925 req/s** (median; 0 failed, avg 1.40 s, p95
+  2.92 s, max 4.27 s, 4,730 orders) vs SQLite3 **~7,904 requests / 373 req/s**
+  (0 failed, avg 5.83 s, p95 15.92 s, max 19.75 s, 2,807 orders) =
+  **5.16× throughput / 5.45× lower p95**; balance conserved, checkpoint
   during traffic Done, backup/restore PASS. Both cross k6 p95<1.5 s because
-  3,000 VUs saturate the host (stress example, not SLO).
-- Earlier recorded Express strong-stress row (2,028 vs 601 req/s) was not rerun
-  in this refresh; Express was not part of the landing-page panels.
+  3,000 VUs saturate the host (stress example, not SLO). Earlier 5s run:
+  2,387 vs 456 req/s (5.24×).
+- **Mixed tmpfs 20k (paired baseline `ccf6aef` vs current, median of 3):**
+  2,965→5,988 req/s (~2.02× improvement; ratio vs SQLite3 0.24×→0.49×);
+  read p50 0.65→0.14 ms, p95 8.48→5.15 ms; write p50 0.31→0.19 ms.
 
-The landing-page `BenchmarkTabs.astro` panels were refreshed with these numbers
-on the same day. Host is noisy: treat single-run values as directional.
+The landing-page `BenchmarkTabs.astro` panels were refreshed with these
+numbers on the same day. Express strong-stress (2,028 vs 601 req/s earlier)
+is not a landing-page panel and was not rerun in this refresh.

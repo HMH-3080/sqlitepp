@@ -114,10 +114,10 @@ releases.
   and inline leaf inserts use direct page-byte fast paths; UPDATE skips
   unchanged index/unique maintenance; Python caches column metadata by schema
   version and reads rows via `sqlpp_fetch_row_pack` with lazy `lastrowid`.
-  Same-host 4×3,000-request median improved **4,265→~10,300 req/s (~2.4×)**;
-  20k mixed run **2,869→7,153 req/s (~2.5×)** with read p50 **0.44→0.11 ms**
-  and write p50 **0.31→0.18 ms** (see `BENCHMARKS.md`; still ~0.5–0.65×
-  SQLite3 on tmpfs).
+  Same-host paired 4×5,000-request median of 3 improved **2,965→5,988 req/s
+  (~2.02×)**; ratio vs SQLite3 **0.24×→0.49×**, read p50 **0.65→0.14 ms**,
+  read p95 **8.48→5.15 ms**, write p50 **0.31→0.19 ms** (see `BENCHMARKS.md`;
+  still ~0.49× SQLite3 on tmpfs).
 - Persistent version-validated LRU page cache (512 pages) per connection:
   cache entries are keyed by committed page version + logical page count, now
   carried across auto-commit reads/writes, explicit `SqlTx` transactions and
