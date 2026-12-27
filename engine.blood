@@ -40,6 +40,7 @@ pub shareable extern service ShmLockSys {
     fn pub_last_txid(ptr: u64) -> u64 = "sqlpp_shm_pub_last_txid";
     fn pub_wal_end(ptr: u64) -> u64 = "sqlpp_shm_pub_wal_end";
     fn pub_seq(ptr: u64) -> u64 = "sqlpp_shm_pub_seq";
+    fn pub_read(ptr: u64, mut out: [u8]) -> i32 = "sqlpp_shm_pub_read";
     fn ring_publish(ptr: u64, txid: u64, new_pages: u64, count: u64, p0: u64, o0: u64, l0: u64, c0: u64, p1: u64, o1: u64, l1: u64, c1: u64, p2: u64, o2: u64, l2: u64, c2: u64, p3: u64, o3: u64, l3: u64, c3: u64) -> i32 = "sqlpp_shm_ring_publish";
     fn ring_get_entry(ptr: u64, txid: u64, mut out: [u8]) -> i64 = "sqlpp_shm_ring_get_entry";
     fn fd_is_memory(fd: i32) -> i32 = "sqlpp_fd_is_memory";
@@ -1673,18 +1674,9 @@ priv fn apply_idx_entries(mut e: Engine, move raw: Vec<u8>) -> bool needs { std.
 /// Reads the published (last_txid, wal_end) frontier through the shm
 /// seqlock, retrying if a publisher was mid-update.
 priv fn read_pub_frontier(ptr: u64) -> Option<(u64, u64)> needs { ShmLockSys } {
-    let i: u64 = 0
-    while i < 16 {
-        let s1 = ShmLockSys.pub_seq(ptr)
-        if (s1 & 1u64) == 0 {
-            let l = ShmLockSys.pub_last_txid(ptr)
-            let w = ShmLockSys.pub_wal_end(ptr)
-            let s2 = ShmLockSys.pub_seq(ptr)
-            if s1 == s2 && (s2 & 1u64) == 0 { return .Some((l, w)) }
-        }
-        i += 1
-    }
-    .None
+    let buf: [u8; 16] = [0u8; 16]
+    if ShmLockSys.pub_read(ptr, mut buf[0u64..16u64]) == 0 { return .None }
+    .Some((get_u64_le(buf, 0), get_u64_le(buf, 8)))
 }
 
 /// Applies one ring entry buffer (144 bytes, layout from ring_get_entry) to
@@ -3134,11 +3126,27 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         },
         .None => {},
     }
-    let idx_off = e.idx_end
-    e.idx_end += (pub_pages.len() + 1) * WAL_IDX_ENTRY
-    e.deferred_idx_off = idx_off
-    e.deferred_idx_data = build_idx_lane_bytes(txid, pub_pages, used_offsets, used_lane_id, final_crcs, new_pages)
-    e.has_deferred_idx = true
+    if e.wal_direct {
+        let t_iw0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
+        let idx_res: Result<(), Error> = try {
+            idx_append_lane_tx(e, txid, pub_pages, used_offsets, used_lane_id, final_crcs, new_pages)?
+            .Ok(())
+        } catch { err => .Err(err) }
+        if e.prof_enabled { e.prof_idx_write_ns += ShmLockSys.now_ns() - t_iw0 }
+        match idx_res {
+            .Ok(_) => { e.idx_end += (pub_pages.len() + 1) * WAL_IDX_ENTRY },
+            .Err(err) => {
+                e.poisoned = true
+                fail err
+            },
+        }
+    } else {
+        let idx_off = e.idx_end
+        e.idx_end += (pub_pages.len() + 1) * WAL_IDX_ENTRY
+        e.deferred_idx_off = idx_off
+        e.deferred_idx_data = build_idx_lane_bytes(txid, pub_pages, used_offsets, used_lane_id, final_crcs, new_pages)
+        e.has_deferred_idx = true
+    }
     finish_shared_freelist(e, fl_plan)
     for i in 0..pub_pages.len() {
         add_version(mut e.versions, pub_pages[i], Version { txid, offset: used_offsets[i], lane_id: used_lane_id, crc: final_crcs[i] })
@@ -3892,7 +3900,11 @@ priv fn shared_checkpoint_split(mut e: Engine) -> CheckpointOutcome needs { std.
 priv fn maybe_auto_checkpoint(mut e: Engine) needs { std.sys.Fs, ShmLockSys } {
     if !e.shared || e.lane_quota == 0 { return }
     let wal_foot: u64 = if e.wal_end > WAL_HEADER_SIZE { e.wal_end - WAL_HEADER_SIZE } else { 0u64 }
-    let foot: u64 = if wal_foot > e.lane_cursor { wal_foot } else { e.lane_cursor }
+    let foot: u64 = if e.wal_direct {
+        wal_foot
+    } else {
+        if wal_foot > e.lane_cursor { wal_foot } else { e.lane_cursor }
+    }
     if foot < e.lane_quota { return }
     if !try_lock_raw(e.sum_raw) { return }
     let res: Result<CheckpointOutcome, Error> = try {

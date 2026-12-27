@@ -864,3 +864,13 @@ tx/s (73%→166% of 1w)**, profile 16w **73,036→141,226 tx/s** with critical
 **12→4 µs**, writers16 disjoint/ranges/hot **49.3k/56.6k/17.7k →
 145.9k/138.0k/21.5k**, mw2 mixed **21.4k→44.7k tx/s**, readers
 **253k→544k sel/s**. Suite **151 tests**.
+
+Pass 5 follow-up (2026-12-28): NVMe G2 verification (encrypted btrfs, 12 cores)
+confirmed no regression outside the ±15% NVMe spread; publish critical section
+dropped 119→77 µs (fsync dominates). WAL-direct auto-checkpoint uses the global
+WAL footprint again (lane footprint only for lane staging); deferred WAL-index
+writes are lane-staging-only (WAL-direct writes the index under the lock);
+`sqlpp_shm_pub_read` reads the seqlock frontier in one C call. 60 s app refresh:
+Python NVMe 1,074 vs 276 req/s (3.89×), Go 857 vs 322 (2.67×), FastAPI 1,580 vs
+280 (5.64×; paired Phase 1 library control 1,502), tmpfs mixed 1,461 vs 2,202
+(0.66×).

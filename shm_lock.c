@@ -246,6 +246,23 @@ int32_t sqlpp_shm_pub_set(uint64_t ptr, uint64_t last_txid, uint64_t wal_end) {
     return 0;
 }
 uint64_t sqlpp_shm_pub_seq(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_seq, __ATOMIC_ACQUIRE); }
+int32_t sqlpp_shm_pub_read(uint64_t ptr, uint8_t *out, size_t out_len) {
+    if (ptr == 0 || out_len < 16) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    for (int i = 0; i < 16; ++i) {
+        uint64_t s1 = __atomic_load_n(&s->pub_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1ULL) continue;
+        uint64_t l = __atomic_load_n(&s->pub_last_txid, __ATOMIC_ACQUIRE);
+        uint64_t w = __atomic_load_n(&s->pub_wal_end, __ATOMIC_ACQUIRE);
+        uint64_t s2 = __atomic_load_n(&s->pub_seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2 && (s2 & 1ULL) == 0) {
+            memcpy(out, &l, 8);
+            memcpy(out + 8, &w, 8);
+            return 1;
+        }
+    }
+    return 0;
+}
 uint64_t sqlpp_shm_pub_last_txid(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_last_txid, __ATOMIC_ACQUIRE); }
 uint64_t sqlpp_shm_pub_wal_end(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_wal_end, __ATOMIC_ACQUIRE); }
 uint64_t sqlpp_shm_free_push(uint64_t ptr, uint64_t id) {

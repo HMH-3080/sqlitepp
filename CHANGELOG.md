@@ -106,6 +106,20 @@ releases.
 
 ### Changed
 
+- 60-second app panel refresh (2026-12-28): Python mixed OLTP NVMe **1,074 vs
+  276 req/s (3.89×)**, Go direct stress **857 vs 322 req/s (2.67×, 4.42× lower
+  p95)**, FastAPI strong stress **1,580 vs 280 req/s (5.64×, paired Phase 1
+  library control 1,502 req/s confirming host drift)**, and tmpfs mixed
+  **1,461 vs 2,202 req/s (0.66×)**. NVMe G2 verification showed no regression
+  outside the ±15% NVMe spread; publish critical section 119→77 µs (fsync
+  dominates). See `BENCHMARKS.md` Pass 5 follow-up.
+- Fixed WAL-direct auto-checkpoint footprint: `maybe_auto_checkpoint` measures
+  the global WAL footprint for WAL-direct and uses lane footprint only for lane
+  staging (the earlier max(wal, lane_cursor) kept re-triggering checkpoints on
+  long WAL-direct runs after per-engine lane_cursor was not reset). Deferred
+  WAL-index sidecar writes now apply only to lane staging; WAL-direct keeps the
+  index append under the lock. Published-frontier seqlock read moved to a single
+  C call (`sqlpp_shm_pub_read`).
 - Commit hull shortening + adaptive staging (Pass 5 phase 2): shm v5 commit
   ring (256 entries, zero-syscall refresh for recent commits) + v6 seqlock
   around the published `(last_txid, wal_end)` frontier; prebuilt WAL-direct
