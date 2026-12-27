@@ -268,6 +268,7 @@ test "CLI .stats and .integrity_check" {
         let path = std.r#test.TempDir.join(tmp, "main.db")?
         let db = Db.open_shared(path)?
         defer Db.close(move db)
+        Db.set_wal_direct(mut db, true)
         t_changed(db.exec("CREATE TABLE st (id INTEGER PRIMARY KEY, v TEXT UNIQUE)")?)?
         t_changed(db.exec("INSERT INTO st VALUES (1, 'a'), (2, 'b')")?)?
         let stats = ct_output(mut db, ".stats")?

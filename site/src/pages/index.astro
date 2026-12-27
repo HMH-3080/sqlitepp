@@ -95,7 +95,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
               </li>
               <li>
                 <strong>sync</strong>
-                <span>WAL records append under one short publish lock. One leader fsync covers concurrent writers as a group.</span>
+                <span>WAL records or compact lane references append under one short publish lock. One leader fsync covers concurrent writers as a group; memory-backed filesystems stage lanes outside the lock.</span>
               </li>
             </ol>
             <p class="why-note">This is a local, single node engine. It does not read SQLite files and it is not distributed.</p>
@@ -131,7 +131,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
           <dl class="spec-list">
             <div class="spec-row">
               <dt>engine</dt>
-              <dd>4 KiB pages, WAL v2 with CRC-32, snapshot isolation, 1024-slot shm snapshot registry (256-slot file fallback), shm v3 shared freelist/return stacks, persistent 512-page version-validated LRU page cache, split/online checkpoint with incremental CRC sidecar and global WAL quota, WAL-direct group commit.</dd>
+              <dd>4 KiB pages, WAL v2 with CRC-32, snapshot isolation, lock-free 1024-slot shm snapshot registry (256-slot file fallback), shm v6 commit ring + seqlock-published frontier, shared freelist/return stacks, persistent 512-page version-validated LRU page cache, split/online checkpoint with incremental CRC sidecar and global WAL quota, adaptive lane/WAL-direct staging with explicit group WAL commit batching.</dd>
             </div>
             <div class="spec-row">
               <dt>indexes</dt>
@@ -155,7 +155,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
             </div>
             <div class="spec-row">
               <dt>proof</dt>
-              <dd>149 Blood tests, 44 driver tests (23 Python + 10 Node + 11 Go), 85 differential SQL statements across 4 seeds, C stateful example and zero lint findings.</dd>
+              <dd>151 Blood tests, 44 driver tests (23 Python + 10 Node + 11 Go), 85 differential SQL statements across 4 seeds, C stateful example and zero lint findings.</dd>
             </div>
           </dl>
         </div>
@@ -189,7 +189,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
           </div>
           <ul class="limits-list">
             <li><strong>page cache and plans.</strong> Each connection keeps a persistent 512-page version-validated LRU cache, but there is no cross-process shared page cache or full prepared-plan cache yet.</li>
-            <li><strong>WAL and writes.</strong> Full 4 KiB pages per commit. Checkpoints now use incremental checksum updates and split materialization outside the main lock, but write-path B-tree/catalog work still leaves a ~1.7× gap to native SQLite3 on tiny tmpfs transactions.</li>
+            <li><strong>WAL and writes.</strong> WAL-direct commits write full 4 KiB pages; memory-backed filesystems default to compact lane records. Checkpoints use incremental checksum updates and split materialization outside the main lock, but write-path B-tree/catalog work still leaves a gap to native SQLite3 on read-heavy tmpfs workloads.</li>
             <li><strong>hot keys.</strong> Same row conflicts retry. One hot transaction can stretch tail latency even when disjoint work commits in parallel.</li>
             <li><strong>planner.</strong> No cost model; general joins materialize and nested loop (only ordered PK joins with LIMIT use an early-stop path), and index ordered reads are limited to integer columns in one direction.</li>
             <li><strong>SQL.</strong> Recursive CTEs, CREATE VIEW column lists, deferred FKs and ON UPDATE actions, table-level composite UNIQUE/PRIMARY KEY declarations, alias.*, joins in UPDATE/DELETE, LIKE ESCAPE and DROP COLUMN on indexed/checked/FK columns are not in yet.</li>

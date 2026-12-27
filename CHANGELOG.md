@@ -106,6 +106,38 @@ releases.
 
 ### Changed
 
+- Commit hull shortening + adaptive staging (Pass 5 phase 2): shm v5 commit
+  ring (256 entries, zero-syscall refresh for recent commits) + v6 seqlock
+  around the published `(last_txid, wal_end)` frontier; prebuilt WAL-direct
+  page records/CRCs outside the publish lock; WAL-index sidecar entries written
+  after unlock (best-effort cache, WAL-scan fallback); snapshot release and
+  lane GC outside the lock; lock spin tuned 8192→2048 pauses. Shared engines on
+  memory-backed filesystems (tmpfs/ramfs) now default to compact lane staging
+  (WAL-direct stays default on durable filesystems; `Engine.set_wal_direct` /
+  `SQLPP_WAL_DIRECT` override). Median-of-3 tmpfs `--bench-scaling 2000` at 16
+  workers **70,411→147,575 tx/s (73%→166% of 1 worker)**; `--bench-profile 16`
+  **73,036→141,226 tx/s** with critical refresh+publish **12→4 µs**;
+  `--bench-writers 16 2000` disjoint/ranges/hot **49.3k/56.6k/17.7k →
+  145.9k/138.0k/21.5k**; `--bench-mw2` mixed **21.4k→44.7k tx/s** and
+  **253k→544k sel/s**. A cross-process publish batch queue was prototyped,
+  measured slower (49–69k tx/s) and reverted; existing leader/follower WAL
+  group commit batching remains. Tests: 151 Blood (+0; adaptive staging tests
+  updated for explicit WAL-direct).
+- Lock-free shared snapshot registry and read/begin fast path (Pass 5 phase 1):
+  shm v4 appends per-slot CAS control words (state/owner/pid/generation) and a
+  checkpoint transition marker (`602112`-byte shm file, old offsets unchanged);
+  snapshot claim/release/min-active/any-active no longer require the main lock,
+  dead-owner slots are reclaimed per slot, and `sqlpp_shm_snap_claim_safe`
+  re-validates checkpoint/epoch after claiming (releasing and retrying on a
+  race). `shared_checkpoint_split` marks phase 3 with `ckpt_begin`/`ckpt_end`.
+  `Engine.begin_read`/`begin_write` take a lock-free pin when the engine is
+  already at the published `(last_txid, wal_end, epoch)` frontier; `end_read`
+  and shared rollback release lock-free. Median-of-3 tmpfs `--bench-scaling
+  2000` at 16 workers improved **50,910→71,786 tx/s (+41%, 55%→74% of 1
+  worker)**; `--bench-profile 16` **49,580→72,427 tx/s** with `begin_tx` avg
+  **95→1–4 µs**; `--bench-mw2` mixed readers **39,574→270,547 sel/s (6.8×)**.
+  The commit publish lock remains (~140 µs wait at 16 workers, Phase 2 next).
+  Tests: 151 Blood (+2 lock-free registry and checkpoint-race stress tests).
 - Read-heavy path optimization pass: correlated outer-column predicates now
   feed the base-table index planner; single INNER/LEFT PK joins with an ordered
   base index and LIMIT stop early; single-integer GROUP BY uses a hash map and

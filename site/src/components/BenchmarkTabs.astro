@@ -1,6 +1,28 @@
 ---
 const panels = [
   {
+    id: 'parallel-scaling',
+    label: 'Parallel scaling',
+    title: 'Multi-writer scaling (tmpfs)',
+    number: '1.66x',
+    unit: '16 writers / 1 writer',
+    ratio: '147.6k vs 89.0k tx/s',
+    columns: ['Phase 2', 'Phase 1'],
+    context: 'Pass 5 phase 2: 12-core host, /tmp tmpfs, median-of-3 `--bench-scaling 2000` (disjoint tables, explicit Snapshot transactions). Phase 2 combines the lock-free snapshot registry and read/begin fast path with a shortened commit hull (shm commit ring + seqlock frontier, prebuilt WAL batches, deferred WAL-index writes) and adaptive lane staging on memory-backed filesystems.',
+    bars: [
+      { label: 'Phase 2 · 16 writers', value: 147575, display: '147.6k tx/s', own: true },
+      { label: 'Phase 2 · 1 writer', value: 89011, display: '89.0k tx/s', own: false },
+      { label: 'Phase 1 · 16 writers', value: 70411, display: '70.4k tx/s', own: false },
+    ],
+    metrics: [
+      ['16-writer disjoint', '147,575 tx/s', '70,411 tx/s'],
+      ['scaling vs 1 worker', '166%', '73%'],
+      ['commit critical section', '4 µs', '12 µs'],
+      ['--bench-writers 16 disjoint', '145,850 tx/s', '49,294 tx/s'],
+    ],
+    foot: 'Pass 5 phases 1–2. Adaptive staging defaults to compact lane records on tmpfs/ramfs and WAL-direct full pages on durable disks; explicit leader/follower WAL fsync group commit batching remains. A cross-process publish batch queue was prototyped and reverted (slower and unstable). Full methodology and raw runs in BENCHMARKS.md.',
+  },
+  {
     id: 'go-stress',
     label: 'Go stress',
     title: 'Go direct stress',
@@ -133,8 +155,8 @@ const panels = [
           <div class="bench-metrics" role="group" aria-label={`Detailed metrics for ${panel.title}`}>
             <div class="metric-head" aria-hidden="true">
               <span>metric</span>
-              <span>sqlite++</span>
-              <span>SQLite3</span>
+              <span>{panel.columns ? panel.columns[0] : 'sqlite++'}</span>
+              <span>{panel.columns ? panel.columns[1] : 'SQLite3'}</span>
             </div>
             {panel.metrics.map((row) => (
               <div>

@@ -142,6 +142,15 @@ Tmpfs historical headline (`16 × 2000` on `/tmp`): 39,279 / 42,118 / 33,043 tx/
 SQLite3 26,220 / 24,738 / 23,118 (1.50×/1.70×/1.43×); full history/caveats in
 [../BENCHMARKS.md](../BENCHMARKS.md).
 
+Pass 5 phase 2 tmpfs (`--bench-scaling 2000`, median-of-3, adaptive lane staging
+default on tmpfs): 1 writer **89.0k tx/s**, 16 writers **147.6k tx/s** (**1.66×**
+scaling), `--bench-profile 16` **141.2k tx/s** with a **4 µs** refresh+publish
+critical section; `--bench-writers 16 2000` disjoint/ranges/hot
+**145.9k / 138.0k / 21.5k tx/s**. Durable filesystems keep WAL-direct full pages
+(`SQLPP_WAL_DIRECT=1` forces it on tmpfs; `0` forces lane staging). A
+cross-process publish batch queue was prototyped and reverted; explicit
+leader/follower WAL fsync group commit batching remains.
+
 ### Multi-writer conflict probes: `--bench-mw2`, `mw_probe.py`, `ckpt_probe.py`
 
 The sections above use UPDATE-only phases that rarely conflict. These probes
@@ -195,8 +204,8 @@ python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tm
 16 workers × 300 tx × 32 rows/tx on tmpfs historical: `batch_tables` 29,268 vs 24,980 tx/s
 (1.17×), `batch_shared` 24,505 vs 20,309 (1.21×), `batch_insert` 7,510 vs 6,623 (1.13×).
 On local NVMe the same harness with `4 × 100 × 16` gave 242/293/247 vs SQLite3
-251/229/220 tx/s (0.96×/1.28×/1.12×) in lane mode; WAL-direct shared default (introduced
-later) measured `--bench-heavy 4 60 16` at **410/433/427 tx/s** vs lane 250/282/249 tx/s.
+251/229/220 tx/s (0.96×/1.28×/1.12×) in lane mode; WAL-direct shared default on durable filesystems (introduced
+later; tmpfs now defaults to compact lane staging) measured `--bench-heavy 4 60 16` at **410/433/427 tx/s** vs lane 250/282/249 tx/s.
 See [../BENCHMARKS.md](../BENCHMARKS.md) for raw outputs and caveats.
 
 ## 7) Web samples + k6 load tests vs ordinary SQLite

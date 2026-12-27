@@ -841,14 +841,14 @@ test "shm lock recovers from a dead owner pid" {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-dead")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "lock.shm")?
-        let initb = std.bytes.Bytes.zeroed(593920)
+        let initb = std.bytes.Bytes.zeroed(641032)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         let raw = std.os.into_raw(move fd)
         defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, 593920)
+        let ptr = ShmLockSys.map(raw, 641032)
         assert ptr != 0
-        defer { let _ = ShmLockSys.unmap(ptr, 593920) }
+        defer { let _ = ShmLockSys.unmap(ptr, 641032) }
         let _ = ShmLockSys.init(ptr)
         assert ShmLockSys.lock(ptr) == 0
         assert ShmLockSys.unlock(ptr) == 0
@@ -875,7 +875,9 @@ test "shared sync modes and WAL-direct commit path" {
         let e = Engine.open_shared(path)?
         defer Engine.close(move e)
 
-        // Shared mode defaults to WAL-direct full-page commits and SyncMode.Full.
+        // Force the WAL-direct full-page commit path (memory-backed filesystems
+        // default to compact lane staging; durable filesystems default to WAL pages).
+        Engine.set_wal_direct(mut e, true)
         assert Engine.wal_direct(e)
         assert Engine.sync_mode(e) is .Full
         Engine.set_commit_profile(mut e, true)
@@ -983,6 +985,185 @@ test "shared shm registry supports more than 256 active snapshots" {
         match e.checkpoint()? {
             .Done { .. } => {},
             .Busy => assert false,
+        }
+    }
+}
+
+test "shm snapshot registry: lock-free claim/release, epoch and checkpoint guards, dead owner reclaim" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-snap-lf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "snap.shm")?
+        let initb = std.bytes.Bytes.zeroed(641032)
+        let _ = std.sys.Fs.write(path, initb.into_vec())?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let raw = std.os.into_raw(move fd)
+        defer std.sys.close_quiet(std.os.from_raw(raw))
+        let ptr = ShmLockSys.map(raw, 641032)
+        assert ptr != 0
+        defer { let _ = ShmLockSys.unmap(ptr, 641032) }
+        let _ = ShmLockSys.init(ptr)
+        let pid = std.os.current_pid().to_u64()
+
+        // Normal claim / wrong-token release rejection / correct release.
+        let slot = ShmLockSys.snap_claim_safe(ptr, 0, 1, 7, 200, pid)
+        assert slot != std.u64.MAX && slot != std.u64.MAX - 1
+        assert ShmLockSys.snap_min_active(ptr) == 7
+        assert ShmLockSys.snap_any_active(ptr) == 1
+        assert ShmLockSys.snap_release(ptr, slot, 201) == -1
+        assert ShmLockSys.snap_any_active(ptr) == 1
+        assert ShmLockSys.snap_release(ptr, slot, 200) == 0
+        assert ShmLockSys.snap_any_active(ptr) == 0
+
+        // Epoch mismatch releases the raced claim and returns the retry sentinel.
+        let raced_epoch = ShmLockSys.snap_claim_safe(ptr, 0, 99, 8, 202, pid)
+        assert raced_epoch == std.u64.MAX - 1
+        assert ShmLockSys.snap_any_active(ptr) == 0
+
+        // Checkpoint transition marker rejects lock-free claims while active.
+        assert ShmLockSys.ckpt_begin(ptr) == 0
+        assert ShmLockSys.ckpt_active(ptr) == 1
+        let raced_ckpt = ShmLockSys.snap_claim_safe(ptr, 0, 1, 9, 203, pid)
+        assert raced_ckpt == std.u64.MAX - 1
+        assert ShmLockSys.snap_any_active(ptr) == 0
+        assert ShmLockSys.ckpt_end(ptr) == 0
+        assert ShmLockSys.ckpt_active(ptr) == 0
+
+        // A slot owned by a nonexistent PID is reclaimed by min_active scans.
+        let dead_slot = ShmLockSys.snap_claim_safe(ptr, 0, 1, 11, 204, 999999u64)
+        assert dead_slot != std.u64.MAX && dead_slot != std.u64.MAX - 1
+        assert ShmLockSys.snap_min_active(ptr) == 0
+        assert ShmLockSys.snap_any_active(ptr) == 0
+
+        // ABA guard: a released slot re-claimed with a new token must reject
+        // a late release carrying the old token.
+        let aba_a = ShmLockSys.snap_claim_safe(ptr, 0, 1, 20, 300, pid)
+        assert aba_a != std.u64.MAX && aba_a != std.u64.MAX - 1
+        assert ShmLockSys.snap_release(ptr, aba_a, 300) == 0
+        let aba_b = ShmLockSys.snap_claim_safe(ptr, aba_a, 1, 21, 301, pid)
+        assert aba_b == aba_a
+        assert ShmLockSys.snap_release(ptr, aba_b, 300) == -1
+        assert ShmLockSys.snap_min_active(ptr) == 21
+        assert ShmLockSys.snap_release(ptr, aba_b, 301) == 0
+        assert ShmLockSys.snap_release(ptr, aba_b, 301) == -1
+
+        // Capacity stress: claim every slot, verify full-registry sentinel,
+        // release in two halves, reclaim, then release everything cleanly.
+        let slots: Vec<u64> = []
+        let k: u64 = 0
+        while k < 1024 {
+            let sl = ShmLockSys.snap_claim_safe(ptr, k, 1, 1000 + k, 10000 + k, pid)
+            assert sl != std.u64.MAX && sl != std.u64.MAX - 1
+            slots.push(sl)
+            k += 1
+        }
+        let full = ShmLockSys.snap_claim_safe(ptr, 0, 1, 9999, 9999, pid)
+        assert full == std.u64.MAX
+        assert ShmLockSys.snap_min_active(ptr) == 1000
+        assert ShmLockSys.snap_any_active(ptr) == 1
+        let j: u64 = 0
+        while j < 512 {
+            assert ShmLockSys.snap_release(ptr, slots[j], 10000 + j) == 0
+            j += 1
+        }
+        assert ShmLockSys.snap_min_active(ptr) == 1512
+        let k2: u64 = 0
+        while k2 < 512 {
+            let sl2 = ShmLockSys.snap_claim_safe(ptr, 0, 1, 2000 + k2, 20000 + k2, pid)
+            assert sl2 != std.u64.MAX && sl2 != std.u64.MAX - 1
+            slots[k2] = sl2
+            k2 += 1
+        }
+        let j2: u64 = 0
+        while j2 < 1024 {
+            let tok = if j2 < 512 { 20000 + j2 } else { 10000 + j2 }
+            assert ShmLockSys.snap_release(ptr, slots[j2], tok) == 0
+            j2 += 1
+        }
+        assert ShmLockSys.snap_any_active(ptr) == 0
+        assert ShmLockSys.snap_min_active(ptr) == 0
+    }
+}
+
+test "shared engines: lock-free read fast path stays epoch-safe across checkpoint races" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-fast-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        defer Engine.close(move e1)
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+
+        let seed = t_page(1)
+        let t0 = e1.begin_write(.Snapshot)?
+        t0.write(1, seed.view_of())?
+        match e1.commit(move t0)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+
+        // Map the shm file independently to inspect shared state.
+        let shm_fd = std.sys.Fs.open("$path-shm", .ReadWrite)?
+        let shm_raw = std.os.into_raw(move shm_fd)
+        defer std.sys.close_quiet(std.os.from_raw(shm_raw))
+        let shm_ptr = ShmLockSys.map(shm_raw, 641032)
+        assert shm_ptr != 0
+        defer { let _ = ShmLockSys.unmap(shm_ptr, 641032) }
+
+        // e2 is current: this read takes the lock-free pin fast path.
+        let old_reader = e2.begin_read()?
+        assert ShmLockSys.snap_any_active(shm_ptr) == 1
+        let next = t_page(2)
+        let tw = e1.begin_write(.Snapshot)?
+        tw.write(1, next.view_of())?
+        match e1.commit(move tw)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        // Checkpoint must include the lock-free reader's pinned snapshot.
+        match e1.checkpoint()? {
+            .Done { txid, .. } => assert txid == 1,
+            .Busy => assert false,
+        }
+        assert ShmLockSys.ckpt_active(shm_ptr) == 0
+        assert old_reader.read(e2, 1)? == seed
+        e2.end_read(move old_reader)
+        assert ShmLockSys.snap_any_active(shm_ptr) == 0
+        // After release, e2's next begin catches up through the locked path.
+        let fresh = e2.begin_read()?
+        assert fresh.read(e2, 1)? == next
+        e2.end_read(move fresh)
+
+        // Repeated interleaving of fast reads, commits and checkpoints:
+        // pinned readers observe their snapshot while newer reads see the
+        // latest committed page.
+        let cur = next.clone()
+        let i: u64 = 0
+        while i < 30 {
+            let value = t_page(((i % 200) + 3).to_u8())
+            let r = e1.begin_read()?
+            let pinned = r.read(e1, 1)?
+            let tw2 = e2.begin_write(.Snapshot)?
+            tw2.write(1, value.view_of())?
+            match e2.commit(move tw2)? {
+                .Committed { .. } => {},
+                .Conflict => assert false,
+            }
+            if i % 5 == 0 {
+                match e2.checkpoint()? {
+                    .Done { .. } => {},
+                    .Busy => assert false,
+                }
+            }
+            assert pinned == cur
+            assert r.read(e1, 1)? == cur
+            e1.end_read(move r)
+            let fresh2 = e1.begin_read()?
+            assert fresh2.read(e1, 1)? == value
+            e1.end_read(move fresh2)
+            cur = value
+            i += 1
         }
     }
 }
