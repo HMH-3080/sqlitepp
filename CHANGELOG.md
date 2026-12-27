@@ -100,6 +100,13 @@ releases.
 
 ### Changed
 
+- Persistent version-validated LRU page cache (512 pages) per connection:
+  cache entries are keyed by committed page version + logical page count, now
+  carried across auto-commit reads/writes, explicit `SqlTx` transactions and
+  SQL sessions (`BEGIN`/`COMMIT`/`ROLLBACK`, savepoints); `ROLLBACK TO` keeps
+  snapshot pages validated, and peer commits/checkpoints/VACUUM invalidate by
+  version key. `--bench` auto-commit updates ~9% faster and mixed-workload
+  read/write p50 lower in same-host comparison.
 - Benchmark methodology: workers perform rolled-back read+transaction warmup
   with a separate RNG and start the measured clock behind a ready/go barrier,
   excluding interpreter startup, imports, connection setup/teardown and warmup

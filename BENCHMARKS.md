@@ -1639,3 +1639,30 @@ L0–L4 green: 146 Blood tests (+2 F suites), lint 0, header identical, drivers
 SQLite3 (added aggregate-expression, OR IGNORE/REPLACE, INSERT SELECT
 RETURNING, UPDATE RETURNING and DROP COLUMN cases), soak tmpfs balance,
 `perf_gate` PASS.
+
+### Pass 4 P1 (2026-12-27): persistent version-validated LRU page cache
+
+Each connection now keeps a 512-page version-validated stamp-LRU cache
+(`PageCache`) across auto-commit reads/writes, explicit `SqlTx` transactions
+and SQL sessions/savepoints, instead of the previous 128-page per-`WriteTx`
+FIFO (with a read-only per-Db carry). Entries are still validated by committed
+page version + logical page count, so same-connection writes, peer shared
+commits, checkpoints and VACUUM never serve stale pages; dirty writes bypass
+the cache. Under capacity the hit path is one `Map.get_view` probe; LRU stamps
+refresh only when the cache is full, and eviction uses O(1) map removal plus
+an oldest-stamp scan on misses.
+
+Same-host measurements (tmpfs, `/dev/shm`):
+
+- `--bench`, 3 runs each, median: `auto_commit_update` 100 ops **7,232 us →
+  6,564 us (~9% faster)**; other stages within run-to-run noise
+  (`ipk_point_select` 988→1,002 us, `text_index_equality` 1,903→1,955 us,
+  `text_index_range` 13,062→13,263 us, `join_group_aggregate` 2,525→2,529 us).
+- `examples/perf_gate.py` 4 workers × 3,000 requests (3 runs each):
+  Sqlite++ 3,821 median req/s (base) vs 3,797 (current), within noise; read
+  p50 **0.54 → 0.50 ms**, write p50 **0.35 → 0.33 ms**. Full 20k gate PASS
+  (~2,955 req/s on this run, host-tuned floor 600).
+
+Verification: 147 Blood tests (lint 0), drivers 23 Python + 10 Node + 11 Go,
+C stateful example and header identical, differential 85 statements × 4 seeds,
+soak tmpfs balance, `perf_gate` PASS.

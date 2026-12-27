@@ -74,8 +74,9 @@ pub shareable extern service ShmLockSys {
 priv const SNAP_SLOTS: u64 = 256
 priv const SNAP_SLOT_SIZE: u64 = 24
 priv const SNAP_FILE_SIZE: u64 = SNAP_SLOTS * SNAP_SLOT_SIZE
-/// Per-transaction FIFO page cache capacity (snapshot pages, writes bypass it).
-pub const PAGE_CACHE_PAGES: u64 = 128
+/// Persistent per-connection page cache capacity (snapshot pages validated by
+/// version key + page count; bounded stamp-LRU eviction, writes bypass it).
+pub const PAGE_CACHE_PAGES: u64 = 512
 /// Default global WAL footprint budget; a successful shared commit above it
 /// try-locks the checkpoint mutex and runs an online/quiescent checkpoint
 /// (0 disables automatic checkpoints). API name remains lane_quota.
@@ -172,7 +173,19 @@ pub struct CacheEntry {
     pub key: u64
     pub pages: u64
     pub data: Vec<u8>
+    /// Logical access tick for LRU eviction (higher = more recently used).
+    pub stamp: u64
 }
+
+/// Persistent version-validated page cache carried across statements and
+/// transactions. Bounded by `PAGE_CACHE_PAGES`, evicted by lowest access stamp.
+pub struct PageCache {
+    priv pages: Map<u64, CacheEntry>
+    priv clock: u64
+}
+
+pub fn PageCache.new() -> PageCache { PageCache { pages: Map.new(), clock: 0 } }
+pub fn PageCache.len(c: view PageCache) -> u64 { c.pages.len() }
 
 /// A write transaction: a snapshot, a private set of dirty pages, and the pages
 /// it read (kept for `.Serializable` validation). Consumed by
@@ -186,7 +199,7 @@ pub struct WriteTx {
     priv reads: Set<u64>
     priv snap_slot: u64
     priv snap_token: u64
-    priv cache: Map<u64, CacheEntry>
+    priv cache: PageCache
     priv cache_hits: u64
     priv cache_misses: u64
     /// Optional final page count requested via `WriteTx.set_page_count`
@@ -281,6 +294,9 @@ pub struct Engine {
     priv snap_hint: u64
     priv stat_merged_commits: u64
     priv stat_conflict_commits: u64
+    /// Page cache handed back from the most recently consumed transaction
+    /// (commit/conflict) so Db can keep it across statements.
+    priv last_tx_cache: Option<PageCache>
     /// Main shared-lock time spent inside the most recent checkpoint (ns),
     /// excluding the unlocked main-materialization phase.
     priv ckpt_lock_ns: u64
@@ -2017,6 +2033,7 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         snap_hint: SNAP_SLOTS,
         stat_merged_commits: 0,
         stat_conflict_commits: 0,
+        last_tx_cache: .None,
         ckpt_lock_ns: 0,
     }
     let setup: Result<(), Error> = try {
@@ -2216,6 +2233,7 @@ pub fn Engine.is_shared(e: view Engine) -> bool { e.shared }
 pub fn Engine.merged_commits(e: view Engine) -> u64 { e.stat_merged_commits }
 pub fn Engine.conflict_commits(e: view Engine) -> u64 { e.stat_conflict_commits }
 pub fn Engine.checkpoint_lock_ns(e: view Engine) -> u64 { e.ckpt_lock_ns }
+pub fn Engine.take_last_commit_cache(mut e: Engine) -> Option<PageCache> { std.mem.replace(mut e.last_tx_cache, .None) }
 
 /// Whether an IO failure left this handle poisoned (reopen to recover).
 pub fn Engine.is_poisoned(e: view Engine) -> bool { e.poisoned }
@@ -2294,7 +2312,7 @@ pub fn Engine.pages_visible(e: view Engine, snapshot: u64) -> u64 { pages_at(e, 
 
 /// A cached page only when its version key and page bound match `snapshot`.
 priv fn cached_snapshot_page(e: view Engine, tx: WriteTx, snapshot: u64, page: u64) -> Option<Vec<u8>> {
-    match tx.cache.get_cloned(page) {
+    match tx.cache.pages.get_cloned(page) {
         .Some(entry) => {
             let pages = pages_at(e, snapshot)
             if entry.key == Engine.page_version_key(e, snapshot, page) && entry.pages == pages && page < pages {
@@ -2339,7 +2357,7 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             reads: Set.new(),
             snap_slot: slot,
             snap_token: token,
-            cache: Map.new(),
+            cache: PageCache.new(),
             cache_hits: 0,
             cache_misses: 0,
             trim_pages: .None,
@@ -2368,7 +2386,7 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
         reads: Set.new(),
         snap_slot: 0,
         snap_token: 0,
-        cache: Map.new(),
+        cache: PageCache.new(),
         cache_hits: 0,
         cache_misses: 0,
         trim_pages: .None,
@@ -2387,15 +2405,15 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
 }
 
 /// Starts an optimistic write transaction carrying an existing validated page
-/// cache across auto-commit reads (avoids re-decoding repeatedly read pages).
-pub fn Engine.begin_write_cached(mut e: Engine, mode: Isolation, move cache: Map<u64, CacheEntry>) -> WriteTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
+/// cache across statements/transactions (avoids re-reading cached pages).
+pub fn Engine.begin_write_cached(mut e: Engine, mode: Isolation, move cache: PageCache) -> WriteTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let tx = Engine.begin_write(mut e, mode)?
     tx.cache = move cache
     tx
 }
 
 /// Discards a transaction and returns its still-valid page cache for reuse.
-pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> Map<u64, CacheEntry> needs { std.sys.Fs, ShmLockSys } {
+pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> PageCache needs { std.sys.Fs, ShmLockSys } {
     let WriteTx {
         snapshot: _, handle, mode: _, max_page: _, dirty: _, reads: _,
         snap_slot, snap_token, cache, cache_hits: _, cache_misses: _, trim_pages: _,
@@ -2523,26 +2541,56 @@ pub fn WriteTx.read(mut tx: WriteTx, e: view Engine, page: u64) -> Vec<u8> needs
         .Some(data) => return data,
         .None => {},
     }
-    match cached_snapshot_page(e, tx, tx.snapshot, page) {
-        .Some(data) => {
-            tx.cache_hits += 1
-            return data
+    match tx.cache.pages.get_view(page) {
+        .Some(ent) => {
+            let expected_pages = pages_at(e, tx.snapshot)
+            if ent.key == Engine.page_version_key(e, tx.snapshot, page) && ent.pages == expected_pages && page < expected_pages {
+                let data = ent.data.clone()
+                // Stamp-based LRU refresh only once the cache is full; under
+                // capacity insertion order does not affect eviction yet.
+                if tx.cache.pages.len() >= PAGE_CACHE_PAGES {
+                    tx.cache.clock += 1
+                    let stamp = tx.cache.clock
+                    match tx.cache.pages.index_of_opt(page) {
+                        .Some(idx) => tx.cache.pages.with_value_mut(idx, |mut ce: CacheEntry| -> () { ce.stamp = stamp }),
+                        .None => {},
+                    }
+                }
+                tx.cache_hits += 1
+                return data
+            }
         },
         .None => {},
     }
     tx.cache_misses += 1
     let data = Engine.read_page(e, tx.snapshot, page)?
-    if tx.cache.len() >= PAGE_CACHE_PAGES {
-        let keys = tx.cache.keys_view()
-        if keys.len() > 0 {
-            let oldest = keys[0]
-            let evicted = tx.cache.shift_remove(oldest)
-            let _ = evicted
-        }
-    }
     let key = Engine.page_version_key(e, tx.snapshot, page)
     let pages = pages_at(e, tx.snapshot)
-    tx.cache.insert(page, CacheEntry { key, pages, data: data.clone() })
+    tx.cache.clock += 1
+    let stamp = tx.cache.clock
+    // Drop any stale entry for this page before considering eviction.
+    let stale = tx.cache.pages.remove(page)
+    let _ = stale
+    if tx.cache.pages.len() >= PAGE_CACHE_PAGES {
+        let oldest_key: u64 = {
+            let vals = tx.cache.pages.values_view()
+            let ks = tx.cache.pages.keys_view()
+            let oi: u64 = 0
+            let os: u64 = vals[0].stamp
+            let i: u64 = 1
+            while i < vals.len() {
+                if vals[i].stamp < os {
+                    os = vals[i].stamp
+                    oi = i
+                }
+                i += 1
+            }
+            ks[oi]
+        }
+        let evicted = tx.cache.pages.remove(oldest_key)
+        let _ = evicted
+    }
+    tx.cache.pages.insert(page, CacheEntry { key, pages, data: data.clone(), stamp })
     data
 }
 
@@ -2752,6 +2800,8 @@ priv fn flush_pending_wal_sync(mut e: Engine) needs { std.sys.Fs, ShmLockSys } f
 
 priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64, force_wal_pages: bool) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
+    let cache_out = std.mem.replace(mut tx.cache, PageCache.new())
+    e.last_tx_cache = .Some(move cache_out)
     if resolved is .Conflict {
         return_shared_free_claims(e, tx.free_claimed, tx.free_claim_gen)
         e.stat_conflict_commits += 1
@@ -2867,6 +2917,8 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
 /// publishes the new versions. Caller holds the commit lock when shared.
 priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
+    let cache_out = std.mem.replace(mut tx.cache, PageCache.new())
+    e.last_tx_cache = .Some(move cache_out)
     if resolved is .Conflict {
         return_shared_free_claims(e, tx.free_claimed, tx.free_claim_gen)
         e.stat_conflict_commits += 1

@@ -53,9 +53,10 @@ pub struct Db {
     /// Catalog cache for the active SQL-session transaction (invalidated when
     /// the transaction dirties catalog/meta pages or ends).
     priv session_cache: Option<CatalogCache>
-    /// Version-validated page cache carried across auto-commit read
-    /// transactions only (never shared with writes or explicit sessions).
-    priv page_cache: Option<Map<u64, CacheEntry>>
+    /// Version-validated LRU page cache carried across statements and
+    /// transactions on this connection (auto-commit, explicit `SqlTx` and SQL
+    /// sessions). Entries are validated by page version key + logical page count.
+    priv page_cache: Option<PageCache>
     /// Shared-mode rowid reservation batches per table (see `RowidBatch`).
     /// Unused in non-shared mode, which keeps SQLite-style `max+1` ids.
     /// Mutated only by successful transaction commits: a conflicting or
@@ -165,7 +166,7 @@ priv fn tx_snapshot_restore(mut tx: WriteTx, s: SessionSavepoint) {
         tx.reads.insert(s.reads[j])
         j += 1
     }
-    tx.cache.clear()
+    // Snapshot-page cache entries stay version-validated across savepoint rollback.
 }
 
 pub struct SqlTx {
@@ -201,12 +202,22 @@ pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
 
 pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let wt = Engine.begin_write(mut db.engine, mode)?
+    let cache_opt: Option<PageCache> = move db.page_cache
+    db.page_cache = .None
+    match cache_opt {
+        .Some(c) => { wt.cache = move c },
+        .None => {},
+    }
     SqlTx { tx: wt, cat_cache: .None, batches_at_begin: db.rowid_batches.clone() }
 }
 
 pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let SqlTx { tx: wt, cat_cache: _, batches_at_begin } = tx
     let outcome = Engine.commit(mut db.engine, move wt)?
+    match Engine.take_last_commit_cache(mut db.engine) {
+        .Some(c) => { db.page_cache = .Some(c) },
+        .None => {},
+    }
     let conflicted = match outcome {
         .Committed { .. } => false,
         .Conflict => true,
@@ -217,7 +228,8 @@ pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys
 
 pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs, ShmLockSys } {
     let SqlTx { tx: wt, cat_cache: _, batches_at_begin } = tx
-    Engine.rollback(mut db.engine, move wt)
+    let cache_back = Engine.rollback_return_cache(mut db.engine, move wt)
+    db.page_cache = .Some(cache_back)
     db.rowid_batches = batches_at_begin
 }
 
@@ -1073,6 +1085,12 @@ priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLock
     db.savepoints = []
     db.savepoint_implicit = false
     let wt = Engine.begin_write(mut db.engine, .Snapshot)?
+    let cache_opt: Option<PageCache> = move db.page_cache
+    db.page_cache = .None
+    match cache_opt {
+        .Some(c) => { wt.cache = move c },
+        .None => {},
+    }
     db.session = .Some(wt)
     db.session_cache = .None
     .Changed { affected: 0 }
@@ -1088,6 +1106,10 @@ priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLoc
             let res: Result<CommitOutcome, Error> = try {
                 .Ok(Engine.commit(mut db.engine, move tx)?)
             } catch { err => .Err(err) }
+            match Engine.take_last_commit_cache(mut db.engine) {
+                .Some(c) => { db.page_cache = .Some(c) },
+                .None => {},
+            }
             db.savepoints = []
             db.savepoint_implicit = false
             match res {
@@ -1109,7 +1131,8 @@ priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmL
     match session {
         .None => fail Error.Sql { msg: "no transaction is active" },
         .Some(tx) => {
-            Engine.rollback(mut db.engine, move tx)
+            let cache_back = Engine.rollback_return_cache(mut db.engine, move tx)
+            db.page_cache = .Some(cache_back)
             db.rowid_batches = db.session_batches.clone()
             db.savepoints = []
             db.savepoint_implicit = false
@@ -1243,11 +1266,11 @@ priv fn exec_session_stmt(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecRes
 priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let saved_last = db.last_rowid
     if stmt_is_read(stmt) {
-        let cache_opt: Option<Map<u64, CacheEntry>> = move db.page_cache
+        let cache_opt: Option<PageCache> = move db.page_cache
         db.page_cache = .None
-        let cache: Map<u64, CacheEntry> = match cache_opt {
+        let cache: PageCache = match cache_opt {
             .Some(c) => c,
-            .None => Map.new(),
+            .None => PageCache.new(),
         }
         let tx = Engine.begin_write_cached(mut db.engine, .Snapshot, move cache)?
         let res: Result<ExecResult, Error> = run_auto_stmt(mut db, mut tx, stmt, params)
