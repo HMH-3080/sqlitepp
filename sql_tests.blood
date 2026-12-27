@@ -3729,3 +3729,67 @@ test "SQL JSON strict validation and JSON functions (F2 steps 7-8)" {
         assert q.len() == 1 && t_is_int(q[0][0], 1)
     }
 }
+
+test "SQL DECIMAL(p,s) exact storage, comparisons, indexes and aggregates (F2 steps 9-10)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f2-decimal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        t_changed(db.exec("CREATE TABLE money (id INTEGER PRIMARY KEY, amt DECIMAL(10,2) NOT NULL DEFAULT '1.25', q DECIMAL(5,0))")?)?
+        t_changed(db.exec("INSERT INTO money (id, amt, q) VALUES (1, '0.10', '100'), (2, '0.20', 7), (3, '-5.00', '-3'), (4, '12345678.90', 0)")?)?
+        t_changed(db.exec("INSERT INTO money (id, q) VALUES (5, 9)")?)?
+        // Exact formatting and numeric ordering (including negative and default).
+        let (_, r) = t_rows(db.exec("SELECT id, amt, q FROM money ORDER BY amt")?)?
+        assert r.len() == 5
+        assert t_is_int(r[0][0], 3) && t_is_text(r[0][1], "-5.00") && t_is_text(r[0][2], "-3")
+        assert t_is_int(r[1][0], 1) && t_is_text(r[1][1], "0.10")
+        assert t_is_int(r[2][0], 2) && t_is_text(r[2][1], "0.20")
+        assert t_is_int(r[3][0], 5) && t_is_text(r[3][1], "1.25")
+        assert t_is_int(r[4][0], 4) && t_is_text(r[4][1], "12345678.90")
+        // SUM/MIN/MAX keep exact column scale; 0.10 + 0.20 = 0.30.
+        let (_, a) = t_rows(db.exec("SELECT SUM(amt), MIN(amt), MAX(amt), SUM(q) FROM money")?)?
+        assert a.len() == 1
+        assert t_is_text(a[0][0], "12345675.45")
+        assert t_is_text(a[0][1], "-5.00")
+        assert t_is_text(a[0][2], "12345678.90")
+        assert t_is_text(a[0][3], "113")
+        // AVG on DECIMAL is explicitly rejected (use numeric columns instead).
+        assert t_sql_fails(mut db, "SELECT AVG(amt) FROM money")?
+        // Strict exact input checks: excess scale, precision overflow, REAL and bad text.
+        assert t_sql_fails(mut db, "INSERT INTO money (id, amt) VALUES (6, '1.234')")?
+        assert t_sql_fails(mut db, "INSERT INTO money (id, amt) VALUES (6, '123456789.00')")?
+        assert t_sql_fails(mut db, "INSERT INTO money (id, amt) VALUES (6, 0.25)")?
+        assert t_sql_fails(mut db, "INSERT INTO money (id, amt) VALUES (6, 'abc')")?
+        assert t_sql_fails(mut db, "INSERT INTO money (id, q) VALUES (6, '100000')")?
+        // Predicates and UPDATE coerce literals to the exact scaled value.
+        let (_, p) = t_rows(db.exec("SELECT id FROM money WHERE amt > '0.15' ORDER BY amt")?)?
+        assert p.len() == 3 && t_is_int(p[0][0], 2) && t_is_int(p[1][0], 5) && t_is_int(p[2][0], 4)
+        let (_, p2) = t_rows(db.exec("SELECT id FROM money WHERE amt = '0.20' OR amt = 1.25 ORDER BY id")?)?
+        assert p2.len() == 2 && t_is_int(p2[0][0], 2) && t_is_int(p2[1][0], 5)
+        let (_, h) = t_rows(db.exec("SELECT SUM(amt) FROM money HAVING SUM(amt) > '0.15'")?)?
+        assert h.len() == 1 && t_is_text(h[0][0], "12345675.45")
+        t_changed(db.exec("UPDATE money SET amt = '2.50' WHERE id = 1")?)?
+        let (_, u) = t_rows(db.exec("SELECT amt FROM money WHERE id = 1")?)?
+        assert u.len() == 1 && t_is_text(u[0][0], "2.50")
+        // Indexed DECIMAL equality/range and ORDER BY index plan.
+        t_changed(db.exec("CREATE INDEX money_amt ON money(amt)")?)?
+        let (_, exp) = t_rows(db.exec("EXPLAIN QUERY PLAN SELECT id FROM money WHERE amt >= '0.15' ORDER BY amt")?)?
+        assert exp.len() == 2 && Value.render(exp[0][3].clone()).contains("SEARCH money USING INDEX money_amt") && Value.render(exp[1][3].clone()).contains("USE INDEX money_amt FOR ORDER BY")
+        let (_, ix) = t_rows(db.exec("SELECT id FROM money WHERE amt >= '0.15' ORDER BY amt")?)?
+        assert ix.len() == 4 && t_is_int(ix[0][0], 2) && t_is_int(ix[1][0], 5) && t_is_int(ix[2][0], 1) && t_is_int(ix[3][0], 4)
+        let (_, eq) = t_rows(db.exec("SELECT id FROM money WHERE amt = '2.50'")?)?
+        assert eq.len() == 1 && t_is_int(eq[0][0], 1)
+        let schema = Db.dump_sql(mut db)?
+        assert schema.contains("DECIMAL(10,2)")
+        assert schema.contains("DECIMAL(5,0)")
+        Db.close(move db)
+        // Reopen preserves precision/scale flags and decimal enforcement.
+        let db2 = Db.open(path)?
+        defer Db.close(move db2)
+        assert t_sql_fails(mut db2, "INSERT INTO money (id, amt) VALUES (6, '1.234')")?
+        t_changed(db2.exec("INSERT INTO money (id, amt, q) VALUES (6, '0.05', 1)")?)?
+        let (_, r2) = t_rows(db2.exec("SELECT amt, q FROM money WHERE id = 6")?)?
+        assert r2.len() == 1 && t_is_text(r2[0][0], "0.05") && t_is_text(r2[0][1], "1")
+    }
+}

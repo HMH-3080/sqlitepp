@@ -17,6 +17,8 @@ pub enum CmpOp {
 pub struct ColSpec {
     pub name: str
     pub kind: ColKind
+    pub scale: u8 = 0
+    pub precision: u8 = 0
     pub primary: bool
     pub not_null: bool
     pub unique: bool
@@ -195,7 +197,7 @@ pub enum Stmt {
     DropView { name: str, if_exists: bool }
     AlterRename { table: str, new_name: str }
     AlterRenameColumn { table: str, old_name: str, new_name: str }
-    AlterAddColumn { table: str, col: str, kind: ColKind }
+    AlterAddColumn { table: str, col: str, kind: ColKind, scale: u8, precision: u8 }
     Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, on_conflict: Option<OnConflict> }
     Update { table: str, sets: Vec<Assignment>, cond: Where }
     Delete { table: str, cond: Where }
@@ -1078,7 +1080,7 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
         .DropView { name, if_exists } => Stmt.DropView { name, if_exists },
         .AlterRename { table, new_name } => Stmt.AlterRename { table, new_name },
         .AlterRenameColumn { table, old_name, new_name } => Stmt.AlterRenameColumn { table, old_name, new_name },
-        .AlterAddColumn { table, col, kind } => Stmt.AlterAddColumn { table, col, kind },
+        .AlterAddColumn { table, col, kind, scale, precision } => Stmt.AlterAddColumn { table, col, kind, scale, precision },
         .Insert { table, cols, rows, on_conflict } => {
             let new_rows: Vec<Vec<Option<Value>>> = []
             for row in rows {
@@ -1428,9 +1430,9 @@ priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
     fail Error.Sql { msg: "unsupported statement" }
 }
 
-priv fn parse_col_kind(mut p: Parser) -> ColKind fails { Error } {
+priv fn parse_col_type(mut p: Parser) -> (ColKind, u8, u8) fails { Error } {
     let tname = take_name(mut p)?
-    if ci_eq(tname, "INTEGER") || ci_eq(tname, "INT") {
+    let kind: ColKind = if ci_eq(tname, "INTEGER") || ci_eq(tname, "INT") {
         .Int
     } else if ci_eq(tname, "TEXT") {
         .Text
@@ -1450,9 +1452,49 @@ priv fn parse_col_kind(mut p: Parser) -> ColKind fails { Error } {
         .Timestamp
     } else if ci_eq(tname, "JSON") {
         .Json
+    } else if ci_eq(tname, "DECIMAL") || ci_eq(tname, "NUMERIC") {
+        .Decimal
     } else {
         fail Error.Sql { msg: "unsupported column type: $tname" }
     }
+    let scale: u8 = 0
+    let precision: u8 = 0
+    if kind is .Decimal {
+        if tok_is_sym(p, "(") {
+            p.pos += 1
+            if p.toks[p.pos].kind is .Number && !p.toks[p.pos].is_real {
+                let pv = p.toks[p.pos].num
+                p.pos += 1
+                if pv < 1 || pv > 19 { fail Error.Sql { msg: "DECIMAL precision must be 1..19" } }
+                precision = pv.to_u8()
+            } else {
+                fail Error.Sql { msg: "DECIMAL precision expects an integer" }
+            }
+            if tok_is_sym(p, ",") {
+                p.pos += 1
+                if p.toks[p.pos].kind is .Number && !p.toks[p.pos].is_real {
+                    let sv = p.toks[p.pos].num
+                    p.pos += 1
+                    if sv < 0 || sv > 19 || sv > precision.to_i64() {
+                        fail Error.Sql { msg: "DECIMAL scale must be 0..p" }
+                    }
+                    scale = sv.to_u8()
+                } else {
+                    fail Error.Sql { msg: "DECIMAL scale expects an integer" }
+                }
+            }
+            expect_sym(mut p, ")")?
+        } else {
+            precision = 19
+            scale = 0
+        }
+    }
+    (kind, scale, precision)
+}
+
+priv fn parse_col_kind(mut p: Parser) -> ColKind fails { Error } {
+    let (kind, _scale, _precision) = parse_col_type(mut p)?
+    kind
 }
 
 priv fn parse_if_not_exists(mut p: Parser) -> bool fails { Error } {
@@ -1590,7 +1632,7 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
             table_fks.push(parse_table_fk(mut p)?)
         } else {
             let cname = take_name(mut p)?
-            let kind = parse_col_kind(mut p)?
+            let (kind, col_scale, col_precision) = parse_col_type(mut p)?
             let primary = false
             let not_null = false
             let unique = false
@@ -1653,7 +1695,7 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
                 }
             }
             cols.push(ColSpec {
-                name: cname, kind, primary, not_null, unique,
+                name: cname, kind, scale: col_scale, precision: col_precision, primary, not_null, unique,
                 default_value, default_dynamic, autoinc, checks, ref_table, ref_col,
             })
         }
@@ -1711,8 +1753,8 @@ priv fn parse_alter(mut p: Parser) -> Stmt fails { Error } {
         p.pos += 1
         if tok_is_word(p, "COLUMN") { p.pos += 1 }
         let col = take_name(mut p)?
-        let kind = parse_col_kind(mut p)?
-        return Stmt.AlterAddColumn { table, col, kind }
+        let (kind, scale, precision) = parse_col_type(mut p)?
+        return Stmt.AlterAddColumn { table, col, kind, scale, precision }
     }
     fail Error.Sql { msg: "unsupported ALTER TABLE action" }
 }

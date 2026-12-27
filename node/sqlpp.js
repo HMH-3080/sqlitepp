@@ -116,7 +116,8 @@ class Statement {
       } else {
         rc = api.bindReal(this._handle, idx, value);
       }
-    } else if (typeof value === 'string') rc = api.bindText(this._handle, idx, value);
+    } else if (value instanceof Date) rc = api.bindText(this._handle, idx, value.toISOString());
+    else if (typeof value === 'string') rc = api.bindText(this._handle, idx, value);
     else if (value instanceof Uint8Array || Buffer.isBuffer(value)) {
       const buf = Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
       rc = api.bindBlob(this._handle, idx, buf);

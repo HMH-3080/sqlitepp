@@ -32,11 +32,12 @@ pub enum ColKind {
     Time
     Timestamp
     Json
+    Decimal
 }
 
 /// Whether a column kind stores integers (BOOLEAN is a strict INT 0/1).
 pub fn col_kind_is_int(kind: ColKind) -> bool {
-    kind is .Int || kind is .Bool
+    kind is .Int || kind is .Bool || kind is .Decimal
 }
 
 /// Whether a column kind stores canonical text (TEXT and temporal strict types).
@@ -179,6 +180,8 @@ pub struct Column {
     pub default_value: Option<Value> = .None
     /// DECIMAL scale (digits after decimal point), packed in catalog flags.
     pub scale: u8 = 0
+    /// DECIMAL precision (1..19), stored as an extra byte when kind=Decimal.
+    pub precision: u8 = 0
     /// Dynamic default kind (0 literal/none, 1 uuidv4(), 2 uuidv7(),
     /// 3 CURRENT_TIMESTAMP); catalog tags 6/7/8.
     pub default_dynamic: u8 = 0
@@ -447,6 +450,7 @@ priv fn kind_byte(kind: ColKind) -> u8 {
         .Time => 8,
         .Timestamp => 9,
         .Json => 10,
+        .Decimal => 11,
     }
 }
 
@@ -468,8 +472,10 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
             out.push_u16_le(c.name.len().to_u16())
             out.push_str(c.name)
             out.push_byte(kind_byte(c.kind))
-            let flags: u8 = (if c.not_null { 1 } else { 0 }) | (if c.unique { 2 } else { 0 })
-            out.push_byte(flags)
+            let mut_flags: u8 = (if c.not_null { 1 } else { 0 }) | (if c.unique { 2 } else { 0 })
+            if c.kind is .Decimal { mut_flags = mut_flags | (c.scale << 2) }
+            out.push_byte(mut_flags)
+            if c.kind is .Decimal { out.push_byte(c.precision) }
             if c.default_dynamic != 0 {
                 out.push_byte(5 + c.default_dynamic)
             } else {
@@ -635,12 +641,21 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
                 .Timestamp
             } else if kb == 10 {
                 .Json
+            } else if kb == 11 {
+                .Decimal
             } else {
                 fail Error.Corrupt
             }
             if pos >= page.len() { fail Error.Corrupt }
             let flags = page.byte(pos)
             pos += 1
+            let col_scale: u8 = if kind is .Decimal { (flags >> 2) & 0x1f } else { 0 }
+            let col_precision: u8 = 0
+            if kind is .Decimal {
+                if pos >= page.len() { fail Error.Corrupt }
+                col_precision = page.byte(pos)
+                pos += 1
+            }
             let default_value: Option<Value> = .None
             let default_dynamic: u8 = 0
             if pos >= page.len() { fail Error.Corrupt }
@@ -682,6 +697,8 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
                 not_null: (flags & 1) != 0,
                 unique: (flags & 2) != 0,
                 default_value,
+                scale: col_scale,
+                precision: col_precision,
                 default_dynamic,
             })
             ci += 1

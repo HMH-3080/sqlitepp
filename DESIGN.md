@@ -738,6 +738,31 @@ math (`format_unix_ms`), other DEFAULT expressions are rejected, and
 schema/dump/restore render them back. Tests: 139 Blood (+1 covering strict
 BOOLEAN rejection, UUID round-trip/equality/rejection, uuidv4/v7 format
 and v7 monotonic ordering, per-row dynamic defaults and reopen round-trip);
-drivers 22 Python + 9 Node + 10 Go; differential 77 x 4 seeds. Remaining
-F2 steps 5-12 (date/time types + functions, JSON, DECIMAL, driver
-converters, docs closure) follow after review of this phase as planned.
+drivers 22 Python + 9 Node + 10 Go; differential 77 x 4 seeds.
+
+F2 steps 5-12 completed on the same branch: `DATE`/`TIME`/`TIMESTAMP` kinds
+(catalog bytes 7/8/9) store fixed-width UTC text validated by strict
+calendar/clock parsers in `temporal.blood` (`YYYY-MM-DD`, `HH:MM:SS.mmm`,
+`YYYY-MM-DDTHH:MM:SS.mmmZ`); timestamp inputs with `Z`/`±HH:MM` normalize
+to UTC; lexical order equals chronological and predicate literals are
+normalized before comparison/index use. SQL functions `date`, `time`,
+`datetime`, `julianday`, `unixepoch`, `strftime` accept ISO text, `now`,
+numeric Julian days (or `unixepoch` modifier) and basic modifiers
+(`±N days/hours/minutes/seconds`, `start of day/month/year`, no-op
+`utc`/`localtime`); fixtures match SQLite reference results. `JSON` (kind
+10) is stored as TEXT after strict RFC 8259 validation (`json_impl.blood`,
+including unicode escapes/surrogate pairs and trailing-data rejection), with
+`json_valid`, `json_extract`, `json_type`, `json_array_length` and the
+`$`/`.key`/`."quoted"`/`[N]` path subset. Exact `DECIMAL(p,s)` (kind 11)
+is stored as i64 scaled by 10^s (scale in catalog flag bits 2..6,
+precision in an extra decimal catalog byte); DDL validates p 1..19 and
+s <= p; coercion accepts exact text/int, rejects excess fractional digits,
+precision/i64 overflow and REAL input; SELECT projects canonical decimal
+text; predicates/index bounds normalize literals to the scaled integer;
+SUM/MIN/MAX preserve scale exactly while AVG on DECIMAL is rejected;
+ordered DECIMAL indexes and ORDER BY index scans work. Driver adapters:
+Python binds `uuid.UUID`, `decimal.Decimal`, `datetime`/`date`/`time`;
+Node binds `Date` as ISO UTC; Go binds/scans `time.Time`; C ABI keeps the
+five base types and passes new types as documented canonical text. Tests:
+142 Blood (F2 temporal/JSON/DECIMAL suites), 23 Python + 10 Node + 11 Go
+driver tests, differential 77 x 4 seeds, soak and perf gate green.

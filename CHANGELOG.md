@@ -61,6 +61,17 @@ releases.
   refuses pages that had a committed FREE version. Queue conflicts at 16
   writers drop ~0.9 → ~0.12/tx with throughput ~6.5–7k → ~10–11k tx/s
   (`--bench-mw2 queue` ~13.3k → ~21k tx/s).
+- Strict types phase 2 (F2 steps 5-12): `DATE`/`TIME`/`TIMESTAMP` strict
+  fixed-width UTC text types with calendar validation and offset-to-UTC
+  normalization; `date/time/datetime/julianday/unixepoch/strftime` SQL
+  functions with SQLite-reference fixtures and basic modifiers; `JSON`
+  column type with strict RFC 8259 validation plus
+  `json_valid/json_extract/json_type/json_array_length` and JSONPath subset;
+  exact `DECIMAL(p,s)` scaled-integer storage (scale packed in catalog
+  flags, precision byte) with strict exact input, overflow/scale errors,
+  decimal text projection, comparisons, ordered indexes and exact
+  SUM/MIN/MAX; driver adapters for Python `uuid.UUID`/`Decimal`/
+  `datetime`, Node `Date`, and Go `time.Time` bind/scan.
 - Rowid API (Pass 4 E2): per-connection `Db.last_insert_rowid()`, C ABI
   `sqlpp_last_insert_rowid`, SQL scalar function `last_insert_rowid()`, and
   the hidden virtual `rowid` column (with `oid`/`_rowid_` aliases and

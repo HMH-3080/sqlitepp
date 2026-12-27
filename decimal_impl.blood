@@ -1,0 +1,120 @@
+/// Exact fixed-point DECIMAL(p,s) helpers. Values are stored as i64 scaled
+/// by 10^s; precision p (<=19) and scale s are validated at DDL time, scale
+/// is packed in catalog flags and precision in the extra decimal catalog byte.
+namespace sqlpp
+
+pub fn decimal_pow10(scale: u8) -> Option<u64> {
+    if scale > 18 { return .None }
+    let v: u64 = 1
+    let i: u8 = 0
+    while i < scale {
+        if v > 1_000_000_000_000_000_000u64 / 10u64 { return .None }
+        v = v * 10u64
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn decimal_mul10_limited(acc: u64, limit: u64) -> Option<u64> {
+    if acc > limit / 10u64 { return .None }
+    let v = acc * 10u64
+    if v > limit { return .None }
+    .Some(v)
+}
+
+/// Parses an exact decimal/integer text into an i64 scaled by `scale`,
+/// rejecting excess fractional digits, precision overflow and i64 overflow.
+pub fn decimal_parse_scaled(text_in: str, scale: u8, precision: u8) -> Option<i64> {
+    let s = std.text.trim(text_in)
+    if s.len() == 0 { return .None }
+    let negative = false
+    let mut_i: u64 = 0
+    if s.byte(0) == '-' {
+        negative = true
+        mut_i = 1
+    } else if s.byte(0) == '+' {
+        mut_i = 1
+    }
+    if mut_i >= s.len() { return .None }
+    let dot_pos: Option<u64> = .None
+    let mut_j: u64 = mut_i
+    while mut_j < s.len() {
+        let c = s.byte(mut_j)
+        if c == '.' {
+            if dot_pos.is_some() { return .None }
+            dot_pos = .Some(mut_j)
+        } else if c < '0' || c > '9' {
+            return .None
+        }
+        mut_j += 1
+    }
+    let int_start = mut_i
+    let int_end: u64 = match dot_pos { .Some(p) => p, .None => s.len() }
+    if int_end == int_start {
+        if dot_pos.is_none() { return .None }
+    }
+    let frac_start: u64 = match dot_pos { .Some(p) => p + 1, .None => s.len() }
+    if frac_start > s.len() { return .None }
+    let frac_len = s.len() - frac_start
+    if frac_len > scale.to_u64() { return .None }
+    // Combine digits (integer part + fraction padded to scale), checking
+    // overflow against both DECIMAL(p,s) precision and signed i64 range.
+    let limit_mag: u64 = if precision < 19 {
+        let p10 = match decimal_pow10(precision) { .Some(v) => v, .None => return .None }
+        p10 - 1u64
+    } else if negative {
+        9223372036854775808u64
+    } else {
+        9223372036854775807u64
+    }
+    let acc: u64 = 0
+    let mut_i2 = int_start
+    while mut_i2 < int_end {
+        let d = (s.byte(mut_i2) - '0').to_u64()
+        let base = match decimal_mul10_limited(acc, limit_mag) { .Some(v) => v, .None => return .None }
+        if base > limit_mag - d { return .None }
+        acc = base + d
+        mut_i2 += 1
+    }
+    let mut_f: u64 = 0
+    while mut_f < scale.to_u64() {
+        let d: u64 = if mut_f < frac_len { (s.byte(frac_start + mut_f) - '0').to_u64() } else { 0u64 }
+        let base = match decimal_mul10_limited(acc, limit_mag) { .Some(v) => v, .None => return .None }
+        if base > limit_mag - d { return .None }
+        acc = base + d
+        mut_f += 1
+    }
+    if negative {
+        if acc == 9223372036854775808u64 { .Some(std.i64.MIN) } else if acc == 0 { .Some(0i64) } else { .Some(0u64.wrapping_sub(acc).to_i64()) }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+/// Formats a scaled integer as exact decimal text with `scale` fraction digits.
+pub fn decimal_format_scaled(v: i64, scale: u8) -> str {
+    let negative = v < 0
+    let mag: u64 = if negative { 0u64.wrapping_sub(v.to_u64()) } else { v.to_u64() }
+    let digits: str = ""
+    std.text.push_u64(mut digits, mag)
+    let out: str = ""
+    if negative { out.push("-") }
+    if scale == 0 {
+        out.push(digits)
+        return out
+    }
+    let sc = scale.to_u64()
+    if digits.len() <= sc {
+        out.push("0.")
+        let pad = sc - digits.len()
+        let i: u64 = 0
+        while i < pad { out.push("0"); i += 1 }
+        out.push(digits)
+    } else {
+        let split = digits.len() - sc
+        out.push(digits[0..split].clone())
+        out.push(".")
+        out.push(digits[split..digits.len()].clone())
+    }
+    out
+}

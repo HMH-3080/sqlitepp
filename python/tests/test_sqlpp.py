@@ -1,3 +1,5 @@
+import datetime
+import decimal
 import os
 import shutil
 import tempfile
@@ -343,6 +345,30 @@ class SqlppDBAPITest(unittest.TestCase):
             )
             cur = conn.execute("UPDATE r SET b = 9 WHERE rowid = 1")
             self.assertEqual(cur.lastrowid, 2)
+
+
+    def test_strict_type_adapters(self):
+        import uuid
+        with sqlpp.connect(self.db, shared=True) as conn:
+            conn.execute(
+                "CREATE TABLE ta (id INTEGER PRIMARY KEY, flag BOOLEAN, u UUID, d DATE, "
+                "t TIME, ts TIMESTAMP, j JSON, m DECIMAL(10,2))"
+            )
+            uid = uuid.UUID("550E8400-E29B-41D4-A716-446655440000")
+            dt = datetime.datetime(2024, 1, 1, 12, 0, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+            cur = conn.execute(
+                "INSERT INTO ta (flag, u, d, t, ts, j, m) VALUES (?,?,?,?,?,?,?)",
+                (True, uid, datetime.date(2024, 2, 29), datetime.time(12, 34, 56, 700000),
+                 dt, '{"a":1}', decimal.Decimal("0.30")),
+            )
+            self.assertEqual(cur.lastrowid, 1)
+            row = conn.execute("SELECT flag, u, d, t, ts, j, m FROM ta").fetchone()
+            self.assertEqual(row, (1, "550e8400-e29b-41d4-a716-446655440000", "2024-02-29",
+                                    "12:34:56.700", "2024-01-01T10:00:00.000Z", '{"a":1}', "0.30"))
+            with self.assertRaises(sqlpp.DatabaseError):
+                conn.execute("INSERT INTO ta (m) VALUES (?)", (decimal.Decimal("1.234"),))
+            with self.assertRaises(sqlpp.DatabaseError):
+                conn.execute("INSERT INTO ta (j) VALUES (?)", ('{"bad":}',))
 
 
 if __name__ == "__main__":

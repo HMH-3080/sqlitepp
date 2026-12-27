@@ -390,6 +390,13 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
                     .Time => out.push("TIME"),
                     .Timestamp => out.push("TIMESTAMP"),
                     .Json => out.push("JSON"),
+                    .Decimal => {
+                        out.push("DECIMAL(")
+                        std.text.push_u64(mut out, cols[j].precision.to_u64())
+                        out.push(",")
+                        std.text.push_u64(mut out, cols[j].scale.to_u64())
+                        out.push(")")
+                    },
                 }
                 if catalog.tables[i].pk_col == j { out.push(" PRIMARY KEY") }
                 if cols[j].not_null { out.push(" NOT NULL") }
@@ -1449,10 +1456,15 @@ priv fn column_index(cols: Vec<Column>, name: str) -> u64 fails { Error } {
     fail Error.Sql { msg: "no such column: $name" }
 }
 
-priv fn coerce_value(v: Value, kind: ColKind, col_name: str) -> Value fails { Error } {
+priv fn coerce_value(v: Value, kind: ColKind, scale: u8, precision: u8, col_name: str) -> Value fails { Error } {
     match v {
         .Null => Value.Null,
-        .Int(n) => if kind is .Int {
+        .Int(n) => if kind is .Decimal {
+            match decimal_parse_scaled(Value.render(Value.Int(n)), scale, precision) {
+                .Some(sc) => Value.Int(sc),
+                .None => fail Error.Sql { msg: "invalid or overflowing DECIMAL for column $col_name" },
+            }
+        } else if kind is .Int {
             Value.Int(n)
         } else if kind is .Bool {
             if n != 0 && n != 1 { fail Error.Sql { msg: "BOOLEAN column $col_name expects 0 or 1" } }
@@ -1487,10 +1499,21 @@ priv fn coerce_value(v: Value, kind: ColKind, col_name: str) -> Value fails { Er
         } else if kind is .Json {
             if !json_validate(t) { fail Error.Sql { msg: "invalid JSON for column $col_name" } }
             Value.Text(t.clone())
+        } else if kind is .Decimal {
+            match decimal_parse_scaled(t, scale, precision) {
+                .Some(sc) => Value.Int(sc),
+                .None => fail Error.Sql { msg: "invalid, excess-scale or overflowing DECIMAL for column $col_name" },
+            }
         } else {
             fail Error.Sql { msg: "type mismatch for column $col_name" }
         },
-        .Real(x) => if kind is .Real { Value.Real(x) } else { fail Error.Sql { msg: "type mismatch for column $col_name" } },
+        .Real(x) => if kind is .Real {
+            Value.Real(x)
+        } else if kind is .Decimal {
+            fail Error.Sql { msg: "DECIMAL column $col_name does not accept REAL; pass exact text/int" }
+        } else {
+            fail Error.Sql { msg: "type mismatch for column $col_name" }
+        },
         .Blob(b) => if kind is .Blob {
             Value.Blob(b.clone())
         } else if kind is .Uuid {
@@ -1647,6 +1670,19 @@ priv fn eval_datetime_func(name: str, vals: Vec<Value>) -> Value needs { ShmLock
     Value.Null
 }
 
+/// Canonical text projection for DECIMAL-typed column values (stored as i64
+/// scaled by 10^scale).
+priv fn decimal_project(move v: Value, kind: ColKind, scale: u8) -> Value {
+    if kind is .Decimal {
+        match move v {
+            .Int(n) => Value.Text(decimal_format_scaled(n, scale)),
+            other => other,
+        }
+    } else {
+        v
+    }
+}
+
 /// Canonical text projection for UUID-typed column values (stored as 16-byte
 /// big-endian BLOB).
 priv fn uuid_project(move v: Value) -> Value {
@@ -1771,7 +1807,7 @@ priv fn exec_stmt_with_catalog(mut e: Engine, mut tx: WriteTx, stmt: Stmt, catal
         .DropView { name, if_exists } => exec_drop_view(e, mut tx, name, if_exists, catalog)?,
         .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
         .AlterRenameColumn { table, old_name, new_name } => exec_alter_rename_column(e, mut tx, table, old_name, new_name, catalog)?,
-        .AlterAddColumn { table, col, kind } => exec_alter_add_column(e, mut tx, table, col, kind, catalog)?,
+        .AlterAddColumn { table, col, kind, scale, precision } => exec_alter_add_column(e, mut tx, table, col, kind, scale, precision, catalog)?,
         .Insert { table, cols, rows, on_conflict } => exec_insert(mut e, mut tx, table, cols, rows, on_conflict, mut catalog.clone(), params, mut batches, mut last_rowid)?,
         .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog.clone(), params, last_rowid)?,
         .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog.clone(), params, last_rowid)?,
@@ -2079,7 +2115,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             .None
         } else {
             match c.default_value.clone() {
-                .Some(v) => .Some(coerce_value(v, c.kind, c.name)?),
+                .Some(v) => .Some(coerce_value(v, c.kind, c.scale, c.precision, c.name)?),
                 .None => .None,
             }
         }
@@ -2089,6 +2125,8 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             not_null: c.not_null,
             unique: c.unique,
             default_value: dv,
+            scale: c.scale,
+            precision: c.precision,
             default_dynamic: c.default_dynamic,
         })
         for chk in c.checks { all_checks.push(chk.clone()) }
@@ -2368,7 +2406,7 @@ priv fn index_collect_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: V
     let ids: Vec<u64> = []
     let ci = ci_list[depth]
     let kind = cols[ci].kind
-    let narrowed = !(kind is .Real) && !(kind is .Blob)
+    let narrowed = col_kind_is_int(kind) || col_kind_is_text(kind)
     let rk = if narrowed {
         if col_kind_is_int(kind) { key_range(ci, preds, pred_idx) } else { text_key_range(ci, preds, pred_idx) }
     } else {
@@ -2795,7 +2833,7 @@ priv fn exec_alter_rename_column(e: view Engine, mut tx: WriteTx, table: str, ol
     .Changed { affected: 0 }
 }
 
-priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: str, kind: ColKind, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: str, kind: ColKind, scale: u8, precision: u8, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let old_cols = catalog.tables[ti].cols.len()
     let ci: u64 = 0
@@ -2831,7 +2869,7 @@ priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: 
     let fresh = load_catalog(e, mut tx)?
     let ti2 = table_index(fresh.tables, table)?
     fresh.tables[ti2].root = cur_root
-    fresh.tables[ti2].cols.push(Column { name: col.clone(), kind, not_null: false, unique: false })
+    fresh.tables[ti2].cols.push(Column { name: col.clone(), kind, not_null: false, unique: false, scale, precision })
     write_catalog(mut tx, fresh)?
     .Changed { affected: 0 }
 }
@@ -3002,7 +3040,7 @@ priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, r
         let k: u64 = 0
         while k < cols.len() {
             let v: Value = match raw_values[k] {
-                .Some(val) => coerce_value(resolve_value(val, params)?, cols[k].kind, cols[k].name.clone())?,
+                .Some(val) => coerce_value(resolve_value(val, params)?, cols[k].kind, cols[k].scale, cols[k].precision, cols[k].name.clone())?,
                 .None => column_default_value(cols[k]),
             }
             row.push(v)
@@ -3020,7 +3058,7 @@ priv fn build_upsert_row(cols: Vec<Column>, has_cols: bool, pos_map: Vec<u64>, r
         while j < raw_values.len() {
             let pos = pos_map[j]
             let v: Value = match raw_values[j] {
-                .Some(val) => coerce_value(resolve_value(val, params)?, cols[pos].kind, cols[pos].name.clone())?,
+                .Some(val) => coerce_value(resolve_value(val, params)?, cols[pos].kind, cols[pos].scale, cols[pos].precision, cols[pos].name.clone())?,
                 .None => column_default_value(cols[pos]),
             }
             row[pos] = v
@@ -3368,7 +3406,7 @@ priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog,
                                 let ci = column_index(cols, a.col)?
                                 let ex_subs = prepare_scalar_subs(e, mut tx, catalog, a.expr, ups_scope, combined, params)?
                                 let raw_val = eval_scalar_plain(ups_scope, a.expr, combined, ex_subs, params)?
-                                nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].name.clone())?
+                                nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].scale, cols[ci].precision, cols[ci].name.clone())?
                                 si += 1
                             }
                             let _ = apply_upsert_update_row(e, mut tx, mut catalog, ti, existing.key, existing.row, nr, cols, table_name)?
@@ -3434,7 +3472,7 @@ priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: 
             let k: u64 = 0
             while k < cols.len() {
                 let v: Value = match raw_values[k] {
-                    .Some(val) => coerce_value(resolve_value(val, params)?, cols[k].kind, cols[k].name.clone())?,
+                    .Some(val) => coerce_value(resolve_value(val, params)?, cols[k].kind, cols[k].scale, cols[k].precision, cols[k].name.clone())?,
                     .None => column_default_value(cols[k]),
                 }
                 row.push(v)
@@ -3452,7 +3490,7 @@ priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: 
             while j < raw_values.len() {
                 let pos = pos_map[j]
                 let v: Value = match raw_values[j] {
-                    .Some(val) => coerce_value(resolve_value(val, params)?, cols[pos].kind, cols[pos].name.clone())?,
+                    .Some(val) => coerce_value(resolve_value(val, params)?, cols[pos].kind, cols[pos].scale, cols[pos].precision, cols[pos].name.clone())?,
                     .None => column_default_value(cols[pos]),
                 }
                 row[pos] = v
@@ -3752,14 +3790,34 @@ priv struct ResolvedCols {
     right: u64
     kind: ColKind = .Int
     scale: u8 = 0
+    precision: u8 = 19
 }
 
 /// Coerces a literal used in a predicate against a typed column into the
 /// column's canonical storage representation (temporal text, UUID blob).
-priv fn normalize_literal(v: Value, kind: ColKind, scale: u8) -> Value fails { Error } {
-    let _ = scale
+priv fn normalize_literal(v: Value, kind: ColKind, scale: u8, precision: u8) -> Value fails { Error } {
     match v {
         .Null => Value.Null,
+        .Int(n) => {
+            if kind is .Decimal {
+                match decimal_parse_scaled(Value.render(Value.Int(n)), scale, precision) {
+                    .Some(sc) => Value.Int(sc),
+                    .None => fail Error.Sql { msg: "invalid DECIMAL literal" },
+                }
+            } else {
+                Value.Int(n)
+            }
+        },
+        .Real(x) => {
+            if kind is .Decimal {
+                match decimal_parse_scaled(Value.render(Value.Real(x)), scale, precision) {
+                    .Some(sc) => Value.Int(sc),
+                    .None => fail Error.Sql { msg: "invalid DECIMAL literal" },
+                }
+            } else {
+                Value.Real(x)
+            }
+        },
         .Text(t) => match kind {
             .Date => match tv_canonical_date(t) {
                 .Some(s) => Value.Text(s),
@@ -3777,28 +3835,57 @@ priv fn normalize_literal(v: Value, kind: ColKind, scale: u8) -> Value fails { E
                 .Some(b) => Value.Blob(b),
                 .None => fail Error.Sql { msg: "invalid UUID literal" },
             },
+            .Decimal => match decimal_parse_scaled(t, scale, precision) {
+                .Some(sc) => Value.Int(sc),
+                .None => fail Error.Sql { msg: "invalid, excess-scale or overflowing DECIMAL literal" },
+            },
+            .Json => Value.Text(t.clone()),
             _ => Value.Text(t.clone()),
+        },
+        .Blob(b) => {
+            if kind is .Uuid {
+                if b.len() != 16 { fail Error.Sql { msg: "invalid UUID literal length" } }
+            }
+            Value.Blob(b.clone())
         },
         other => other.clone(),
     }
 }
 
-priv fn normalize_values(values: Vec<Value>, params: Vec<Value>, kind: ColKind, scale: u8) -> Vec<Value> fails { Error } {
+priv fn normalize_values(values: Vec<Value>, params: Vec<Value>, kind: ColKind, scale: u8, precision: u8) -> Vec<Value> fails { Error } {
     let out: Vec<Value> = []
     for raw in values {
-        out.push(normalize_literal(resolve_value(raw, params)?, kind, scale)?)
+        out.push(normalize_literal(resolve_value(raw, params)?, kind, scale, precision)?)
     }
     out
 }
 
 priv fn resolve_col_ref(cols: Vec<Column>, name: str, right: u64) -> ResolvedCols fails { Error } {
     let ci = column_index(cols, name)?
-    ResolvedCols { left: ci, right, kind: cols[ci].kind, scale: cols[ci].scale }
+    ResolvedCols { left: ci, right, kind: cols[ci].kind, scale: cols[ci].scale, precision: cols[ci].precision }
 }
 
 priv fn resolve_scope_col_ref(scope: ColumnScope, name: str, right: u64) -> ResolvedCols fails { Error } {
     let ci = scope_col_index(scope, name)?
-    ResolvedCols { left: ci, right, kind: scope.cols[ci].kind, scale: scope.cols[ci].scale }
+    ResolvedCols { left: ci, right, kind: scope.cols[ci].kind, scale: scope.cols[ci].scale, precision: scope.cols[ci].precision }
+}
+
+/// Planner/index predicate normalization: turns DATE/UUID/DECIMAL literals
+/// into canonical stored representations using the base table's column metadata.
+priv fn normalize_planner_preds(cols: Vec<Column>, preds: Vec<Pred>, pred_idx: Vec<u64>) -> Vec<Pred> fails { Error } {
+    let out: Vec<Pred> = []
+    let i: u64 = 0
+    while i < preds.len() {
+        let ci = if i < pred_idx.len() { pred_idx[i] } else { NO_PK }
+        if ci < cols.len() {
+            let col = cols[ci]
+            out.push(Pred { col: preds[i].col.clone(), op: preds[i].op, value: normalize_literal(preds[i].value.clone(), col.kind, col.scale, 19)? })
+        } else {
+            out.push(preds[i].clone())
+        }
+        i += 1
+    }
+    out
 }
 
 priv enum SubEval {
@@ -3851,7 +3938,7 @@ priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Ve
         .Or { left, right } => tri_or(eval_where(scope, row, cond, col_map, subs, left, params)?, eval_where(scope, row, cond, col_map, subs, right, params)?),
         .Not { child } => tri_not(eval_where(scope, row, cond, col_map, subs, child, params)?),
         .Pred { col: _, op, value } => {
-            let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale)?
+            let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale, col_map[id].precision)?
             pred_tri(row[col_map[id].left], op, lit)
         },
         .ColCmp { left: _, op, right: _ } => pred_tri(row[col_map[id].left], op, row[col_map[id].right]),
@@ -3864,11 +3951,11 @@ priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Ve
                 if is { .T } else { .F }
             }
         },
-        .In { col: _, values, not } => eval_in(row[col_map[id].left], normalize_values(values, params, col_map[id].kind, col_map[id].scale)?, not),
+        .In { col: _, values, not } => eval_in(row[col_map[id].left], normalize_values(values, params, col_map[id].kind, col_map[id].scale, col_map[id].precision)?, not),
         .Between { col: _, low, high, not } => {
             let cell = row[col_map[id].left]
-            let lo = normalize_literal(resolve_value(low, params)?, col_map[id].kind, col_map[id].scale)?
-            let hi = normalize_literal(resolve_value(high, params)?, col_map[id].kind, col_map[id].scale)?
+            let lo = normalize_literal(resolve_value(low, params)?, col_map[id].kind, col_map[id].scale, col_map[id].precision)?
+            let hi = normalize_literal(resolve_value(high, params)?, col_map[id].kind, col_map[id].scale, col_map[id].precision)?
             let t = tri_and(pred_tri(cell, .Ge, lo), pred_tri(cell, .Le, hi))
             if not { tri_not(t) } else { t }
         },
@@ -3877,7 +3964,7 @@ priv fn eval_where(scope: ColumnScope, row: Vec<Value>, cond: Where, col_map: Ve
             .Values { values } => {
                 let norm: Vec<Value> = []
                 for vv in values {
-                    norm.push(normalize_literal(vv, col_map[id].kind, col_map[id].scale)?)
+                    norm.push(normalize_literal(vv, col_map[id].kind, col_map[id].scale, col_map[id].precision)?)
                 }
                 eval_in(row[col_map[id].left], norm, not)
             },
@@ -4337,12 +4424,12 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
             let ci: u64 = 0
             if !call.star { ci = col_map[id].left }
             let v = eval_aggregate(matched, group, call.func, call.star, call.distinct, ci)?
-            let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale)?
+            let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale, col_map[id].precision)?
             pred_tri(v, op, lit)
         },
         .Pred { col: _, op, value } => {
             if group.len() == 0 { return .U }
-            let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale)?
+            let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale, col_map[id].precision)?
             pred_tri(matched[group[0]][col_map[id].left], op, lit)
         },
         .ColCmp { left: _, op, right: _ } => {
@@ -4360,13 +4447,13 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
         },
         .In { col: _, values, not } => {
             if group.len() == 0 { return .U }
-            eval_in(matched[group[0]][col_map[id].left], normalize_values(values, params, col_map[id].kind, col_map[id].scale)?, not)
+            eval_in(matched[group[0]][col_map[id].left], normalize_values(values, params, col_map[id].kind, col_map[id].scale, col_map[id].precision)?, not)
         },
         .Between { col: _, low, high, not } => {
             if group.len() == 0 { return .U }
             let cell = matched[group[0]][col_map[id].left]
-            let lo = normalize_literal(resolve_value(low, params)?, col_map[id].kind, col_map[id].scale)?
-            let hi = normalize_literal(resolve_value(high, params)?, col_map[id].kind, col_map[id].scale)?
+            let lo = normalize_literal(resolve_value(low, params)?, col_map[id].kind, col_map[id].scale, col_map[id].precision)?
+            let hi = normalize_literal(resolve_value(high, params)?, col_map[id].kind, col_map[id].scale, col_map[id].precision)?
             let t = tri_and(pred_tri(cell, .Ge, lo), pred_tri(cell, .Le, hi))
             if not { tri_not(t) } else { t }
         },
@@ -4379,7 +4466,7 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
             match subs[id] {
                 .Values { values } => {
                     let norm: Vec<Value> = []
-                    for vv in values { norm.push(normalize_literal(vv, col_map[id].kind, col_map[id].scale)?) }
+                    for vv in values { norm.push(normalize_literal(vv, col_map[id].kind, col_map[id].scale, col_map[id].precision)?) }
                     eval_in(matched[group[0]][col_map[id].left], norm, not)
                 },
                 _ => .U,
@@ -4534,7 +4621,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         let constant_val: Option<Value> = scalar_const_literal(a.expr, params)?
         match constant_val {
             .Some(v) => {
-                let coerced = coerce_value(v, cols[ci].kind, cols[ci].name)?
+                let coerced = coerce_value(v, cols[ci].kind, cols[ci].scale, cols[ci].precision, cols[ci].name)?
                 set_vals.push(coerced)
             },
             .None => {
@@ -4626,7 +4713,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
                 eval_scalar_ctx(scope, sets[si].expr, old_eval, no_m, no_g, false, ex_subs, sets[si].expr.root, params)?
             }
             let ci = set_idx[si]
-            nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].name)?
+            nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].scale, cols[ci].precision, cols[ci].name)?
             si += 1
         }
         let new_key = old_rows[i].key
@@ -4945,9 +5032,11 @@ priv fn comp_index_null_safe(ci_list: Vec<u64>, cols: Vec<Column>, pk_col: u64, 
     true
 }
 
-priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, preds_in: Vec<Pred>, pred_idx: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let table_root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
+    let meta_cols = catalog.tables[ti].cols
+    let preds = normalize_planner_preds(meta_cols, preds_in, pred_idx)?
     let rk = key_range(pk_col, preds, pred_idx)
     if rk.empty { return [] }
     if rk.narrowed && rk.has_lo && rk.has_hi && rk.lo == rk.hi {
@@ -4972,7 +5061,7 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
                 if comp_index_null_safe(ci_list, cols, pk, preds, pred_idx) {
                     let first_ci = ci_list[0]
                     let first_kind = cols[first_ci].kind
-                    if !(first_kind is .Real) && !(first_kind is .Blob) {
+                    if col_kind_is_int(first_kind) || col_kind_is_text(first_kind) {
                         let rk = if col_kind_is_int(first_kind) {
                             key_range(first_ci, preds, pred_idx)
                         } else {
@@ -5831,6 +5920,7 @@ priv fn scalar_label_rec(expr: ScalarExpr, id: u64, params: Vec<Value>) -> str f
                 .Time => s.push("TIME"),
                 .Timestamp => s.push("TIMESTAMP"),
                 .Json => s.push("JSON"),
+                .Decimal => s.push("DECIMAL"),
             }
             s.push(")")
             s
@@ -5991,8 +6081,8 @@ priv fn validate_scalar_scope(scope: ColumnScope, expr: ScalarExpr) -> () fails 
                             }
                         },
                         .Avg => {
-                            if !col_kind_is_int(scope.cols[ci].kind) && !(scope.cols[ci].kind is .Real) {
-                                fail Error.Sql { msg: "AVG requires a numeric column" }
+                            if scope.cols[ci].kind is .Decimal || (!col_kind_is_int(scope.cols[ci].kind) && !(scope.cols[ci].kind is .Real)) {
+                                fail Error.Sql { msg: "AVG requires a non-DECIMAL numeric column" }
                             }
                         },
                         _ => {},
@@ -6433,6 +6523,21 @@ priv fn scalar_cast(v: Value, kind: ColKind) -> Value {
             .Null => Value.Null,
             _ => Value.Null,
         },
+        .Decimal => match v {
+            .Int(n) => Value.Int(n),
+            .Real(x) => Value.Real(x),
+            .Text(t) => {
+                let iv: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
+                match iv {
+                    .Some(n) => Value.Int(n),
+                    .None => {
+                        let fv: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None }
+                        match fv { .Some(x) => Value.Real(x), .None => Value.Int(0) }
+                    },
+                }
+            },
+            _ => Value.Int(0),
+        },
         .Text => Value.Text(Value.render(v)),
         .Blob => match v {
             .Blob(b) => Value.Blob(b.clone()),
@@ -6767,8 +6872,8 @@ priv fn validate_agg_call_scope(scope: ColumnScope, call: AggCall) -> () fails {
             }
         },
         .Avg => {
-            if !col_kind_is_int(scope.cols[ci].kind) && !(scope.cols[ci].kind is .Real) {
-                fail Error.Sql { msg: "AVG requires a numeric column" }
+            if scope.cols[ci].kind is .Decimal || (!col_kind_is_int(scope.cols[ci].kind) && !(scope.cols[ci].kind is .Real)) {
+                fail Error.Sql { msg: "AVG requires a non-DECIMAL numeric column" }
             }
         },
         _ => {},
@@ -7338,17 +7443,18 @@ priv fn explain_base_access(catalog: Catalog, ti: u64, label: str, scope: Column
         .Ok(resolve_pred_cols_scope(scope, preds_all)?)
     } catch { err => .Err(err) }
     let idxs = match got { .Ok(v) => v, .Err(_) => return "SCAN ${label}" }
-    let preds: Vec<Pred> = []
+    let preds_raw: Vec<Pred> = []
     let pred_idx: Vec<u64> = []
     let pi: u64 = 0
     while pi < preds_all.len() {
         let fi = idxs[pi]
         if fi >= bs && fi < bs + base_ncols {
-            preds.push(preds_all[pi].clone())
+            preds_raw.push(preds_all[pi].clone())
             pred_idx.push(fi - bs)
         }
         pi += 1
     }
+    let preds = normalize_planner_preds(cols, preds_raw, pred_idx)?
     let pk = catalog.tables[ti].pk_col
     if pk != NO_PK {
         let rk = key_range(pk, preds, pred_idx)
@@ -7659,17 +7765,18 @@ priv fn order_index_plan_for(scope: ColumnScope, base_ti: u64, catalog: Catalog,
         .Ok(resolve_pred_cols_scope(scope, preds_all)?)
     } catch { err => .Err(err) }
     let idxs = match got { .Ok(v) => v, .Err(_) => return .None }
-    let base_preds: Vec<Pred> = []
+    let base_preds_raw: Vec<Pred> = []
     let base_pred_idx: Vec<u64> = []
     let pi: u64 = 0
     while pi < preds_all.len() {
         let fi = idxs[pi]
         if fi >= bs && fi < bs + base_ncols {
-            base_preds.push(preds_all[pi].clone())
+            base_preds_raw.push(preds_all[pi].clone())
             base_pred_idx.push(fi - bs)
         }
         pi += 1
     }
+    let base_preds = normalize_planner_preds(cols, base_preds_raw, base_pred_idx)?
     let desc0 = order_by[0].desc
     let oi: u64 = 0
     while oi < order_by.len() {
@@ -7883,8 +7990,8 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                             }
                         },
                         .Avg => {
-                            if !col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real) {
-                                fail Error.Sql { msg: "AVG requires a numeric column" }
+                            if all_cols[c].kind is .Decimal || (!col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real)) {
+                                fail Error.Sql { msg: "AVG requires a non-DECIMAL numeric column" }
                             }
                         },
                         _ => {},
@@ -7927,8 +8034,8 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                             }
                         },
                         .Avg => {
-                            if !col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real) {
-                                fail Error.Sql { msg: "AVG requires a numeric column" }
+                            if all_cols[c].kind is .Decimal || (!col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real)) {
+                                fail Error.Sql { msg: "AVG requires a non-DECIMAL numeric column" }
                             }
                         },
                         _ => {},
@@ -8330,11 +8437,23 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                 match projections[j] {
                     .Col { idx } => {
                         let v = row[idx].clone()
-                        if scope.cols[idx].kind is .Uuid { out_row.push(uuid_project(move v)) } else { out_row.push(v) }
+                        if scope.cols[idx].kind is .Uuid {
+                            out_row.push(uuid_project(move v))
+                        } else if scope.cols[idx].kind is .Decimal {
+                            out_row.push(decimal_project(move v, .Decimal, scope.cols[idx].scale))
+                        } else {
+                            out_row.push(v)
+                        }
                     },
                     .Merge { left, right } => {
                         let v = coalesced_value(row, left, right)
-                        if scope.cols[left].kind is .Uuid { out_row.push(uuid_project(move v)) } else { out_row.push(v) }
+                        if scope.cols[left].kind is .Uuid {
+                            out_row.push(uuid_project(move v))
+                        } else if scope.cols[left].kind is .Decimal {
+                            out_row.push(decimal_project(move v, .Decimal, scope.cols[left].scale))
+                        } else {
+                            out_row.push(v)
+                        }
                     },
                     .Agg { call: _, ci: _ } => fail Error.Corrupt,
                     .Expr { expr } => out_row.push(eval_scalar_plain(scope, expr, row, proj_subs[j], params)?),
@@ -8425,14 +8544,32 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                         .Col { idx } => {
                             if grp.len() == 0 { fail Error.Sql { msg: "non-aggregate column in empty group" } }
                             let v = matched[grp[0]][idx].clone()
-                            if scope.cols[idx].kind is .Uuid { out_row.push(uuid_project(move v)) } else { out_row.push(v) }
+                            if scope.cols[idx].kind is .Uuid {
+                                out_row.push(uuid_project(move v))
+                            } else if scope.cols[idx].kind is .Decimal {
+                                out_row.push(decimal_project(move v, .Decimal, scope.cols[idx].scale))
+                            } else {
+                                out_row.push(v)
+                            }
                         },
                         .Merge { left, right } => {
                             if grp.len() == 0 { fail Error.Sql { msg: "non-aggregate column in empty group" } }
-                            if scope.cols[left].kind is .Uuid { out_row.push(uuid_project(move coalesced_value(matched[grp[0]], left, right))) } else { out_row.push(coalesced_value(matched[grp[0]], left, right)) }
+                            let v = coalesced_value(matched[grp[0]], left, right)
+                            if scope.cols[left].kind is .Uuid {
+                                out_row.push(uuid_project(move v))
+                            } else if scope.cols[left].kind is .Decimal {
+                                out_row.push(decimal_project(move v, .Decimal, scope.cols[left].scale))
+                            } else {
+                                out_row.push(v)
+                            }
                         },
                         .Agg { call, ci } => {
-                            out_row.push(eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?)
+                            let v = eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?
+                            if !call.star && scope.cols[ci].kind is .Decimal && !(call.func is .Avg) {
+                                out_row.push(decimal_project(move v, .Decimal, scope.cols[ci].scale))
+                            } else {
+                                out_row.push(v)
+                            }
                         },
                         .Expr { expr } => {
                             if grp.len() == 0 && scalar_has_column(expr) {

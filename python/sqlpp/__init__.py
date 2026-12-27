@@ -7,10 +7,13 @@ Set SQLPP_LIBRARY=/path/to/libsqlpp.so (or place libsqlpp.so next to this packag
 from __future__ import annotations
 
 import ctypes
+import datetime as _dt
+import decimal as _decimal
 import os
 import random
 import threading
 import time
+import uuid as _uuid
 import weakref
 from typing import Any, Iterable, Optional, Sequence
 
@@ -584,6 +587,26 @@ class Cursor:
                 data = bytes(value)
                 buf = ctypes.create_string_buffer(data, len(data))
                 rc = lib.sqlpp_bind_blob(stmt, i, ctypes.cast(buf, ctypes.c_void_p), len(data))
+            elif isinstance(value, _uuid.UUID):
+                b = str(value).encode("utf-8")
+                rc = lib.sqlpp_bind_text(stmt, i, b, len(b))
+            elif isinstance(value, _decimal.Decimal):
+                if not value.is_finite():
+                    raise InterfaceError("non-finite Decimal parameters are unsupported")
+                b = format(value, "f").encode("utf-8")
+                rc = lib.sqlpp_bind_text(stmt, i, b, len(b))
+            elif isinstance(value, _dt.datetime):
+                dt = value.astimezone(_dt.timezone.utc) if value.tzinfo is not None else value
+                txt = dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+                b = txt.encode("utf-8")
+                rc = lib.sqlpp_bind_text(stmt, i, b, len(b))
+            elif isinstance(value, _dt.date):
+                b = value.isoformat().encode("utf-8")
+                rc = lib.sqlpp_bind_text(stmt, i, b, len(b))
+            elif isinstance(value, _dt.time):
+                txt = value.strftime("%H:%M:%S.") + f"{value.microsecond // 1000:03d}"
+                b = txt.encode("utf-8")
+                rc = lib.sqlpp_bind_text(stmt, i, b, len(b))
             else:
                 raise InterfaceError(f"unsupported parameter type: {type(value).__name__}")
             if rc != SQLPP_OK:
