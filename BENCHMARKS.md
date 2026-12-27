@@ -1944,3 +1944,67 @@ conserved), `perf_gate` PASS (~3,000 req/s vs min 600). `--bench-profile` and
 other bench workers now only force `SQLPP_WAL_DIRECT` when the env var is set,
 so the adaptive default is what the benchmarks exercise on tmpfs.
 
+### Pass 5 phase 2 follow-up (2026-12-28): NVMe G2 verification + 60-second app panel refresh
+
+**NVMe G2 verification** (`/home/hmh/sqlpp-nvme-bench`, encrypted btrfs,
+12 cores; Phase 1 binary `63e0885` vs current, `--bench-scaling 200` ×2,
+`--bench-profile 16 200`, `--bench-writers 16 200`, `--bench-mw2 16 50`;
+NVMe spread is wide ±15%):
+
+| workload (NVMe) | Phase 1 | Phase 2 | note |
+|---|---:|---:|---|
+| scaling 16w (median of 2) | 1,528 / 1,629 → 1,579 tx/s | 1,546 / 1,511 → 1,529 tx/s | −3%, inside noise |
+| profile 16×200 | 1,385 tx/s; refresh 8 µs, publish 111 µs, lock 575 µs, wal_sync 8,115 µs | 1,331 tx/s; refresh 2 µs, publish 75 µs, lock 476 µs, wal_sync 9,326 µs | critical 119→77 µs; fsync dominates |
+| writers 16 disjoint/ranges/hot | 1,445 / 1,291 / 1,136 tx/s | 1,303 / 1,613 / 1,377 tx/s | within NVMe noise; ranges/hot +21–25% |
+| mw2 16×50 mixed writers/readers | 576 tx/s / 1.18M sel/s | 529 tx/s / 1.23M sel/s | −8% writers, +4% readers; inside noise |
+
+NVMe behavior remains WAL-direct (adaptive staging picks lane records only on
+memory-backed filesystems); no regression outside the documented NVMe spread.
+Two follow-up fixes came out of the 60 s runs: (1) WAL-direct auto-checkpoint
+now measures the global WAL footprint again (lane footprint only applies to
+lane staging; the earlier max(wal, lane_cursor) caused per-engine lane_cursor
+to keep re-triggering checkpoints after resets and cost ~20% on long NVMe
+FastAPI/Go runs); (2) deferred WAL-index writes now apply only to lane staging
+(WAL-direct keeps the index append under the lock to avoid concurrent sidecar
+write contention on NVMe). The published-frontier seqlock read is now a single
+C call (`sqlpp_shm_pub_read`) instead of four FFI calls.
+
+**60-second app panel refresh (2026-12-28, seed 42, 10,000 FastAPI accounts /
+5,000 Python & Go accounts / 1,000 products / 5,000 seed orders):**
+
+- **Python mixed OLTP (12 workers × 60 s, NVMe, startup-excluded):** Sqlite++
+  **1,074 req/s** (35,342 reads / 29,190 writes; retries 61; failures 0;
+  combined p50/p95 9.12/27.99 ms; read 0.55/31.50 ms; write 11.61/22.25 ms;
+  max 2,261 ms; invariants OK, orders 34,190) vs SQLite3 WAL **276 req/s**
+  (9,154 reads / 7,555 writes; retries 3; read 0.04/3.80 ms; write 5.40/534.90
+  ms; max 6,551 ms; orders 12,555) = **3.89× throughput** (previous P1c
+  1,104/306 = 3.61×; host drift lowered both engines).
+- **Go direct stress (16 writers × 3,000 clients × 60 s, NVMe):** Sqlite++
+  **857 req/s** (54,854 requests; 30,157 reads / 24,697 writes; retries 2,166;
+  0 failures; p50 3.24 s, p95 5.78 s, p99 7.41 s, max 10.46 s; invariants OK)
+  vs SQLite3 Go **322 req/s** (22,304 requests; retries 5; p50 6.28 s, p95
+  25.53 s, p99 38.01 s, max 66.53 s) = **2.67× throughput / 4.42× lower p95 /
+  6.36× lower max**. Previous P1c was 975/325 = 3.00×; host spread.
+- **FastAPI strong stress (16 workers × 3,000 k6 VUs × 60 s, 10,000 accounts,
+  mixed, `SQLPP_LANE_QUOTA=8388608`, NVMe):** Sqlite++ **99,050 requests /
+  1,580 req/s** (0 failed checks, avg 1.82 s, p95 3.21 s, max 6.57 s, 20,452
+  orders) vs SQLite3 **20,678 requests / 280 req/s** (0 failed, avg 9.55 s,
+  p95 23.19 s, max 35.90 s, 5,016 orders) = **5.64× throughput / 7.22× lower
+  p95 / 5.25× lower avg**; balance 10,000,000,000 conserved, checkpoint Done,
+  backup/restore PASS. A paired Phase 1-library control on the same host/time
+  measured 1,502 req/s (vs 1,580 current, +5.2%), confirming the lower absolute
+  rate versus P1c's 2,012 is host drift, not a regression.
+- **Mixed tmpfs 60 s (4 workers, duration mode, `/dev/shm`):** Sqlite++
+  **1,461 req/s** (48,246 reads / 39,459 writes; retries 9; failures 0;
+  combined p50/p95 0.16/23.52 ms; read 0.11/27.28 ms; write 0.18/0.46 ms;
+  invariants OK, orders 44,459) vs SQLite3 **2,202 req/s** (72,718 reads /
+  59,512 writes; retries 0; p50/p95 0.04/15.40 ms; read 0.02/19.71 ms; write
+  0.05/0.40 ms; orders 64,512) = **0.66×** (previous 1,414/2,260 = 0.63×;
+  retries 17→9).
+
+Verification after the follow-up fixes: `blood check`, `blood lint *.blood`
+(0 findings), **151/151 Blood tests**, differential 85 statements × 4 seeds,
+23 Python + 10 Node + 11 Go driver tests, C ABI examples and header identical,
+tmpfs soak (8 workers × 2 s, balance conserved), `perf_gate` PASS (~2,949 req/s
+vs min 600), and `npm run build` for the site.
+

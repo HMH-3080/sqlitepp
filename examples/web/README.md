@@ -135,18 +135,20 @@ restore.
 | Express failed checks | **0** (0.00%) | 12 (0.22%) | — |
 | Express avg / p95 / max | **1.15 s / 5.16 s / 6.13 s** | 3.33 s / 5.97 s / 8.34 s | avg 2.90× lower |
 | Express orders created | **2,637** | 1,042 | 2.53× |
-| FastAPI requests (latest 60 s run) | **126,252** | 21,977 | **5.74×** |
-| FastAPI req/s | **2,012** | 285 | **7.06×** |
+| FastAPI requests (latest 2026-12-28 60 s run) | **99,050** | 20,678 | **4.79×** |
+| FastAPI req/s | **1,580** | 280 | **5.64×** |
 | FastAPI failed checks | **0** (0.00%) | 0 (0.00%) | — |
-| FastAPI avg / p95 / max | **1.44 s / 2.92 s / 5.98 s** | 9.17 s / 27.78 s / 44.43 s | avg 6.37× lower |
-| FastAPI orders created | **25,765** | 5,079 | 5.07× |
+| FastAPI avg / p95 / max | **1.82 s / 3.21 s / 6.57 s** | 9.55 s / 23.19 s / 35.90 s | avg 5.25× lower |
+| FastAPI orders created | **20,452** | 5,016 | 4.08× |
 | balance/checkpoint/backup | PASS | PASS | — |
 
 FastAPI Sqlite++ result is after removing the global `threading.RLock` and using
 a per-worker connection pool (`SQLPP_CONN_POOL`, default 2; uvicorn 16 workers ×
-2 = 32 writers). Latest 60 s run with 10,000 accounts measured 2,012 vs 285
-req/s (p95 2.92 s vs 27.78 s); Express rows above are the earlier 5 s recorded
-run with 3,000 accounts.
+2 = 32 writers). Latest 60 s run (2026-12-28) with 10,000 accounts measured
+**1,580 vs 280 req/s** (p95 3.21 s vs 23.19 s); a paired Phase 1-library control
+on the same host/time measured 1,502 req/s, confirming the lower absolute rate
+vs the earlier 2,012/285 run is host drift. Express rows above are the earlier
+5 s recorded run with 3,000 accounts.
 Both stacks crossed the k6 p95<1.5s threshold because 3,000 VUs saturate the
 local 12-core host; this is a contention/soak stress example, not a latency SLO
 benchmark. Reproduce:

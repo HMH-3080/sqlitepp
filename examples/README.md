@@ -68,13 +68,13 @@ dir there). Latest local **`/dev/shm` tmpfs** 60-second run after the read-path
 pass with the enlarged dataset (4 workers for 60 s each, `--duration 60`,
 `--accounts 5000 --products 1000 --seed-orders 5000`, `seed=42`, `warmup=20`;
 duration mode verifies per-engine balance/stock/order invariants; the `orders`
-table grows from 5,000 to 43,201 rows for Sqlite++ during the run):
+table grows from 5,000 to 44,459 rows for Sqlite++ during the run; latest 2026-12-28 refresh):
 
 | engine | req/s (60 s) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **Sqlite++** | **1,414** | 46,695 | 38,201 | 17 | 0.11 / 27.27 ms | 0.19 / 0.47 ms | OK |
-| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 2,260 | 74,605 | 61,095 | 0 | 0.02 / 19.31 ms | 0.05 / 0.36 ms | OK |
-| ratio | **0.63×** | | | | | | |
+| **Sqlite++** | **1,461** | 48,246 | 39,459 | 9 | 0.11 / 27.28 ms | 0.18 / 0.46 ms | OK |
+| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 2,202 | 72,718 | 59,512 | 0 | 0.02 / 19.71 ms | 0.05 / 0.40 ms | OK |
+| ratio | **0.66×** | | | | | | |
 
 Enlarging the dataset cut conflicts from 2,371 (100/100/500 dataset) to 17. On
 the earlier small-dataset fixed 20,000-request paired comparison (median of 3),
@@ -254,7 +254,7 @@ python3 examples/web/loadtest.py --app express --workers 16 --vus 3000 --duratio
 
 Recorded NVMe runs:
 - Express: Sqlite++ **13,199 requests / 2,028 req/s**, 0 failed checks, avg 1.15 s, p95 5.16 s, 2,637 orders, PASS; SQLite3 5,225 requests / 601 req/s, 12 failed checks (0.22%), avg 3.33 s, p95 5.97 s, 1,042 orders, PASS.
-- FastAPI (latest 60 s run, 10,000 accounts): Sqlite++ **126,252 requests / 2,012 req/s**, 0 failed, avg 1.44 s, p95 2.92 s, max 5.98 s, 25,765 orders, PASS; SQLite3 21,977 requests / 285 req/s, 0 failed, avg 9.17 s, p95 27.78 s, max 44.43 s, 5,079 orders, PASS. Express above is the earlier 5 s recorded run.
+- FastAPI (latest 2026-12-28 60 s run, 10,000 accounts): Sqlite++ **99,050 requests / 1,580 req/s**, 0 failed, avg 1.82 s, p95 3.21 s, max 6.57 s, 20,452 orders, PASS; SQLite3 20,678 requests / 280 req/s, 0 failed, avg 9.55 s, p95 23.19 s, max 35.90 s, 5,016 orders, PASS. A paired Phase 1-library control measured 1,502 req/s on the same host/time, confirming the lower absolute rate vs P1c's 2,012/285 is host drift. Express above is the earlier 5 s recorded run.
 Both exceed k6's p95<1.5s threshold because 3,000 VUs saturate the 12-core host
 (stress/contention example, not latency SLO).
 
@@ -274,13 +274,12 @@ CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
   --seed 42 --dir /path/on/NVMe
 ```
 
-Latest NVMe run (2026-12-27), 60 s window with enlarged dataset (5,000
-accounts / 1,000 products / 5,000 seed orders): Sqlite++ **975 req/s**
-(63,491 requests), p50 2.64 s, p95 **4.73 s**, max 10.15 s, retries 2,061 vs
-SQLite3 Go 325 req/s (22,585 requests), p50 6.04 s, p95 25.68 s, max 69.00 s
-(3.00× throughput / 5.43× lower p95); all invariants OK, 0 failures, temp
-files cleaned up. Retries fell from 4,932 with the earlier 3000/200/500
-dataset. Earlier shorter refreshes recorded 1,914–2,364 vs 410–452 req/s
+Latest NVMe run (2026-12-28), 60 s window with enlarged dataset (5,000
+accounts / 1,000 products / 5,000 seed orders): Sqlite++ **857 req/s**
+(54,854 requests), p50 3.24 s, p95 **5.78 s**, max 10.46 s, retries 2,166 vs
+SQLite3 Go 322 req/s (22,304 requests), p50 6.28 s, p95 25.53 s, max 66.53 s
+(2.67× throughput / 4.42× lower p95); all invariants OK, 0 failures, temp
+files cleaned up. Previous 2026-12-27 run recorded 975 vs 325 (3.00×). Earlier shorter refreshes recorded 1,914–2,364 vs 410–452 req/s
 (4.28–5.77×); variance is host noise.
 Before pass 1 the same harness gave 911 req/s / p95 4.86 s. Composite prefix
 join micro read 151 µs → 17.7 µs; the read-path pass (`perf/read-gap`) later cut
