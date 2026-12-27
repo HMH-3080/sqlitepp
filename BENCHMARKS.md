@@ -96,25 +96,26 @@ reported as `ops in us (ops/s)` with integer division.
 ### Observed output (400 rows, fresh run)
 
 ```text
-bulk_insert: 400 ops in 18660 us (21436 ops/s)
-ipk_point_select: 200 ops in 1773 us (112757 ops/s)
-text_index_equality: 200 ops in 3106 us (64372 ops/s)
-text_index_range: 50 ops in 22721 us (2200 ops/s)
-composite_index_equality: 50 ops in 1479 us (33784 ops/s)
-auto_commit_update: 100 ops in 10320 us (9689 ops/s)
-join_group_aggregate: 5 ops in 2146 us (2328 ops/s)
-subquery_derived_aggregate: 10 ops in 1305 us (7660 ops/s)
-delete_range: 200 ops in 9866 us (20271 ops/s)
-vacuum: 1 ops in 193 us (5159 ops/s)
+bulk_insert: 400 ops in 6299 us (63502 ops/s)
+ipk_point_select: 200 ops in 638 us (313456 ops/s)
+text_index_equality: 200 ops in 992 us (201552 ops/s)
+text_index_range: 50 ops in 6899 us (7247 ops/s)
+composite_index_equality: 50 ops in 539 us (92639 ops/s)
+auto_commit_update: 100 ops in 4832 us (20693 ops/s)
+join_group_aggregate: 5 ops in 1742 us (2869 ops/s)
+subquery_derived_aggregate: 10 ops in 1089 us (9181 ops/s)
+delete_range: 200 ops in 4589 us (43576 ops/s)
+vacuum: 1 ops in 586 us (1706 ops/s)
 ```
 
 Interpretation/limits:
 - 400-row synthetic workload; useful for stage-level regression/smoke checks,
   not SQLite parity.
-- `auto_commit_update` improved with in-place `btree_put` (was ~7,283 ops/s
-  before this optimization on the same host/session; current ~9,689 ops/s).
-- Each auto-commit statement opens/commits its own transaction; per-WriteTx
-  page cache does not persist across statements.
+- `auto_commit_update` improved with in-place `btree_put`/unchanged-index
+  skipping and the persistent page cache (from ~9,689 ops/s in M4q to ~20,693
+  ops/s after the Pass 4 read-path/cache passes; same host class).
+- Each auto-commit statement opens/commits its own transaction, but the
+  version-validated LRU page cache now persists across statements.
 - TEXT range scans use 8-byte prefix buckets and recheck full strings.
 - Timings depend on host `/tmp` filesystem (tmpfs here) and CPU scheduling; no
   medians over repetitions are calculated by the CLI.
@@ -563,28 +564,28 @@ conflict/retry handling and parent invariant verification). Python driver layer
 **Current harness** (`--warmup 20` rolled-back read+transaction warmup with a
 separate RNG, ready/go barrier excluding interpreter startup/import/connect/
 shutdown from timing, `max(end_ns) - min(start_ns)` across workers, read/write
-latency split, `--json-out`). Local **`/tmp` tmpfs** steady-state run: 4 workers ×
-5000 requests (20,000 total; 11,007 reads + 8,993 writes), median of 2
-alternating-order runs, `--seed 42`:
+latency split, `--json-out`). Latest local **`/tmp` tmpfs** steady-state run after
+the read-path pass (Pass 4 P1b; 4 workers × 5000 requests = 20,000 total;
+11,007 reads + 8,993 writes, single same-host pair, `--seed 42`):
 
-| engine | req/s (median of 2) | measured wall | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **2,959** (2,958 / 2,959) | 6,761 ms | 11,007 | 8,993 | 76 | 0.80 / 8.08 ms | 0.33 / 0.50 ms | 0.37 / 6.60 / 13.58 ms | OK (balance/stock/order-total exact) |
-| SQLite3 WAL | 14,151 (14,151 / 12,974) | 1,542 ms | 11,007 | 8,993 | 0 | 0.02 / 2.11 ms | 0.04 / 1.13 ms | 0.03 / 1.83 / 53.59 ms | OK |
-| ratio | **0.21×** | | | | | | | | |
+| engine | req/s | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Sqlite++ | **7,153** | 11,007 | 8,993 | 122 | 0.12 / 4.51 ms | 0.18 / 0.36 ms | OK (balance/stock/order-total exact) |
+| SQLite3 WAL | 13,692 | 11,007 | 8,993 | 0 | 0.02 / 2.2 ms | 0.04 / 1.1 ms | OK (balance/stock/order-total exact) |
+| ratio | **0.52×** | | | | | | | |
 
-Measured wall is the worker-timestamp window (`max(end_ns) - min(start_ns)`),
->=1.5 s per engine, eliminating the short-sample noise of earlier runs. Repeat
-variance: Sqlite++ <0.1%, SQLite3 ~9% on this shared host. At this scale the
-correlated-subquery read shape (`SUM(o.total)` over `orders`) grows with the
-8,993 inserted orders, so read p95 is 8.08 ms while writes remain 0.33/0.50 ms.
+Paired 4×3,000-request medians of 3 measured **4,265→10,354 req/s (~2.4×)**
+for Sqlite++ after the pass (ratio 0.26×→0.59×; read p50 0.44→0.11 ms, read
+p95 5.26→2.57 ms, write p50 0.31→0.18 ms). Full before/after numbers and
+variance are in the `Pass 4 P1b` section at the end of this file; host variance
+is significant on shared tmpfs runs (SQLite3 12.8–17.9k req/s across samples).
 
 Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
-on every repeat and were identical. On tmpfs tiny reads are dominated by Python
-ctypes vs native sqlite3 overhead and durable writes are nearly free, so SQLite3
-wins; on durable NVMe FULL-fsync workloads Sqlite++ wins throughput and tail
-latency (historical table below). Shared hosts are noisy: treat single runs as
-directional, not SLOs.
+on every repeat and were identical. The read-path pass cut the gap substantially
+but not fully; remaining cost is write-path B-tree/catalog work and fixed
+per-statement overhead vs native SQLite3. On durable NVMe FULL-fsync workloads
+Sqlite++ wins throughput and tail latency (historical table below). Shared hosts
+are noisy: treat single runs as directional, not SLOs.
 
 **Performance gate (`examples/perf_gate.py`):** stdlib-only CI regression guard
 around the fixed steady-state harness. Runs `--workers 4 --requests 5000
