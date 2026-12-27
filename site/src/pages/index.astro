@@ -131,19 +131,23 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
           <dl class="spec-list">
             <div class="spec-row">
               <dt>engine</dt>
-              <dd>4 KiB pages, WAL v2 with CRC-32, snapshot isolation, 256 read snapshots, persistent 512-page version-validated LRU page cache, split/online checkpoint, WAL-direct group commit.</dd>
+              <dd>4 KiB pages, WAL v2 with CRC-32, snapshot isolation, 1024-slot shm snapshot registry (256-slot file fallback), shm v3 shared freelist/return stacks, persistent 512-page version-validated LRU page cache, split/online checkpoint with incremental CRC sidecar and global WAL quota, WAL-direct group commit.</dd>
             </div>
             <div class="spec-row">
               <dt>indexes</dt>
-              <dd>Ordered B+ tree indexes. Composite indexes nest one level per indexed column for prefix and range scans, full tuple uniqueness and ordered reads. EXPLAIN QUERY PLAN is built into the shell and drivers.</dd>
+              <dd>Ordered B+ tree indexes. Composite indexes nest one level per indexed column for prefix and range scans, full tuple uniqueness and ordered reads; B-tree point/leaf/insert fast paths, correlated outer-column index planning and ordered PK-join LIMIT early stop. EXPLAIN QUERY PLAN is built into the shell and drivers.</dd>
+            </div>
+            <div class="spec-row">
+              <dt>types</dt>
+              <dd>Strict <code>BOOLEAN</code>, <code>UUID</code> (16-byte canonical BLOB, <code>uuidv4()</code>/<code>uuidv7()</code>), <code>DATE</code>/<code>TIME</code>/<code>TIMESTAMP</code> (validated UTC text + date functions), <code>JSON</code> (RFC 8259 validation + JSON functions) and exact <code>DECIMAL(p,s)</code>, plus dynamic defaults (<code>DEFAULT (uuidv7())</code>, <code>CURRENT_TIMESTAMP</code>) and driver adapters where available.</dd>
             </div>
             <div class="spec-row">
               <dt>sql</dt>
-              <dd>Joins including right and full outer, USING, CTEs, views, correlated subqueries, UNION and set operations, UPSERT, RETURNING, INSERT OR IGNORE/REPLACE/SELECT, immediate ON DELETE CASCADE/SET NULL/RESTRICT, SAVEPOINT, CHECK, AUTOINCREMENT, aggregates over expressions, scalar expressions and prepared bindings.</dd>
+              <dd>Joins including right and full outer, USING, CTEs, views, correlated subqueries, UNION and set operations, virtual rowid/<code>last_insert_rowid()</code>, UPSERT, RETURNING, INSERT OR IGNORE/REPLACE/SELECT, immediate ON DELETE CASCADE/SET NULL/RESTRICT, SAVEPOINT/RELEASE/ROLLBACK TO, ALTER DROP COLUMN, CHECK, AUTOINCREMENT, aggregates over expressions, scalar expressions and prepared bindings.</dd>
             </div>
             <div class="spec-row">
               <dt>drivers</dt>
-              <dd>Stateful C ABI, Python DB-API with prepared-statement and schema-versioned metadata caches + packed row fetch, Node addon, Go cgo package, interactive CLI and REPL, binary backup and restore.</dd>
+              <dd>Stateful C ABI (including <code>sqlpp_schema_version</code> and packed <code>sqlpp_fetch_row_pack</code>), Python DB-API with prepared-statement/schema-versioned metadata caches + packed row fetch, Node addon, Go cgo package, interactive CLI and REPL, binary backup and restore.</dd>
             </div>
             <div class="spec-row">
               <dt>durability</dt>
@@ -151,7 +155,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
             </div>
             <div class="spec-row">
               <dt>proof</dt>
-              <dd>148 Blood tests, 44 driver tests (23 Python + 10 Node + 11 Go), 85 differential SQL statements across 4 seeds, C stateful example and zero lint findings.</dd>
+              <dd>149 Blood tests, 44 driver tests (23 Python + 10 Node + 11 Go), 85 differential SQL statements across 4 seeds, C stateful example and zero lint findings.</dd>
             </div>
           </dl>
         </div>
@@ -189,7 +193,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
             <li><strong>hot keys.</strong> Same row conflicts retry. One hot transaction can stretch tail latency even when disjoint work commits in parallel.</li>
             <li><strong>planner.</strong> No cost model; general joins materialize and nested loop (only ordered PK joins with LIMIT use an early-stop path), and index ordered reads are limited to integer columns in one direction.</li>
             <li><strong>SQL.</strong> Recursive CTEs, CREATE VIEW column lists, deferred FKs and ON UPDATE actions, table-level composite UNIQUE/PRIMARY KEY declarations, alias.*, joins in UPDATE/DELETE, LIKE ESCAPE and DROP COLUMN on indexed/checked/FK columns are not in yet.</li>
-            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT9 has no migration from older formats. Binary backup requires no active transactions, and snapshot slots are fixed at 256.</li>
+            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT9 has no migration from older formats. Binary backup requires no active transactions, and snapshot capacity is fixed at 1024 in shm (256-file fallback).</li>
             <li><strong>release.</strong> CI covers checks, lint, driver tests, differential SQL, C examples, the perf gate and the site build; automated release publishing, metrics and tracing are still future work.</li>
           </ul>
           <div class="limits-actions">

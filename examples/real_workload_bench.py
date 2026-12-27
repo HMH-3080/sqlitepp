@@ -194,8 +194,15 @@ def worker_main(args):
                     raise TimeoutError("timed out waiting for go barrier")
                 time.sleep(0.002)
         start_ns = time.perf_counter_ns()
+        deadline_ns = start_ns + int(args.duration * 1_000_000_000) if args.duration > 0 else 0
+        id_stride = 1_000_000 if args.duration > 0 else args.requests + 10
         req = 0
-        while req < args.requests:
+        while True:
+            if args.duration > 0:
+                if req > 0 and time.perf_counter_ns() >= deadline_ns:
+                    break
+            elif req >= args.requests:
+                break
             req += 1
             op_r = rng.random()
             t0 = time.perf_counter_ns()
@@ -210,7 +217,7 @@ def worker_main(args):
                 aid = rng.randrange(1, SEED_ACCOUNTS + 1)
                 pid = rng.randrange(1, SEED_PRODUCTS + 1)
                 qty = rng.randint(1, 3)
-                order_id = SEED_ORDERS + 1 + args.worker_id * (args.requests + 10) + req
+                order_id = SEED_ORDERS + 1 + args.worker_id * id_stride + req
                 done = False
                 attempts = 0
                 while not done and attempts < 200:
@@ -424,8 +431,8 @@ def run_engine(args, tmpdir, engine):
             sys.executable, os.path.abspath(__file__), "--worker",
             "--engine", engine, "--db", db_path,
             "--worker-id", str(wid), "--workers", str(args.workers),
-            "--requests", str(args.requests), "--seed", str(args.seed),
-            "--warmup", str(args.warmup),
+            "--requests", str(args.requests), "--duration", str(args.duration),
+            "--seed", str(args.seed), "--warmup", str(args.warmup),
             "--result", result_path, "--ready", ready_path, "--go", go_path,
         ])
     t0 = time.perf_counter_ns()
@@ -461,7 +468,7 @@ def run_engine(args, tmpdir, engine):
                 p.terminate()
     # On a failed barrier, fail fast; on a healthy run, allow plenty of time for
     # the steady-state workload and only kill a genuinely hung worker.
-    wait_timeout = 5 if barrier_failed else 300
+    wait_timeout = 5 if barrier_failed else max(300, int(args.duration) + 120)
     for p in procs:
         try:
             _, err = p.communicate(timeout=wait_timeout)
@@ -567,12 +574,21 @@ def run_all(args):
                         f"write p50={r['write_p50_ms']:.2f}ms p95={r['write_p95_ms']:.2f}ms "
                         f"retries={r['retries']} invariant={'OK' if r['ok'] else 'FAIL'}"
                     )
-            same, why = compare_engines(tmpdir)
-            if not same:
-                cross_ok, cross_why = False, why
-                print(f"  CROSS-ENGINE MISMATCH: {why}")
-                return 1
-        cross_ok, cross_why = compare_engines(tmpdirs[-1])
+            if args.duration > 0:
+                # Duration-based runs execute a different number of requests per
+                # engine; verify each engine's internal balance/stock/order
+                # invariants instead of comparing final rows.
+                cross_ok, cross_why = True, "duration mode: per-engine invariants verified"
+            else:
+                same, why = compare_engines(tmpdir)
+                if not same:
+                    cross_ok, cross_why = False, why
+                    print(f"  CROSS-ENGINE MISMATCH: {why}")
+                    return 1
+        if args.duration <= 0:
+            cross_ok, cross_why = compare_engines(tmpdirs[-1])
+        else:
+            cross_ok, cross_why = True, "duration mode: per-engine invariants verified"
         summary = {}
         for engine in ("sqlpp", "sqlite"):
             runs = collected[engine]
@@ -598,7 +614,8 @@ def run_all(args):
                 "ok": all(r["ok"] for r in runs),
                 "detail": runs[0]["detail"],
             }
-        print(f"real_workload: workers={args.workers} requests/worker={args.requests} warmup={args.warmup} repeat={repeat} total_requests={args.workers * args.requests} seed={args.seed}")
+        mode_desc = f"duration={args.duration}s" if args.duration > 0 else f"requests/worker={args.requests} total_requests={args.workers * args.requests}"
+        print(f"real_workload: workers={args.workers} {mode_desc} warmup={args.warmup} repeat={repeat} seed={args.seed}")
         for e in ("sqlpp", "sqlite"):
             r = summary[e]
             print(
@@ -633,6 +650,7 @@ def run_all(args):
                 "options": {
                     "workers": args.workers,
                     "requests": args.requests,
+                    "duration": args.duration,
                     "warmup": args.warmup,
                     "seed": args.seed,
                     "repeat": repeat,
@@ -658,6 +676,7 @@ def main():
     ap = argparse.ArgumentParser(description="Realistic mixed OLTP + analytics benchmark with startup-excluded timing")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--requests", type=int, default=5000)
+    ap.add_argument("--duration", type=float, default=0.0, help="run each worker for this many seconds instead of --requests")
     ap.add_argument("--warmup", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--repeat", type=int, default=1)

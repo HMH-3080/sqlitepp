@@ -1395,3 +1395,58 @@ test "checkpoint D2/D3 global WAL quota, nonzero lock-stat and disabled quota" {
         Engine.close(move e)
     }
 }
+
+test "shared freelist claim defers pages freed after the transaction snapshot" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-freelist-snap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        defer Engine.close(move e1)
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+        // Seed page 5 as live content in txid 1.
+        let seed = e1.begin_write(.Snapshot)?
+        let p0 = encode_catalog(Catalog { tables: [], indexes: [], free_head: NONE_PAGE })?
+        seed.write(0, p0.view_of())?
+        seed.write(5, t_page(77).view_of())?
+        match e1.commit(move seed)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        // Old transaction pinned at snapshot 1 on e1.
+        let old_tx = e1.begin_write(.Snapshot)?
+        assert WriteTx.snapshot(old_tx) == 1
+        // e2 frees page 5 and commits (txid 2); page 5 enters the shared stack.
+        let free_tx = e2.begin_write(.Snapshot)?
+        btree_free_page(e2, mut free_tx, 5)?
+        match e2.commit(move free_tx)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        // The old snapshot must not reuse page 5 (still live overflow/leaf
+        // content at snapshot 1); claiming falls back to extending (0 here
+        // because no other free page exists) instead of returning 5.
+        let claimed_old = Engine.claim_shared_free_page(e1, mut old_tx)?
+        assert claimed_old != 5
+        // Snapshot reads of page 5 still see the pre-free content, not any
+        // dirty reuse.
+        let seen_old = old_tx.read(e1, 5)?
+        assert seen_old == t_page(77)
+        e1.rollback(move old_tx)
+        // A transaction starting after the free (snapshot >= 2) may reuse it.
+        let new_tx = e1.begin_write(.Snapshot)?
+        assert WriteTx.snapshot(new_tx) >= 2
+        let claimed_new = Engine.claim_shared_free_page(e1, mut new_tx)?
+        assert claimed_new == 5
+        let reused = t_page(99)
+        new_tx.write(5, reused.view_of())?
+        match e1.commit(move new_tx)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+        let r = e1.begin_read()?
+        assert r.read(e1, 5)? == reused
+        e1.end_read(move r)
+    }
+}

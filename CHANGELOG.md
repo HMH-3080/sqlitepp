@@ -114,10 +114,24 @@ releases.
   and inline leaf inserts use direct page-byte fast paths; UPDATE skips
   unchanged index/unique maintenance; Python caches column metadata by schema
   version and reads rows via `sqlpp_fetch_row_pack` with lazy `lastrowid`.
-  Same-host 4×3,000-request median improved **4,265→~10,300 req/s (~2.4×)**;
-  20k mixed run **2,869→7,153 req/s (~2.5×)** with read p50 **0.44→0.11 ms**
-  and write p50 **0.31→0.18 ms** (see `BENCHMARKS.md`; still ~0.5–0.65×
-  SQLite3 on tmpfs).
+  Same-host paired 4×5,000-request median of 3 improved **2,965→5,988 req/s
+  (~2.02×)**; ratio vs SQLite3 **0.24×→0.49×**, read p50 **0.65→0.14 ms**,
+  read p95 **8.48→5.15 ms**, write p50 **0.31→0.19 ms**. Headline panels were
+  rerun at exact 60-second windows (see `BENCHMARKS.md`): Go 1,012 vs 331
+  req/s (3.05×), Python NVMe 1,018 vs 345 (2.95×), FastAPI 1,819 vs 294
+  (6.19×), tmpfs mixed 1,637 vs 2,529 (0.65×, growing table).
+### Fixed
+
+- Shared freelist snapshot reuse: `Engine.claim_shared_free_page` could return
+  a page freed *after* the claiming transaction's snapshot, so snapshot reads
+  of an old leaf referencing that page as an overflow head returned dirty
+  bytes (intermittent `corrupt database` in long shared runs). Claims now
+  only reuse pages already FREE at the transaction snapshot (bounded scan;
+  deferred pages restored to the ret stack). Regression test:
+  `shared freelist claim defers pages freed after the transaction snapshot`.
+  Also adds `--duration` mode to `real_workload_bench.py` for exact
+  60-second benchmark windows.
+
 - Persistent version-validated LRU page cache (512 pages) per connection:
   cache entries are keyed by committed page version + logical page count, now
   carried across auto-commit reads/writes, explicit `SqlTx` transactions and
