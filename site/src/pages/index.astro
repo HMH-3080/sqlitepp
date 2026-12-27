@@ -111,6 +111,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
           <h2>what the harness measured.</h2>
           <p>No hand picked demos. The same workload runs on both engines, and the benchmark checks balances, stock and final tables.</p>
         </div>
+        <p class="why-note"><strong>Latest Pass 5 phase 2 (tmpfs, median-of-3):</strong> <strong>147,575 tx/s</strong> at 16 workers vs 89,011 at one (166% scaling; Phase 1 was 70,411 / 73%), commit critical section <strong>4 µs</strong> (was 12 µs), <code>--bench-writers 16</code> disjoint/ranges/hot <strong>145.9k / 138.0k / 21.5k tx/s</strong>, and <code>--bench-mw2</code> mixed <strong>44.7k tx/s / 544k sel/s</strong>. Full breakdown in the Parallel scaling tab and <a class="text-link" href={docs.benchmarks}>BENCHMARKS.md</a>.</p>
         <BenchmarkTabs />
       </div>
     </section>
