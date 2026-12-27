@@ -1013,6 +1013,39 @@ lint 0, header identical, differential 77 statements × 4 seeds, drivers
 overflowing frees and returned claims as orphaned pages until VACUUM; a
 crash while other writers are active can leak claimed ids the same way.
 
+### Pass 4 phase D (2026-12-27): checkpoint D1-D3 (incremental `-sum` + split lock)
+
+D1 makes `<path>-sum` updates incremental: the header reserved word carries
+a CRC-32 of the page-CRC table, and a checkpoint copies unchanged page CRCs,
+applies CRCs of pages it just materialized from memory, zero-fills grown page
+ids, truncates shrunk tables, then writes/syncs the compact table; missing or
+stale sidecars fall back to the full O(N) rebuild. D2 changes the auto trigger
+from per-engine `lane_cursor` to the global WAL footprint checked after
+commit, with a non-blocking flock on `<path>-sum` electing one checkpointing
+process (and no checkpoint inside `begin_write`). D3 splits shared
+checkpoints: horizon H0 pages are materialized outside the main lock, then the
+lock is held only for the `(H0, H]` delta, main fsync, incremental `-sum`
+update, and WAL reset/compaction; `ckpt_lock_ns` is exposed in `.stats`.
+
+`examples/ckpt_probe.py` (tmpfs, 10 batches x 20,000 rows, single run on this host):
+
+| rows | main | checkpoint before D | checkpoint after D |
+|---:|---:|---:|---:|
+| 40,000 | 0 MB | 28.9 ms | 29.9 ms |
+| 80,000 | 20.7 MB | 34.7 ms | **25.2 ms** |
+| 120,000 | 41.3 MB | 39.5 ms | **25.8 ms** |
+| 160,000 | 61.9 MB | 45.2 ms | **25.1 ms** |
+| 200,000 | 82.5 MB | 49.6 ms | **26.1 ms** |
+
+Checkpoint time is now flat vs database size instead of growing linearly
+(≈49.6 → 26.1 ms at 82.5 MB; the remaining time is the outside-lock
+materialization of the 20.7 MB WAL tail). Main-lock time measured separately
+via CLI `.checkpoint` + `.stats` on a 103 MB database after a 20,000-row
+commit batch: `ckpt_lock_ns=2.24 ms` (acceptance ≤15 ms at 82 MB).
+Verification L0–L4 green: 144 Blood tests (+2), lint 0, header identical,
+drivers 23 Python + 10 Node + 11 Go, differential 77 x 4, soak tmpfs balance,
+`perf_gate` PASS.
+
 ### Pass 4 phase E1a (2026-12-26): typed Conflict/Busy errors + C API mapping
 
 `Error` gains `Conflict` (optimistic commit lost validation, or

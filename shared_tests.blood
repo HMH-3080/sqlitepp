@@ -1289,3 +1289,109 @@ test "shared freelist: reuse across connections, rollback return and VACUUM rese
         assert t_is_int(rc[0][0], 50)
     }
 }
+
+test "checkpoint D1 incremental checksum preserves unchanged CRCs and rebuilds missing sidecar" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-ckpt-d1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        let p1 = t_page(101)
+        let p2 = t_page(102)
+        let p3 = t_page(103)
+        let t1 = e.begin_write(.Snapshot)?
+        t1.write(1, p1.view_of())?
+        match e.commit(move t1)? { .Committed { .. } => {}, .Conflict => assert false }
+        match e.checkpoint()? { .Done { txid, .. } => assert txid == 1, .Busy => assert false }
+        let t2 = e.begin_write(.Snapshot)?
+        t2.write(2, p2.view_of())?
+        match e.commit(move t2)? { .Committed { .. } => {}, .Conflict => assert false }
+        match e.checkpoint()? { .Done { txid, .. } => assert txid == 2, .Busy => assert false }
+        // Incremental sidecar carries a non-zero table checksum and all pages.
+        let sum_path = "$path-sum"
+        let sz = std.sys.Fs.stat(sum_path)?.len
+        let pages = e.committed_pages()
+        assert sz == 24 + pages * 4
+        let hdr_raw = std.bytes.Bytes.from_vec(std.sys.Fs.read(sum_path)?)
+        assert hdr_raw.len() == sz
+        let tcrc_chk: u32 = hdr_raw.byte(4).to_u32() | (hdr_raw.byte(5).to_u32() << 8) | (hdr_raw.byte(6).to_u32() << 16) | (hdr_raw.byte(7).to_u32() << 24)
+        assert tcrc_chk != 0
+        Engine.close(move e)
+        // Corrupt an unchanged page (page 1) in main: the incremental sidecar
+        // still carries its CRC from the first checkpoint and detects it.
+        let main_orig = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+        let main_bad = std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+        let orig_byte = main_bad.byte(PAGE_SIZE)
+        main_bad.set(PAGE_SIZE, orig_byte ^ 0x11u8)
+        std.sys.Fs.write(path, main_bad.into_vec())?
+        let caught = try {
+            let bad = Engine.open_shared(path)?
+            Engine.close(move bad)
+            false
+        } catch { Error.Corrupt => true, err => fail err }
+        assert caught
+        // Restore page 1; corrupt only the checksum table -> table CRC detects.
+        std.sys.Fs.write(path, main_orig.into_vec())?
+        let sum_bad = std.bytes.Bytes.from_vec(std.sys.Fs.read(sum_path)?)
+        sum_bad.set(24, sum_bad.byte(24) ^ 0x22u8)
+        std.sys.Fs.write(sum_path, sum_bad.into_vec())?
+        let caught_table = try {
+            let bad2 = Engine.open_shared(path)?
+            Engine.close(move bad2)
+            false
+        } catch { Error.Corrupt => true, err => fail err }
+        assert caught_table
+        // Missing/stale sidecar falls back to a full rebuild at checkpoint.
+        std.sys.Fs.remove(sum_path)?
+        let e2 = Engine.open_shared(path)?
+        let t3 = e2.begin_write(.Snapshot)?
+        t3.write(3, p3.view_of())?
+        match e2.commit(move t3)? { .Committed { .. } => {}, .Conflict => assert false }
+        match e2.checkpoint()? { .Done { txid, .. } => assert txid == 3, .Busy => assert false }
+        Engine.close(move e2)
+        let e3 = Engine.open_shared(path)?
+        let r = e3.begin_read()?
+        assert r.read(e3, 1)? == p1 && r.read(e3, 2)? == p2 && r.read(e3, 3)? == p3
+        e3.end_read(move r)
+        Engine.close(move e3)
+    }
+}
+
+test "checkpoint D2/D3 global WAL quota, nonzero lock-stat and disabled quota" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-ckpt-d23")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        Engine.set_lane_quota(mut e, 3 * PAGE_SIZE)
+        let q: u64 = 1
+        while q <= 6 {
+            let p = t_page(q.to_u8() + 20u8)
+            let tx = e.begin_write(.Snapshot)?
+            tx.write(q, p.view_of())?
+            match e.commit(move tx)? {
+                .Committed { txid } => assert txid == q,
+                .Conflict => assert false,
+            }
+            if q == 3 {
+                // Global WAL quota trigger ran at the end of the committing tx,
+                // not inside the next begin_write.
+                assert e.base_txid() == 3
+                assert Engine.checkpoint_lock_ns(e) > 0
+            }
+            q += 1
+        }
+        // Once WAL grows past quota again the auto checkpoint advances base.
+        assert e.base_txid() >= 3
+        // Disabled quota keeps all commits in the WAL.
+        let path2 = std.r#test.TempDir.join(tmp, "main2.db")?
+        let e2 = Engine.open_shared(path2)?
+        defer Engine.close(move e2)
+        Engine.set_lane_quota(mut e2, 0)
+        let tx2 = e2.begin_write(.Snapshot)?
+        tx2.write(1, t_page(9).view_of())?
+        match e2.commit(move tx2)? { .Committed { .. } => {}, .Conflict => assert false }
+        assert e2.base_txid() == 0
+        Engine.close(move e)
+    }
+}

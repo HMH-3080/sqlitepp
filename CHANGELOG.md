@@ -61,6 +61,15 @@ releases.
   refuses pages that had a committed FREE version. Queue conflicts at 16
   writers drop ~0.9 → ~0.12/tx with throughput ~6.5–7k → ~10–11k tx/s
   (`--bench-mw2 queue` ~13.3k → ~21k tx/s).
+- Checkpoint D phase (D1-D3): incremental `<path>-sum` sidecar updates
+  from rewritten pages with a CRC-32 table checksum (full rebuild fallback
+  on missing/stale sidecars); global WAL footprint auto-checkpoint quota
+  checked after commits with non-blocking `<path>-sum` flock election (no
+  checkpoint inside `begin_write`); split shared checkpoints materializing
+  horizon H0 pages outside the main lock and writing only the `(H0, H]`
+  delta + fsync + WAL reset under the lock; `.stats` exposes `ckpt_lock_ns`.
+  `ckpt_probe` at 82.5 MB improves ≈49.6 → 26.1 ms and becomes flat in
+  database size; measured main-lock time 2.24 ms at 103 MB.
 - Strict types phase 2 (F2 steps 5-12): `DATE`/`TIME`/`TIMESTAMP` strict
   fixed-width UTC text types with calendar validation and offset-to-UTC
   normalization; `date/time/datetime/julianday/unixepoch/strftime` SQL

@@ -36,7 +36,7 @@ Sqlite++ takes the optimistic route:
 - **Snapshot transactions** + optimistic page-level conflict validation.
 - **Row-level leaf merge** for disjoint inline row updates on the same leaf page.
 - **Parallel commit staging** into per-writer lane files, published through a short process-shared spin/futex lock with group-commit-friendly WAL sync outside the lock.
-- **Online incremental checkpoint** at the oldest active snapshot horizon, with WAL compaction, lane GC, and automatic lane quotas.
+- **Online incremental checkpoint** at the oldest active snapshot horizon, with WAL compaction, lane GC, incremental CRC sidecar updates, split materialization outside the main lock, and a global WAL auto-checkpoint quota (try-lock elected).
 - **Embedded drivers**: stateful C ABI, Python DB-API 2.0, Node (N-API), Go (cgo).
 
 ---
@@ -222,7 +222,7 @@ node --test node/test/sqlpp.test.mjs
 - 4096-byte pages, WAL v2 with per-record CRC-32 + commit records, torn-tail/header recovery, snapshot reads; a readable WAL header from an unsupported WAL version, page size or format stamp is refused with an explicit error instead of being reset.
 - Optimistic multi-writer commits (`Snapshot` / `Serializable`), first-committer page validation, Snapshot leaf merge for disjoint inline row updates on a shared leaf.
 - Main-file checksum sidecar (`-sum`, per-page CRC), poisoned-handle state on IO failures, directory fsync on open.
-- Online/incremental checkpoint at the oldest active snapshot horizon, compact WAL tail + consolidated lane file, snapshot-epoch lane GC, lane quota with automatic checkpoint (default 64 MiB).
+- Online/incremental checkpoint at the oldest active snapshot horizon, compact WAL tail + consolidated lane file, snapshot-epoch lane GC, global WAL quota with try-lock elected automatic checkpoint (default 64 MiB). Checkpoint materializes horizon pages outside the main lock (`-sum` updated incrementally from written pages, tables checksummed), then takes the lock only for the `(H0, H]` delta + fsync + WAL reset; `.stats` reports `ckpt_lock_ns`.
 - **Shared WAL-direct commits** (default): dirty pages are appended as full WAL page records under the publish lock and covered by one group WAL fsync, eliminating per-writer lane fsync; legacy per-writer append-only lane files (`-lane-<id>`) remain supported opt-in (`Engine.set_wal_direct/e,false`) with CRC-32 payloads verified on open/recovery/runtime reads. Process-shared hybrid spin/futex lock (`-shm`, v3 layout with shared freelist/returned-page stacks) with flock fallback on virtual FS; 1024-slot shm snapshot registry + file-backed `-meta` (v2) fallback for SimFs tests; shared freed pages are linked and published under the commit lock instead of as validated page-0 writes.
 - **Explicit cross-process leader/follower WAL group commit**: writers register WAL ends under the publish lock; one elected process fsyncs for all pending writers and wakes followers via a shm futex; sync failures poison callers; checkpoints flush pending WAL durability before rotating the WAL inode. Dead-owner recovery treats zombie PIDs as dead (`/proc/<pid>/stat` state `Z`). Sync modes are configurable via Engine/Db/C ABI/Python (`FULL` default, `NORMAL` skips per-commit WAL fsync, `OFF` skips commit fsyncs; checkpoints still sync main/WAL/sum); `--bench-profile` reports per-stage commit breakdown (lane write/sync, lock, refresh, publish, WAL sync).
 
