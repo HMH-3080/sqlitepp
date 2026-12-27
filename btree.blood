@@ -421,6 +421,17 @@ priv fn effective_free_head(e: view Engine, mut tx: WriteTx) -> u64 needs { std.
 /// allocation needs the pages, and at `Engine.commit` so committed frees
 /// and pulls are never orphaned. No-op when nothing is pending or pulled.
 pub fn btree_flush_free_pending(e: view Engine, mut tx: WriteTx) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if e.shared {
+        // Shared mode keeps freed pages in the transaction until commit,
+        // where they are linked and published to the shared freelist under
+        // the commit lock; VACUUM drops them because it rebuilds densely.
+        tx.free_pending = []
+        tx.free_batch = []
+        tx.free_batch_pos = 0
+        tx.free_batch_succ = 0
+        tx.free_batch_active = false
+        return
+    }
     if tx.free_pending.len() == 0 && !tx.free_batch_active { return }
     let old_head = effective_free_head(e, mut tx)?
     let cv = tx.read(e, 0)?
@@ -458,6 +469,14 @@ pub fn btree_flush_free_pending(e: view Engine, mut tx: WriteTx) -> () needs { s
 /// so concurrent allocations from the same freelist head conflict at
 /// commit (first committer wins).
 pub fn btree_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if e.shared {
+        // Freed pages of this transaction are published at commit (never
+        // reused in the same transaction), so every reuse crosses a committed
+        // FREE-page version and cannot confuse leaf-merge conflict resolution.
+        let claimed = Engine.claim_shared_free_page(e, mut tx)?
+        if claimed != 0 { return claimed }
+        return extend_btree_page(e, mut tx)?
+    }
     if tx.free_batch_active && tx.free_batch_pos < tx.free_batch.len() {
         let id = tx.free_batch[tx.free_batch_pos]
         tx.free_batch_pos += 1
@@ -515,7 +534,7 @@ pub fn btree_alloc_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.
 priv fn free_btree_page(e: view Engine, mut tx: WriteTx, page_id: u64) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if page_id == 0 { fail Error.Corrupt }
     tx.free_pending.push(page_id)
-    if tx.free_pending.len() >= FREELIST_FLUSH_AT {
+    if !e.shared && tx.free_pending.len() >= FREELIST_FLUSH_AT {
         btree_flush_free_pending(e, mut tx)?
     }
 }

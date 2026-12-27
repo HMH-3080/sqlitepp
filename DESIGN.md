@@ -285,8 +285,29 @@ ORDER BY and UPDATE/DELETE WHERE; it shadows only when the table has no
 real column with that name, uses the same rowid order key as storage, and
 is omitted from `SELECT *`. Auto-commit retries restore the pre-statement
 rowid on conflict exhaustion. Tests: 137 Blood + 22 Python + 9 Node + 10 Go;
-differential 77 statements x 4 seeds. E2 complete; C2b (published freelist
-head) next.
+differential 77 statements x 4 seeds. E2 complete.
+
+Pass 4 C2b (shared freelist stacks in shm): shm v3 appends a 65536-entry
+chain-ordered free stack, a 4096-entry returned-claims stack, and a reset
+generation to the layout (file grows to 593920 bytes; earlier offsets
+unchanged, pre-C2b shm files extended in place). Shared-mode
+`btree_alloc_page` claims one free page at a time from the ret stack /
+chain stack under the main lock (`Engine.claim_shared_free_page`), falling
+back to the batched fresh-id allocator; freed pages stay in the
+transaction's pending list until commit (never reused in the same
+transaction) and are stamped/linked under the commit lock inside the
+publish path (`prepare_shared_freelist`), which merges the new freelist
+head into the latest page-0 catalog bytes and injects those page records
+after conflict resolution. The shared stacks are mutated only after the
+WAL/index commit succeeds (`finish_shared_freelist`), so a failed write can
+never expose live pages as free; rolled-back/conflicted claims return to
+the ret stack (generation-checked), VACUUM clears the stacks, and opening
+with no active snapshots rebuilds the stack from the committed page-0
+chain. Leaf-merge conflict resolution now refuses pages whose version
+history contains a committed FREE page, preventing a reused page id from
+merging an old snapshot's rows into a new tree. Tests: 138 Blood (+1
+shared freelist reuse across connections, rollback return, shared VACUUM
+and reopen). Measurements in `BENCHMARKS.md` (Pass 4 phase C2b).
 
 Done in M4zg (atomic SQL-level restore + shared checkpoint checksum tests):
 

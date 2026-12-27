@@ -841,14 +841,14 @@ test "shm lock recovers from a dead owner pid" {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-dead")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "lock.shm")?
-        let initb = std.bytes.Bytes.zeroed(40960)
+        let initb = std.bytes.Bytes.zeroed(593920)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         let raw = std.os.into_raw(move fd)
         defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, 40960)
+        let ptr = ShmLockSys.map(raw, 593920)
         assert ptr != 0
-        defer { let _ = ShmLockSys.unmap(ptr, 40960) }
+        defer { let _ = ShmLockSys.unmap(ptr, 593920) }
         let _ = ShmLockSys.init(ptr)
         assert ShmLockSys.lock(ptr) == 0
         assert ShmLockSys.unlock(ptr) == 0
@@ -1220,5 +1220,72 @@ test "freelist batches: freed pages are reused without file growth" {
         assert Db.page_count(db) == pages2
         let (_, rows) = t_rows(db.exec("SELECT COUNT(*) FROM t")?)?
         assert t_is_int(rows[0][0], 200)
+    }
+}
+
+test "shared freelist: reuse across connections, rollback return and VACUUM reset" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-freelist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open_shared(path)?
+        t_changed(db.exec("CREATE TABLE sf (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")?)?
+        let pad = t_long_text(300)
+        let n: u64 = 1
+        while n <= 150 {
+            t_changed(db.exec("INSERT INTO sf VALUES (${n}, '${pad}')")?)?
+            n += 1
+        }
+        match Db.checkpoint(mut db)? { .Done { .. } => {}, .Busy => assert false }
+        let pages_full = Db.page_count(db)
+        assert pages_full > 20
+        // Large delete frees leaf pages through the shared stack.
+        t_changed(db.exec("DELETE FROM sf WHERE id > 40")?)?
+        let pages_deleted = Db.page_count(db)
+        // A second connection reuses freed pages without growing the file.
+        let db2 = Db.open_shared(path)?
+        let m: u64 = 1
+        while m <= 60 {
+            t_changed(db2.exec("INSERT INTO sf VALUES (${1000 + m}, '${pad}')")?)?
+            m += 1
+        }
+        assert Db.page_count(db2) <= pages_deleted
+        let (_, rows) = t_rows(db2.exec("SELECT COUNT(*) FROM sf")?)?
+        assert t_is_int(rows[0][0], 100)
+        // A rolled-back transaction that claimed freelist pages returns them
+        // safely; later writes still reuse pages and keep the tree intact.
+        let tx = db.begin_tx(.Snapshot)?
+        t_changed(tx.exec(mut db, "DELETE FROM sf WHERE id > 10")?)?
+        let k: u64 = 1
+        while k <= 80 {
+            t_changed(tx.exec(mut db, "INSERT INTO sf VALUES (${2000 + k}, '${pad}')")?)?
+            k += 1
+        }
+        db.rollback_tx(move tx)
+        let (_, rb) = t_rows(db.exec("SELECT COUNT(*) FROM sf")?)?
+        assert t_is_int(rb[0][0], 100)
+        Db.close(move db2)
+        // VACUUM in shared mode clears the shared freelist and compacts; a
+        // reopen rebuilds the stack from the committed page-0 chain.
+        t_changed(db.exec("VACUUM")?)?
+        match Db.checkpoint(mut db)? { .Done { .. } => {}, .Busy => assert false }
+        let compacted = Db.page_count(db)
+        assert compacted < pages_full
+        Db.close(move db)
+        let db3 = Db.open_shared(path)?
+        defer Db.close(move db3)
+        let (_, rr) = t_rows(db3.exec("SELECT id FROM sf ORDER BY id")?)?
+        assert rr.len() == 100
+        assert t_is_int(rr[0][0], 1) && t_is_int(rr[99][0], 1060)
+        assert Db.integrity_check(mut db3)?[0..3] == "ok:"
+        t_changed(db3.exec("DELETE FROM sf WHERE id > 20")?)?
+        let q: u64 = 1
+        while q <= 30 {
+            t_changed(db3.exec("INSERT INTO sf VALUES (${3000 + q}, '${pad}')")?)?
+            q += 1
+        }
+        assert Db.page_count(db3) <= compacted
+        let (_, rc) = t_rows(db3.exec("SELECT COUNT(*) FROM sf")?)?
+        assert t_is_int(rc[0][0], 50)
     }
 }

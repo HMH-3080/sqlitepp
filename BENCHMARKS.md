@@ -977,6 +977,42 @@ remain in the layout unused. Revisit FIFO only under a lock redesign
 that keeps a barging fast path (e.g. ticketed wakeup with spin barging
 bounded by queue length) — measured, not assumed. 135 tests green.
 
+### Pass 4 phase C2b (2026-12-27): shared freelist stacks in shm
+
+The freelist head and free-page stack move out of optimistic page-0
+validation into the append-only shm v3 layout (593920 bytes: 65536-id
+chain-ordered free stack, 4096-id returned-claims stack, reset
+generation). Shared `btree_alloc_page` pops one unique page per claim
+under the main lock (ret stack first, then chain stack) and falls back to
+the batched fresh-id allocator; freed pages stay deferred in the
+transaction (never reused inside the same transaction) and are stamped
+into the WAL as `FREE` page records under the commit lock, with the new
+head merged into the latest page-0 catalog after conflict resolution. The
+shm stacks are mutated only after the WAL/index commit succeeds, so a
+failed write cannot expose live pages; conflicted/rolled-back claims
+return to the ret stack, VACUUM clears the stacks, and opening with no
+active snapshots rebuilds the stack from the committed page-0 chain.
+Leaf-merge validation rejects any page whose version history contains a
+committed `FREE` version, closing the old-snapshot merge hazard on reused
+page ids.
+
+Results (same host tmpfs, 16 writers):
+
+| Metric | Before (B3 baseline window) | After C2b |
+|---|---:|---:|
+| `mw_probe queue` conflicts/tx | 0.87–0.99 | **0.12** (repeat 8 median, ~412/3200) |
+| `mw_probe queue` tx/s | 6,550–7,000 | **~10,100** |
+| `--bench-mw2 queue` conflicts/tx | 0.74–0.89 | **0.092–0.10** (443–478/4800, 3 runs) |
+| `--bench-mw2 queue` tx/s | 13,099–13,529 | **20,450–21,276** |
+
+Acceptance met (`queue` ≤0.4 conflicts/tx and ≥8,000 tx/s). Verification
+L0–L4 green: 138 Blood tests (+1 shared freelist reuse/rollback/VACUUM),
+lint 0, header identical, differential 77 statements × 4 seeds, drivers
+22 Python + 9 Node + 10 Go, C examples, soak tmpfs (8×3 s balance intact),
+`perf_gate` PASS, `mw_probe` all workloads PASS. Space limit: stacks cap
+overflowing frees and returned claims as orphaned pages until VACUUM; a
+crash while other writers are active can leak claimed ids the same way.
+
 ### Pass 4 phase E1a (2026-12-26): typed Conflict/Busy errors + C API mapping
 
 `Error` gains `Conflict` (optimistic commit lost validation, or

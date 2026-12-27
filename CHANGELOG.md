@@ -42,6 +42,16 @@ releases.
 - `--bench-profile` commit breakdown reports `crc`, `wal_write` and `idx_write`
   time spent inside the publish lock (WAL batch checksum/assembly, WAL append,
   WAL-index append).
+- Shared freelist published in shm (Pass 4 C2b): a 65536-entry free-page
+  stack and 4096-entry returned-claims stack in the append-only shm v3
+  layout (593920 bytes); shared allocations pop unique pages under the
+  main lock, freed pages are stamped/linked and the page-0 freelist head is
+  merged into the WAL commit under the commit lock, claims return on
+  rollback/conflict, VACUUM clears the stacks, and open rebuilds them from
+  the committed page-0 chain when no snapshot is active. Leaf merge now
+  refuses pages that had a committed FREE version. Queue conflicts at 16
+  writers drop ~0.9 → ~0.12/tx with throughput ~6.5–7k → ~10–11k tx/s
+  (`--bench-mw2 queue` ~13.3k → ~21k tx/s).
 - Rowid API (Pass 4 E2): per-connection `Db.last_insert_rowid()`, C ABI
   `sqlpp_last_insert_rowid`, SQL scalar function `last_insert_rowid()`, and
   the hidden virtual `rowid` column (with `oid`/`_rowid_` aliases and
