@@ -825,3 +825,18 @@ Done in Pass 4 P1b (read-heavy gap pass):
 - **Driver/C ABI**: `sqlpp_schema_version(conn)` exposes a monotonic schema version bumped on local DDL and when a loaded catalog's rendered DDL schema fingerprint changes (peer DDL); Python caches column names/description per SQL+schema version and skips metadata work for columnless statements. Added `sqlpp_fetch_row_pack(stmt, out)` returning a packed current row and advancing the cursor (with has-more flag; retries buffer growth safely) to replace per-column type/value calls and extra `sqlpp_step` calls. Python `Cursor` uses slots, `Connection.execute` executes under one lock, `fetchall` consumes rows in one loop, and `lastrowid` resolves lazily. Header regenerated (`include/sqlpp.h`).
 - **Tests/docs**: 149 Blood tests (+1 read-path regression suite covering correlated indexes, ordered INNER/LEFT LIMIT joins, hash grouping/NULL aggregates, simple-select qualified/UUID/DECIMAL, schema version, unchanged/changed indexed UPDATE; +1 shared-freelist snapshot-claim regression). Differential 85×4, Python 23, Node 10, Go 11, soak and perf gate green. Measurements in `BENCHMARKS.md`: paired 4×5,000-request median of 3 2,965→5,988 req/s (~2.02×; ratio vs SQLite3 0.24×→0.49×), read p50 0.65→0.14 ms, read p95 8.48→5.15 ms, write p50 0.31→0.19 ms. Exact 60-second reruns with enlarged default datasets (5,000 accounts / 1,000 products / 5,000 seed orders for Python/Go; FastAPI 10,000 accounts) and tuned workers (Python NVMe 12, tmpfs 4): Go 975 vs 325 req/s (3.00×), Python NVMe 1,104 vs 306 (3.61×), FastAPI 2,012 vs 285 (7.06×), tmpfs mixed 1,414 vs 2,260 (0.63×, growing orders table); conflicts fell markedly (mixed 2,371→17, Python NVMe 5,112→55, Go retries 4,932→2,061).
 - **60 s verification fix**: exact 60-second shared runs exposed a pre-existing freelist reuse race — a page freed after a transaction's snapshot could be claimed by that transaction, so snapshot reads of old leaves referencing it as an overflow head returned dirty bytes (`corrupt database`). `Engine.claim_shared_free_page` now reuses only pages already FREE at the claimant's snapshot (bounded scan; deferred pages restored to the ret stack; candidate test outside the main lock).
+
+Pass 5 phase 1 (lock-free snapshot registry + read fast path): shm v4 appends
+`ckpt_state` and `snap_ctrl[1024]` (state/owner pid/generation CAS words;
+old offsets unchanged, shm file 602112 bytes). `sqlpp_shm_snap_claim/release/
+min_active/any_active` are lock-free; dead owners are reclaimed per slot;
+`sqlpp_shm_snap_claim_safe` releases the slot and returns a retry sentinel if
+a checkpoint transition or epoch change raced the claim.
+`shared_checkpoint_split` wraps phase 3 in `ckpt_begin`/`ckpt_end`.
+`Engine.begin_read`/`begin_write` use a lock-free pin when the engine's
+`(last_txid, wal_end, epoch)` equals the published shm frontier; `end_read` and
+shared rollback release lock-free (main lock only for lane GC / returned
+freelist claims). File `-meta`/`-snaps` fallback paths stay locked. Results:
+`--bench-scaling 2000` 16w **50,910→71,786 tx/s (+41%)**, profile 16w
+**49,580→72,427 tx/s** with begin **95→1–4 µs**, mixed readers
+**39,574→270,547 sel/s (6.8×)**; commit publish lock remains for Phase 2.

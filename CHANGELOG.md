@@ -106,6 +106,21 @@ releases.
 
 ### Changed
 
+- Lock-free shared snapshot registry and read/begin fast path (Pass 5 phase 1):
+  shm v4 appends per-slot CAS control words (state/owner/pid/generation) and a
+  checkpoint transition marker (`602112`-byte shm file, old offsets unchanged);
+  snapshot claim/release/min-active/any-active no longer require the main lock,
+  dead-owner slots are reclaimed per slot, and `sqlpp_shm_snap_claim_safe`
+  re-validates checkpoint/epoch after claiming (releasing and retrying on a
+  race). `shared_checkpoint_split` marks phase 3 with `ckpt_begin`/`ckpt_end`.
+  `Engine.begin_read`/`begin_write` take a lock-free pin when the engine is
+  already at the published `(last_txid, wal_end, epoch)` frontier; `end_read`
+  and shared rollback release lock-free. Median-of-3 tmpfs `--bench-scaling
+  2000` at 16 workers improved **50,910→71,786 tx/s (+41%, 55%→74% of 1
+  worker)**; `--bench-profile 16` **49,580→72,427 tx/s** with `begin_tx` avg
+  **95→1–4 µs**; `--bench-mw2` mixed readers **39,574→270,547 sel/s (6.8×)**.
+  The commit publish lock remains (~140 µs wait at 16 workers, Phase 2 next).
+  Tests: 151 Blood (+2 lock-free registry and checkpoint-race stress tests).
 - Read-heavy path optimization pass: correlated outer-column predicates now
   feed the base-table index planner; single INNER/LEFT PK joins with an ordered
   base index and LIMIT stop early; single-integer GROUP BY uses a hash map and

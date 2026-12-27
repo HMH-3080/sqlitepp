@@ -1847,3 +1847,43 @@ PASS (Sqlite++ ~3,100 req/s with the enlarged default dataset vs min 600), and
 the landing-page build PASS. `BenchmarkTabs.astro`, `README.md`, and the example
 READMEs carry the P1c numbers; Express strong-stress rows remain the historical
 5 s 3,000-account run.
+
+### Pass 5 phase 1 (2026-12-27): lock-free snapshot registry + lock-free read/begin fast path
+
+Shm v4 appends lock-free snapshot-slot control words (`snap_ctrl[1024]`
+with state/owner/pid/generation CAS transitions) plus a checkpoint transition
+marker (`ckpt_state`); the file grows to 602112 bytes (old offsets unchanged).
+`sqlpp_shm_snap_claim`/`release`/`min_active`/`any_active` no longer require
+the main lock; dead-owner slots are reclaimed per-slot. The new
+`sqlpp_shm_snap_claim_safe` validates `ckpt_state` and the epoch after
+claiming (returning a retry sentinel and releasing the slot on a race), and
+`shared_checkpoint_split` marks phase 3 with `ckpt_begin`/`ckpt_end`.
+`Engine.begin_read`/`begin_write` take a lock-free pin fast path when the
+engine's `(last_txid, wal_end, epoch)` already matches the published shm
+frontier; `Engine.end_read` and shared `rollback_return_cache` release
+lock-free (main lock only for rare lane GC / returned freelist claims).
+The file-backed `-meta`/`-snaps` fallback path is unchanged.
+
+Measured on the same 12-core tmpfs host, baseline `7f88893` vs Phase 1 binary,
+median of 3:
+
+| workload | baseline | Phase 1 | change |
+|---|---:|---:|---:|
+| `--bench-scaling 2000` 1w | 92,877 tx/s | 97,086 tx/s | +4.5% |
+| `--bench-scaling 2000` 2w | 77,821 (84%) | 90,187 (93%) | +15.9% |
+| `--bench-scaling 2000` 4w | 75,313 (81%) | 96,324 (99%) | +27.9% |
+| `--bench-scaling 2000` 8w | 63,085 (68%) | 82,363 (85%) | +30.6% |
+| `--bench-scaling 2000` 16w | 50,910 (55%) | 71,786 (74%) | **+41.0%** |
+| `--bench-profile 16 2000` | 49,580 tx/s, begin 95 µs | 72,427 tx/s, begin 1–4 µs | **+46.1%** |
+| `--bench-mw2 16 300` mixed readers | 23,188 tx/s, 39,574 sel/s | 26,148 tx/s, 270,547 sel/s | readers **6.8×** |
+
+`--bench-profile 16 2000` commit breakdown after Phase 1: `begin_tx` avg 1–4 µs
+(was 92–98 µs), commit_tx ~150–160 µs dominated by lock wait (~140 µs) — the
+commit publish lock remains the next bottleneck (Phase 2, not yet done).
+Verification: `blood check`, `blood lint *.blood` (0 findings), 151 Blood tests
+(2 new: lock-free registry capacity/ABA/epoch/checkpoint/dead-owner stress and
+lock-free read fast path across checkpoint races), differential 85 statements ×
+4 seeds, 23 Python + 10 Node + 11 Go driver tests, C ABI examples and header
+identical, tmpfs soak (8 workers × 3 s, balance conserved), `perf_gate` PASS
+(2,925 req/s, min 600).
+

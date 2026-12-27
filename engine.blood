@@ -40,7 +40,11 @@ pub shareable extern service ShmLockSys {
     fn pub_last_txid(ptr: u64) -> u64 = "sqlpp_shm_pub_last_txid";
     fn pub_wal_end(ptr: u64) -> u64 = "sqlpp_shm_pub_wal_end";
     fn snap_claim(ptr: u64, hint: u64, epoch: u64, txid: u64, token: u64, pid: u64) -> u64 = "sqlpp_shm_snap_claim";
+    fn snap_claim_safe(ptr: u64, hint: u64, epoch: u64, txid: u64, token: u64, pid: u64) -> u64 = "sqlpp_shm_snap_claim_safe";
     fn snap_release(ptr: u64, slot: u64, token: u64) -> i32 = "sqlpp_shm_snap_release";
+    fn ckpt_begin(ptr: u64) -> i32 = "sqlpp_shm_ckpt_begin";
+    fn ckpt_end(ptr: u64) -> i32 = "sqlpp_shm_ckpt_end";
+    fn ckpt_active(ptr: u64) -> u64 = "sqlpp_shm_ckpt_active";
     fn snap_min_active(ptr: u64) -> u64 = "sqlpp_shm_snap_min_active";
     fn snap_any_active(ptr: u64) -> u64 = "sqlpp_shm_snap_any_active";
     fn sync_register(ptr: u64, epoch: u64, prev_end: u64, end: u64) -> i32 = "sqlpp_shm_sync_register";
@@ -95,7 +99,7 @@ priv const WAL_IDX_KIND_LANE: u64 = 3
 priv const LANE_MAGIC: u64 = 0x314e_4c50_5051_4c53
 priv const LANE_VERSION: u64 = 2
 priv const LANE_HEADER_SIZE: u64 = 64
-priv const SHM_FILE_SIZE: u64 = 593920
+priv const SHM_FILE_SIZE: u64 = 602112
 priv const SHM_META_MAGIC: u64 = 0x3154_454d_5050_5153
 priv const SHM_META_VERSION: u64 = 2
 priv const SHM_META_FILE_SIZE: u64 = 2096
@@ -292,6 +296,9 @@ pub struct Engine {
     priv wal_direct: bool
     /// Cached snapshot-registry slot to try first (avoids scanning 6 KiB per tx).
     priv snap_hint: u64
+    /// Per-engine random seed so snapshot tokens stay unique across engines in
+    /// the same process (ABA protection for lock-free slot release).
+    priv snap_seed: u64
     priv stat_merged_commits: u64
     priv stat_conflict_commits: u64
     /// Page cache handed back from the most recently consumed transaction
@@ -1160,17 +1167,23 @@ priv fn pid_alive(pid: u32) -> bool needs { ShmLockSys } {
     ShmLockSys.pid_alive(pid) != 0
 }
 
-/// Takes a free slot in the shared snapshot registry for `txid`, writes it
-/// under the registry lock, and answers `(slot, token)`.
+/// Next unique snapshot token for this engine (per-engine random seed avoids
+/// cross-engine collisions inside one process; used for ABA-safe release).
+priv fn next_snap_token(mut e: Engine) -> u64 {
+    let token = e.snap_seed + e.next_handle
+    e.next_handle += 1
+    token
+}
+
+/// Takes a free slot in the shared snapshot registry for `txid` and answers
+/// `(slot, token)`. The shm registry is lock-free; the file fallback path
+/// still assumes the caller holds the shared main lock.
 priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    // Caller holds the shared main lock; all snap-registry mutations use that
-    // same lock (removing a second flock acquisition from begin/commit).
     let pid = std.os.current_pid()
     if e.shm_ptr != 0 {
-        let token = e.next_handle
+        let token = next_snap_token(mut e)
         let claimed = ShmLockSys.snap_claim(e.shm_ptr, e.snap_hint, e.epoch, txid, token, pid.to_u64())
         if claimed == std.u64.MAX { fail Error.Busy }
-        e.next_handle += 1
         e.snap_hint = claimed
         return (claimed, token)
     }
@@ -1215,8 +1228,7 @@ priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs
     }
     if !found { fail Error.Busy }
     e.snap_hint = slot
-    let token = e.next_handle
-    e.next_handle += 1
+    let token = next_snap_token(mut e)
     let slot_bytes = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
     slot_bytes.put_u32_le(0, 1)
     slot_bytes.put_u32_le(4, pid)
@@ -2078,6 +2090,7 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         sync_mode: SyncMode.Full,
         wal_direct: shared,
         snap_hint: SNAP_SLOTS,
+        snap_seed: ShmLockSys.random_u64() | 1u64,
         stat_merged_commits: 0,
         stat_conflict_commits: 0,
         last_tx_cache: .None,
@@ -2288,11 +2301,70 @@ pub fn Engine.is_poisoned(e: view Engine) -> bool { e.poisoned }
 /// The page count visible at `snapshot`.
 pub fn Engine.snapshot_pages(e: view Engine, snapshot: u64) -> u64 { pages_at(e, snapshot) }
 
+/// Claims a lock-free snapshot pin when this engine is already at the latest
+/// published frontier and no checkpoint transition/epoch change raced the
+/// claim. Returns `.None` to fall back to the locked refresh path.
+priv fn fast_snapshot_pin(mut e: Engine) -> Option<(u64, u64)> needs { ShmLockSys } {
+    if e.shm_ptr == 0 { return .None }
+    let ep = e.epoch
+    let l1 = ShmLockSys.pub_last_txid(e.shm_ptr)
+    let w = ShmLockSys.pub_wal_end(e.shm_ptr)
+    let l2 = ShmLockSys.pub_last_txid(e.shm_ptr)
+    if l1 != l2 || l1 != e.last_txid || w != e.wal_end { return .None }
+    if ShmLockSys.epoch(e.shm_ptr) != ep { return .None }
+    if ShmLockSys.ckpt_active(e.shm_ptr) != 0 { return .None }
+    let token = next_snap_token(mut e)
+    let pid = std.os.current_pid()
+    let slot = ShmLockSys.snap_claim_safe(e.shm_ptr, e.snap_hint, ep, e.last_txid, token, pid.to_u64())
+    if slot == std.u64.MAX || slot == std.u64.MAX - 1 { return .None }
+    e.snap_hint = slot
+    .Some((slot, token))
+}
+
+/// Builds a fresh optimistic write transaction at `snapshot`.
+priv fn new_write_tx(snapshot: u64, handle: u64, mode: Isolation, slot: u64, token: u64) -> WriteTx {
+    WriteTx {
+        snapshot,
+        handle,
+        mode,
+        max_page: 0,
+        dirty: Map.new(),
+        reads: Set.new(),
+        snap_slot: slot,
+        snap_token: token,
+        cache: PageCache.new(),
+        cache_hits: 0,
+        cache_misses: 0,
+        trim_pages: .None,
+        alloc_next: 0,
+        alloc_end: 0,
+        alloc_epoch: 0,
+        free_batch: [],
+        free_batch_pos: 0,
+        free_batch_succ: 0,
+        free_batch_active: false,
+        free_pending: [],
+        free_claimed: [],
+        free_claim_gen: 0,
+        merged_pages: [],
+    }
+}
+
 /// Pins a read snapshot. Release it with `Engine.end_read` so checkpoints can
-/// advance past it. Shared engines refresh the index from the WAL first.
+/// advance past it. Shared engines use a lock-free fast path when already
+/// current; otherwise they refresh the index from the WAL under the lock.
 pub fn Engine.begin_read(mut e: Engine) -> ReadTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.poisoned { fail Error.Io }
     if e.shared {
+        if e.shm_ptr != 0 {
+            match fast_snapshot_pin(mut e) {
+                .Some(pin) => {
+                    let (slot, token) = pin
+                    return ReadTx { snapshot: e.last_txid, handle: 0, snap_slot: slot, snap_token: token }
+                },
+                .None => {},
+            }
+        }
         shared_lock(e)?
         defer { shared_unlock(e) }
         let refresh_err: Option<Error> = try {
@@ -2315,9 +2387,21 @@ pub fn Engine.begin_read(mut e: Engine) -> ReadTx needs { std.sys.Fs, ShmLockSys
     ReadTx { snapshot: e.last_txid, handle: h, snap_slot: 0, snap_token: 0 }
 }
 
-/// Releases a read snapshot.
+/// Releases a read snapshot. The shm registry release is lock-free; the main
+/// lock is only taken for rare lane GC after a checkpoint.
 pub fn Engine.end_read(mut e: Engine, move r: ReadTx) needs { std.sys.Fs, ShmLockSys } {
     if e.shared {
+        if e.shm_ptr != 0 {
+            let _ = snap_release(e, r.snap_slot, r.snap_token)
+            if ShmLockSys.gc_limit(e.shm_ptr) > 1 {
+                let locked: bool = shared_lock_quiet(e)
+                if locked {
+                    maybe_gc_lanes(e)
+                    shared_unlock(e)
+                }
+            }
+            return
+        }
         let locked: bool = shared_lock_quiet(e)
         let _ = snap_release(e, r.snap_slot, r.snap_token)
         if locked {
@@ -2381,6 +2465,15 @@ pub fn ReadTx.read(r: ReadTx, e: view Engine, page: u64) -> Vec<u8> needs { std.
 pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.poisoned { fail Error.Io }
     if e.shared {
+        if e.shm_ptr != 0 {
+            match fast_snapshot_pin(mut e) {
+                .Some(pin) => {
+                    let (slot, token) = pin
+                    return new_write_tx(e.last_txid, 0, mode, slot, token)
+                },
+                .None => {},
+            }
+        }
         shared_lock(e)?
         defer { shared_unlock(e) }
         let refresh_err: Option<Error> = try {
@@ -2395,60 +2488,12 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             .None => {},
         }
         let (slot, token) = snap_register(mut e, e.last_txid)?
-        return WriteTx {
-            snapshot: e.last_txid,
-            handle: 0,
-            mode,
-            max_page: 0,
-            dirty: Map.new(),
-            reads: Set.new(),
-            snap_slot: slot,
-            snap_token: token,
-            cache: PageCache.new(),
-            cache_hits: 0,
-            cache_misses: 0,
-            trim_pages: .None,
-            alloc_next: 0,
-            alloc_end: 0,
-            alloc_epoch: 0,
-            free_batch: [],
-            free_batch_pos: 0,
-            free_batch_succ: 0,
-            free_batch_active: false,
-            free_pending: [],
-            free_claimed: [],
-            free_claim_gen: 0,
-            merged_pages: [],
-        }
+        return new_write_tx(e.last_txid, 0, mode, slot, token)
     }
     let h = e.next_handle
     e.next_handle += 1
     e.active.insert(h, e.last_txid)
-    WriteTx {
-        snapshot: e.last_txid,
-        handle: h,
-        mode,
-        max_page: 0,
-        dirty: Map.new(),
-        reads: Set.new(),
-        snap_slot: 0,
-        snap_token: 0,
-        cache: PageCache.new(),
-        cache_hits: 0,
-        cache_misses: 0,
-        trim_pages: .None,
-        alloc_next: 0,
-        alloc_end: 0,
-        alloc_epoch: 0,
-        free_batch: [],
-        free_batch_pos: 0,
-        free_batch_succ: 0,
-        free_batch_active: false,
-        free_pending: [],
-        free_claimed: [],
-        free_claim_gen: 0,
-        merged_pages: [],
-    }
+    new_write_tx(e.last_txid, h, mode, 0, 0)
 }
 
 /// Starts an optimistic write transaction carrying an existing validated page
@@ -2469,6 +2514,19 @@ pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> PageCach
         free_claimed, free_claim_gen, merged_pages: _,
     } = move tx
     if e.shared {
+        if e.shm_ptr != 0 {
+            let _ = snap_release(e, snap_slot, snap_token)
+            let needs_lock = free_claimed.len() > 0 || ShmLockSys.gc_limit(e.shm_ptr) > 1
+            if needs_lock {
+                let locked: bool = shared_lock_quiet(e)
+                if locked {
+                    return_shared_free_claims(e, free_claimed, free_claim_gen)
+                    maybe_gc_lanes(e)
+                    shared_unlock(e)
+                }
+            }
+            return cache
+        }
         let locked: bool = shared_lock_quiet(e)
         if locked { return_shared_free_claims(e, free_claimed, free_claim_gen) }
         let _ = snap_release(e, snap_slot, snap_token)
@@ -3557,6 +3615,16 @@ priv fn shared_checkpoint_split(mut e: Engine) -> CheckpointOutcome needs { std.
     // Phase 3: reacquire lock for delta (H0, H], fsync, checksum, WAL reset.
     let t3 = ShmLockSys.now_ns()
     shared_lock(e)?
+    let ckpt_flagged = false
+    defer {
+        if ckpt_flagged && e.shm_ptr != 0 { let _ = ShmLockSys.ckpt_end(e.shm_ptr) }
+        shared_unlock(e)
+    }
+    if e.shm_ptr != 0 {
+        let begin_rc: i32 = ShmLockSys.ckpt_begin(e.shm_ptr)
+        if begin_rc < 0 { fail Error.Io }
+        ckpt_flagged = true
+    }
     let phase3: Result<CheckpointOutcome, Error> = try {
         flush_pending_wal_sync(mut e)?
         refresh_locked(mut e)?
@@ -3598,7 +3666,6 @@ priv fn shared_checkpoint_split(mut e: Engine) -> CheckpointOutcome needs { std.
         }
     } catch { err => .Err(err) }
     let lock_ns3 = ShmLockSys.now_ns() - t3
-    shared_unlock(e)
     e.ckpt_lock_ns = lock_ns1 + lock_ns3
     match phase3 {
         .Ok(out) => out,
