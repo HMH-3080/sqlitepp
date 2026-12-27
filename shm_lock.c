@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <fcntl.h>
+#include <sys/random.h>
 typedef struct {
     uint32_t active;
     uint32_t owner;
@@ -41,10 +42,22 @@ typedef struct {
     uint32_t fifo_now_serving;
     uint64_t snap_epochs_hi[768];
     SqlppSnapSlot snap_slots[1024];
+    /* --- v3 additions (append-only; offsets above unchanged) ---
+       Explicit shared freelist stacks (caller holds the main shm lock):
+       `free_ids` is the chain-ordered free-page stack (top = array end);
+       `free_ret_ids` holds pages returned by failed/conflicted transactions
+       until a later commit re-links them into the durable page-0 chain. */
+    uint64_t free_gen;
+    uint64_t free_count;
+    uint64_t free_ret_count;
+    uint64_t free_ids[65536];
+    uint64_t free_ret_ids[4096];
 } SqlppShmLock;
 #define SQLPP_SHM_MAGIC 0x33504c505053484dULL
-#define SQLPP_SHM_LEN 40960ULL
+#define SQLPP_SHM_LEN 593920ULL
 #define SQLPP_SNAP_SLOTS 1024
+#define SQLPP_FREE_CAP 65536ULL
+#define SQLPP_FREE_RET_CAP 4096ULL
 uint64_t sqlpp_shm_map(int32_t fd, uint64_t len) { if (fd < 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; void *p = mmap(NULL, (size_t)len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0); if (p == MAP_FAILED) return 0; return (uint64_t)(uintptr_t)p; }
 int32_t sqlpp_shm_unmap(uint64_t ptr, uint64_t len) { if (ptr == 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; munmap((void *)(uintptr_t)ptr, (size_t)len); return 0; }
 int32_t sqlpp_shm_init(uint64_t ptr) {
@@ -111,6 +124,67 @@ int32_t sqlpp_shm_pub_set(uint64_t ptr, uint64_t last_txid, uint64_t wal_end) {
 }
 uint64_t sqlpp_shm_pub_last_txid(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_last_txid, __ATOMIC_ACQUIRE); }
 uint64_t sqlpp_shm_pub_wal_end(uint64_t ptr) { if (ptr == 0) return 0; return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->pub_wal_end, __ATOMIC_ACQUIRE); }
+uint64_t sqlpp_shm_free_push(uint64_t ptr, uint64_t id) {
+    if (ptr == 0 || id == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    uint64_t n = __atomic_load_n(&s->free_count, __ATOMIC_ACQUIRE);
+    if (n >= SQLPP_FREE_CAP) return 0;
+    __atomic_store_n(&s->free_ids[n], id, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->free_count, n + 1, __ATOMIC_RELEASE);
+    return 1;
+}
+uint64_t sqlpp_shm_free_pop(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    uint64_t n = __atomic_load_n(&s->free_count, __ATOMIC_ACQUIRE);
+    if (n == 0) return 0;
+    n -= 1;
+    uint64_t id = __atomic_load_n(&s->free_ids[n], __ATOMIC_RELAXED);
+    __atomic_store_n(&s->free_count, n, __ATOMIC_RELEASE);
+    return id;
+}
+uint64_t sqlpp_shm_free_top(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    uint64_t n = __atomic_load_n(&s->free_count, __ATOMIC_ACQUIRE);
+    if (n == 0) return 0;
+    return __atomic_load_n(&s->free_ids[n - 1], __ATOMIC_RELAXED);
+}
+uint64_t sqlpp_shm_free_count(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->free_count, __ATOMIC_ACQUIRE);
+}
+uint64_t sqlpp_shm_free_push_ret(uint64_t ptr, uint64_t id) {
+    if (ptr == 0 || id == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    uint64_t n = __atomic_load_n(&s->free_ret_count, __ATOMIC_ACQUIRE);
+    if (n >= SQLPP_FREE_RET_CAP) return 0;
+    __atomic_store_n(&s->free_ret_ids[n], id, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->free_ret_count, n + 1, __ATOMIC_RELEASE);
+    return 1;
+}
+uint64_t sqlpp_shm_free_pop_ret(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    uint64_t n = __atomic_load_n(&s->free_ret_count, __ATOMIC_ACQUIRE);
+    if (n == 0) return 0;
+    n -= 1;
+    uint64_t id = __atomic_load_n(&s->free_ret_ids[n], __ATOMIC_RELAXED);
+    __atomic_store_n(&s->free_ret_count, n, __ATOMIC_RELEASE);
+    return id;
+}
+uint64_t sqlpp_shm_free_gen(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->free_gen, __ATOMIC_ACQUIRE);
+}
+int32_t sqlpp_shm_free_clear(uint64_t ptr) {
+    if (ptr == 0) return -1;
+    SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+    __atomic_store_n(&s->free_count, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->free_ret_count, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->free_gen, __atomic_load_n(&s->free_gen, __ATOMIC_ACQUIRE) + 1ULL, __ATOMIC_RELEASE);
+    return 0;
+}
 static int snap_slot_claimable(SqlppShmLock *s, uint64_t slot) {
     SqlppSnapSlot *sl = &s->snap_slots[slot];
     uint32_t active = __atomic_load_n(&sl->active, __ATOMIC_ACQUIRE);
@@ -392,6 +466,57 @@ int32_t sqlpp_shm_sync_wait(uint64_t ptr, uint32_t seq, int ms) {
     return rc == 0 ? 0 : -1;
 }
 
+uint64_t sqlpp_unix_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+uint64_t sqlpp_random_u64(void) {
+    uint64_t v = 0;
+    unsigned char *p = (unsigned char *)&v;
+    size_t got = 0;
+    while (got < sizeof(v)) {
+        ssize_t n = getrandom(p + got, sizeof(v) - got, 0);
+        if (n > 0) { got += (size_t)n; continue; }
+        int fd = open("/dev/urandom", O_RDONLY);
+        if (fd >= 0) {
+            ssize_t r = read(fd, p + got, sizeof(v) - got);
+            close(fd);
+            if (r > 0) { got += (size_t)r; continue; }
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        v ^= ((uint64_t)ts.tv_nsec << 32) ^ (uint64_t)ts.tv_sec ^ ((uint64_t)getpid() << 16) ^ (uint64_t)got;
+        got = sizeof(v);
+    }
+    return v;
+}
+static uint64_t uuid_v7_last_ms = 0;
+static uint32_t uuid_v7_seq = 0;
+static volatile int uuid_v7_lock = 0;
+uint64_t sqlpp_uuid_v7_hi(void) {
+    while (__atomic_test_and_set(&uuid_v7_lock, __ATOMIC_ACQUIRE)) { }
+    uint64_t ms = sqlpp_unix_ms();
+    if (ms < uuid_v7_last_ms) ms = uuid_v7_last_ms;
+    if (ms == uuid_v7_last_ms) {
+        if (uuid_v7_seq < 4095) {
+            uuid_v7_seq++;
+        } else {
+            ms++;
+            uuid_v7_seq = (uint32_t)(sqlpp_random_u64() & 0x7ffULL);
+        }
+    } else {
+        uuid_v7_seq = (uint32_t)(sqlpp_random_u64() & 0x7ffULL);
+    }
+    uuid_v7_last_ms = ms;
+    uint64_t seq = (uint64_t)(uuid_v7_seq & 0xfffU);
+    __atomic_clear(&uuid_v7_lock, __ATOMIC_RELEASE);
+    return ((ms & 0xffffffffffffULL) << 16) | (0x7ULL << 12) | seq;
+}
+uint64_t sqlpp_uuid_v7_lo(void) {
+    uint64_t r = sqlpp_random_u64();
+    return (r & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
+}
 uint64_t sqlpp_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

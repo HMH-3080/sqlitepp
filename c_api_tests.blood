@@ -120,3 +120,35 @@ test "stateful C ABI: open exec prepare bind step columns tx errors close" {
         assert c_close(conn) == CSQL_OK
     }
 }
+
+test "stateful C ABI: last_insert_rowid follows inserts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-capi-rowid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let conn: u64 = 0
+        assert c_open(path, CSQL_FLAG_SHARED, mut conn) == CSQL_OK
+        assert c_last_insert_rowid(conn) == 0
+        assert c_exec(conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)") == CSQL_OK
+        assert c_exec(conn, "INSERT INTO t (v) VALUES ('a'), ('b')") == CSQL_OK
+        assert c_last_insert_rowid(conn) == 2
+        let st: u64 = 0
+        assert c_prepare(conn, "INSERT INTO t (id, v) VALUES (?, ?)", mut st) == CSQL_OK
+        assert c_bind_i64(st, 1, 20) == CSQL_OK
+        assert c_bind_text(st, 2, "c") == CSQL_OK
+        assert c_step(st) == CSQL_DONE
+        assert c_last_insert_rowid(conn) == 20
+        assert c_stmt_close(st) == CSQL_OK
+        let pst: u64 = 0
+        assert c_prepare(conn, "SELECT rowid, last_insert_rowid() FROM t WHERE rowid = ?", mut pst) == CSQL_OK
+        assert c_bind_i64(pst, 1, 20) == CSQL_OK
+        assert c_step(pst) == CSQL_ROW
+        assert c_column_i64(pst, 0) == 20
+        assert c_column_i64(pst, 1) == 20
+        assert c_step(pst) == CSQL_DONE
+        assert c_stmt_close(pst) == CSQL_OK
+        assert c_exec(conn, "UPDATE t SET v = 'z' WHERE id = 20") == CSQL_OK
+        assert c_last_insert_rowid(conn) == 20
+        assert c_close(conn) == CSQL_OK
+    }
+}

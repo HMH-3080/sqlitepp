@@ -213,3 +213,53 @@ test('transaction retries typed conflicts with backoff', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('lastInsertRowid and rowid virtual column', () => {
+  const dir = tmpDir();
+  const dbPath = path.join(dir, 'main.db');
+  try {
+    const db = sqlpp.connect(dbPath);
+    db.exec('CREATE TABLE r (a TEXT, b INTEGER);');
+    assert.equal(db.lastInsertRowid(), 0);
+    db.run("INSERT INTO r VALUES ('q', 7), ('r', 8)");
+    assert.equal(db.lastInsertRowid(), 2);
+    assert.deepEqual(db.get('SELECT last_insert_rowid() AS n FROM r'), { n: 2 });
+    assert.deepEqual(db.query('SELECT rowid, a FROM r WHERE rowid = 2'), {
+      columns: ['rowid', 'a'],
+      rows: [[2, 'r']],
+    });
+    assert.deepEqual(db.all('SELECT rowid AS rid FROM r ORDER BY rowid DESC'), [{ rid: 2 }, { rid: 1 }]);
+    db.run('UPDATE r SET b = 9 WHERE rowid = 1');
+    assert.equal(db.lastInsertRowid(), 2);
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('strict type adapters accept Date and canonical text types', () => {
+  const dir = tmpDir();
+  const dbPath = path.join(dir, 'main.db');
+  try {
+    const db = sqlpp.connect(dbPath);
+    db.exec('CREATE TABLE ta (id INTEGER PRIMARY KEY, flag BOOLEAN, u UUID, d DATE, ts TIMESTAMP, j JSON, m DECIMAL(10,2));');
+    const dt = new Date(Date.UTC(2024, 0, 1, 10, 0, 0, 0));
+    const cur = db.run(
+      'INSERT INTO ta (flag, u, d, ts, j, m) VALUES (?,?,?,?,?,?)',
+      [true, '550E8400-E29B-41D4-A716-446655440000', dt, dt, '{"a":1}', '0.30']
+    );
+    assert.equal(cur.changes, 1);
+    assert.deepEqual(db.get('SELECT flag, u, d, ts, j, m FROM ta'), {
+      flag: 1,
+      u: '550e8400-e29b-41d4-a716-446655440000',
+      d: '2024-01-01',
+      ts: '2024-01-01T10:00:00.000Z',
+      j: '{"a":1}',
+      m: '0.30',
+    });
+    assert.throws(() => db.run('INSERT INTO ta (m) VALUES (?)', ['1.234']), sqlpp.SqlppDatabaseError);
+    db.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

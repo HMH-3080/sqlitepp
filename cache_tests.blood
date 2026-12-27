@@ -1,4 +1,4 @@
-/// Tests for the per-transaction FIFO page cache and the benchmark entry point.
+/// Tests for the persistent version-validated LRU page cache and benchmark entry points.
 namespace sqlpp
 
 priv fn cache_is_int(v: Value, want: i64) -> bool {
@@ -14,12 +14,12 @@ priv fn cache_page(tag: u8) -> Vec<u8> {
     b.into_vec()
 }
 
-test "WriteTx page cache hits, dirty precedence and bounded eviction" {
+test "WriteTx page cache hits, dirty precedence and bounded LRU eviction" {
     provide { std.sys.MemFs, ShmLockSys } {
         let e = Engine.open("/cache.db")?
         let seed = e.begin_write(.Snapshot)?
         let i: u64 = 1
-        while i <= 140 {
+        while i <= PAGE_CACHE_PAGES + 2 {
             let p = cache_page(1)
             seed.write(i, p.view_of())?
             i += 1
@@ -30,6 +30,14 @@ test "WriteTx page cache hits, dirty precedence and bounded eviction" {
         }
 
         let tx = e.begin_write(.Snapshot)?
+        // Buffered writes bypass the cache and stay visible.
+        let dirty = cache_page(77)
+        tx.write(PAGE_CACHE_PAGES + 2, dirty.view_of())?
+        let got_dirty = tx.read(e, PAGE_CACHE_PAGES + 2)?
+        assert got_dirty == dirty
+        assert WriteTx.cache_hits(tx) == 0 && WriteTx.cache_misses(tx) == 0
+        assert WriteTx.cache_len(tx) == 0
+
         let a = tx.read(e, 1)?
         let b = tx.read(e, 1)?
         assert a == b
@@ -37,28 +45,30 @@ test "WriteTx page cache hits, dirty precedence and bounded eviction" {
         assert WriteTx.cache_misses(tx) == 1
         assert WriteTx.cache_len(tx) == 1
 
-        // Buffered writes bypass the cache and stay visible.
-        let dirty = cache_page(77)
-        tx.write(1, dirty.view_of())?
-        let got_dirty = tx.read(e, 1)?
-        assert got_dirty == dirty
-        assert WriteTx.cache_hits(tx) == 1
-
-        // Read 140 snapshot pages; cached old page 1 is evicted along the way.
-        let j: u64 = 1
-        while j <= 140 {
+        // Fill the cache with snapshot pages 2..PAGE_CACHE_PAGES.
+        let j: u64 = 2
+        while j <= PAGE_CACHE_PAGES {
             let _ = tx.read(e, j)?
             j += 1
         }
         assert WriteTx.cache_len(tx) == PAGE_CACHE_PAGES
-        assert WriteTx.cache_len(tx) == 128
+
+        // Touch page 1 (oldest) so LRU makes page 2 the eviction candidate.
         let hits_before = WriteTx.cache_hits(tx)
-        let _ = tx.read(e, 140)?
+        let _ = tx.read(e, 1)?
         assert WriteTx.cache_hits(tx) == hits_before + 1
-        // Page 3 was evicted by the FIFO fill; reading it misses and evicts again.
         let misses_before = WriteTx.cache_misses(tx)
-        let _ = tx.read(e, 3)?
+        let _ = tx.read(e, PAGE_CACHE_PAGES + 1)?
         assert WriteTx.cache_misses(tx) == misses_before + 1
+        assert WriteTx.cache_len(tx) == PAGE_CACHE_PAGES
+
+        // Page 1 stayed cached; page 2 was evicted by LRU.
+        let hits2 = WriteTx.cache_hits(tx)
+        let _ = tx.read(e, 1)?
+        assert WriteTx.cache_hits(tx) == hits2 + 1
+        let misses2 = WriteTx.cache_misses(tx)
+        let _ = tx.read(e, 2)?
+        assert WriteTx.cache_misses(tx) == misses2 + 1
         assert WriteTx.cache_len(tx) == PAGE_CACHE_PAGES
         e.rollback(move tx)
         Engine.close(move e)
@@ -83,7 +93,7 @@ test "versioned page cache survives read transactions and rejects stale entries"
             .Conflict => assert false,
         }
 
-        let cache: Map<u64, CacheEntry> = Map.new()
+        let cache: PageCache = PageCache.new()
         let tx = Engine.begin_write_cached(mut e, .Snapshot, move cache)?
         let a = tx.read(e, 1)?
         assert a == cache_page(1)
@@ -168,6 +178,106 @@ test "auto-commit reads reuse a validated page cache across writes and VACUUM" {
         assert t_is_text(r6[0][1], "updated") && t_is_text(r6[1][1], "peer") && t_is_text(r6[2][1], "peer-new")
         let (_, r7) = t_rows(db.exec("SELECT val FROM t WHERE id = 31")?)?
         assert t_is_text(r7[0][0], "peer-new")
+    }
+}
+
+test "page cache persists across commits, explicit transactions and savepoint rollback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-page-cache-persist")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "engine.db")?
+        let db_path = std.r#test.TempDir.join(tmp, "main.db")?
+
+        // Engine-level: an unchanged page stays cached across a commit, while a
+        // page rewritten by that commit is validated stale on the next snapshot.
+        let e = Engine.open(path)?
+        let seed = e.begin_write(.Snapshot)?
+        let i: u64 = 1
+        while i <= 4 {
+            let p = cache_page(i.to_u8())
+            seed.write(i, p.view_of())?
+            i += 1
+        }
+        match e.commit(move seed)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        let cache: PageCache = PageCache.new()
+        let w = Engine.begin_write_cached(mut e, .Snapshot, move cache)?
+        let p1 = w.read(e, 1)?
+        assert p1 == cache_page(1) && WriteTx.cache_misses(w) == 1
+        let newp = cache_page(90)
+        w.write(2, newp.view_of())?
+        match e.commit(move w)? {
+            .Committed { txid } => assert txid == 2,
+            .Conflict => assert false,
+        }
+        let cache_back = match Engine.take_last_commit_cache(mut e) {
+            .Some(c) => {
+                assert c.len() == 1
+                c
+            },
+            .None => {
+                assert false
+                PageCache.new()
+            },
+        }
+        let r = Engine.begin_write_cached(mut e, .Snapshot, move cache_back)?
+        let p1_again = r.read(e, 1)?
+        assert p1_again == p1 && WriteTx.cache_hits(r) == 1 && WriteTx.cache_misses(r) == 0
+        let p2 = r.read(e, 2)?
+        assert p2 == newp && WriteTx.cache_hits(r) == 1 && WriteTx.cache_misses(r) == 1
+        let cache_back2 = Engine.rollback_return_cache(mut e, move r)
+        Engine.close(move e)
+
+        // Db-level: SQL sessions keep the cache across BEGIN/COMMIT and
+        // ROLLBACK TO, and VACUUM invalidates stale entries.
+        let db = Db.open_shared(db_path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")?)?
+        let k: u64 = 1
+        while k <= 20 {
+            let _ = db.exec("INSERT INTO t VALUES (${k}, 'v-${k}')")?
+            k += 1
+        }
+        let (_, q1) = t_rows(db.exec("SELECT val FROM t WHERE id = 1")?)?
+        assert q1.len() == 1 && t_is_text(q1[0][0], "v-1")
+        assert cache_back2.len() > 0
+        // Explicit SQL session: cache moves into the session and returns on COMMIT.
+        t_changed(db.exec("BEGIN")?)?
+        match db.page_cache {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+        let (_, q2) = t_rows(db.exec("SELECT val FROM t WHERE id = 1")?)?
+        assert t_is_text(q2[0][0], "v-1")
+        t_changed(db.exec("COMMIT")?)?
+        match db.page_cache {
+            .Some(c) => assert c.len() > 0,
+            .None => assert false,
+        }
+        // Session savepoint rollback does not corrupt cached snapshot pages.
+        t_changed(db.exec("BEGIN")?)?
+        t_changed(db.exec("SAVEPOINT s")?)?
+        t_changed(db.exec("UPDATE t SET val = 'changed' WHERE id = 1")?)?
+        t_changed(db.exec("ROLLBACK TO s")?)?
+        t_changed(db.exec("COMMIT")?)?
+        let (_, q3) = t_rows(db.exec("SELECT val FROM t WHERE id = 1")?)?
+        assert t_is_text(q3[0][0], "v-1")
+        // Explicit SqlTx API carries the cache and returns it after commit.
+        let tx = db.begin_tx(.Snapshot)?
+        match tx.exec(mut db, "SELECT val FROM t WHERE id = 2")? {
+            .Rows { columns: _, rows } => assert t_is_text(rows[0][0], "v-2"),
+            .Changed { .. } => assert false,
+        }
+        match db.commit_tx(move tx)? {
+            .Committed { .. } => {},
+            .Conflict => assert false,
+        }
+        match db.page_cache {
+            .Some(c) => assert c.len() > 0,
+            .None => assert false,
+        }
     }
 }
 

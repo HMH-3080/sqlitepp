@@ -3503,3 +3503,510 @@ test "ordered composite index prefix/range, ORDER BY index and EXPLAIN QUERY PLA
         assert rm.len() == 2 && t_is_int(rm[0][0], 1) && t_is_int(rm[1][0], 3)
     }
 }
+
+test "SQL rowid virtual column and last_insert_rowid API" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-rowid-api")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        // No INTEGER PRIMARY KEY column: hidden rowid is the storage key.
+        t_changed(db.exec("CREATE TABLE u (a TEXT, b INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO u VALUES ('q', 7), ('r', 8)")?)?
+        assert Db.last_insert_rowid(db) == 2
+        // SELECT * must not expose the hidden rowid column.
+        let (cstar, rstar) = t_rows(db.exec("SELECT * FROM u ORDER BY rowid")?)?
+        assert cstar == ["a", "b"] && rstar.len() == 2
+        let (_, lr) = t_rows(db.exec("SELECT last_insert_rowid() FROM u")?)?
+        assert lr.len() == 2 && t_is_int(lr[0][0], 2)
+        // Virtual column aliases, expressions, predicates, qualified names.
+        let (c1, r1) = t_rows(db.exec("SELECT rowid, oid, _rowid_, a FROM u ORDER BY rowid DESC")?)?
+        assert c1 == ["rowid", "oid", "_rowid_", "a"]
+        assert r1.len() == 2
+        assert t_is_int(r1[0][0], 2) && t_is_int(r1[0][1], 2) && t_is_int(r1[0][2], 2) && t_is_text(r1[0][3], "r")
+        assert t_is_int(r1[1][0], 1)
+        let (_, r2) = t_rows(db.exec("SELECT a FROM u WHERE rowid = 2")?)?
+        assert r2.len() == 1 && t_is_text(r2[0][0], "r")
+        let (_, r3) = t_rows(db.exec("SELECT a FROM u WHERE oid BETWEEN 1 AND 2 ORDER BY _rowid_ DESC")?)?
+        assert r3.len() == 2 && t_is_text(r3[0][0], "r") && t_is_text(r3[1][0], "q")
+        let (_, r4) = t_rows(db.exec("SELECT x.rowid + 10, x.a FROM u AS x WHERE x.rowid = 1")?)?
+        assert r4.len() == 1 && t_is_int(r4[0][0], 11) && t_is_text(r4[0][1], "q")
+        let (_, r5) = t_rows(db.exec("SELECT COUNT(*) FROM u WHERE rowid > 0")?)?
+        assert r5.len() == 1 && t_is_int(r5[0][0], 2)
+        // An explicit column named rowid shadows the virtual column.
+        t_changed(db.exec("CREATE TABLE shadow (rowid TEXT, v INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO shadow (v) VALUES (5)")?)?
+        let (_, rs) = t_rows(db.exec("SELECT rowid, v FROM shadow")?)?
+        assert rs.len() == 1 && t_is_null(rs[0][0]) && t_is_int(rs[0][1], 5)
+        // Explicit id, multi-row insert, UPDATE, failed insert, UPSERT.
+        t_changed(db.exec("CREATE TABLE w (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db.exec("INSERT INTO w (id, v) VALUES (10, 'x')")?)?
+        assert Db.last_insert_rowid(db) == 10
+        t_changed(db.exec("INSERT INTO w (id, v) VALUES (10, 'y') ON CONFLICT(id) DO UPDATE SET v = 'z'")?)?
+        assert Db.last_insert_rowid(db) == 10
+        t_changed(db.exec("INSERT INTO w (id, v) VALUES (11, 'y')")?)?
+        assert Db.last_insert_rowid(db) == 11
+        t_changed(db.exec("UPDATE w SET v = 'u' WHERE id = 11")?)?
+        assert Db.last_insert_rowid(db) == 11
+        assert t_sql_fails(mut db, "INSERT INTO w (id, v) VALUES (11, 'dup')")?
+        assert Db.last_insert_rowid(db) == 11
+        t_changed(db.exec("INSERT INTO w (v) VALUES ('n1'), ('n2')")?)?
+        assert Db.last_insert_rowid(db) == 13
+        let (_, rl) = t_rows(db.exec("SELECT rowid, id FROM w WHERE id = 12")?)?
+        assert rl.len() == 1 && t_is_int(rl[0][0], 12) && t_is_int(rl[0][1], 12)
+        // Session rollback keeps the connection's last inserted rowid.
+        t_changed(db.exec("BEGIN")?)?
+        t_changed(db.exec("INSERT INTO w (v) VALUES ('tx')")?)?
+        assert Db.last_insert_rowid(db) == 14
+        t_changed(db.exec("ROLLBACK")?)?
+        assert Db.last_insert_rowid(db) == 14
+    }
+}
+
+test "SQL BOOLEAN, UUID, uuidv4/v7 and dynamic defaults (F2 steps 1-4)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f2-types")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        t_changed(db.exec("CREATE TABLE bt (id INTEGER PRIMARY KEY, ok BOOLEAN, flag BOOLEAN NOT NULL DEFAULT FALSE, u UUID DEFAULT (uuidv7()), t TEXT DEFAULT CURRENT_TIMESTAMP)")?)?
+        // BOOLEAN literals and strict 0/1 enforcement.
+        t_changed(db.exec("INSERT INTO bt (id, ok) VALUES (1, TRUE)")?)?
+        t_changed(db.exec("INSERT INTO bt (id, ok, flag) VALUES (2, FALSE, TRUE)")?)?
+        assert t_sql_fails(mut db, "INSERT INTO bt (id, ok) VALUES (3, 2)")?
+        assert t_sql_fails(mut db, "INSERT INTO bt (id, flag) VALUES (3, NULL)")?
+        assert t_sql_fails(mut db, "INSERT INTO bt (id, ok) VALUES (3, 'true')")?
+        let (_, br) = t_rows(db.exec("SELECT id, ok, flag FROM bt ORDER BY id")?)?
+        assert br.len() == 2
+        assert t_is_int(br[0][1], 1) && t_is_int(br[0][2], 0)
+        assert t_is_int(br[1][1], 0) && t_is_int(br[1][2], 1)
+        // UUID defaults are evaluated per row and stored as canonical UUID.
+        t_changed(db.exec("INSERT INTO bt (id) VALUES (4), (5), (6)")?)?
+        let (_, ur) = t_rows(db.exec("SELECT id, u, t FROM bt WHERE id >= 4 ORDER BY id")?)?
+        assert ur.len() == 3
+        let prev_u: str = ""
+        let i: u64 = 0
+        while i < ur.len() {
+            let uv = Value.render(ur[i][1].clone())
+            assert uv.len() == 36
+            assert parse_uuid_text(uv).is_some()
+            if i > 0 { assert std.text.cmp(prev_u, uv) is .Less }
+            prev_u = uv
+            let tv = Value.render(ur[i][2].clone())
+            assert tv.len() == 24 && tv.byte(4) == '-' && tv.byte(10) == 'T' && tv.byte(23) == 'Z'
+            i += 1
+        }
+        // UUID text input canonicalizes; equality with text works; bad input rejected.
+        t_changed(db.exec("CREATE TABLE uu (id INTEGER PRIMARY KEY, u UUID NOT NULL)")?)?
+        t_changed(db.exec("INSERT INTO uu VALUES (1, '550E8400-E29B-41D4-A716-446655440000')")?)?
+        let (_, v1) = t_rows(db.exec("SELECT u FROM uu WHERE id = 1")?)?
+        assert v1.len() == 1 && t_is_text(v1[0][0], "550e8400-e29b-41d4-a716-446655440000")
+        let (_, v2) = t_rows(db.exec("SELECT id FROM uu WHERE u = '550e8400-e29b-41d4-a716-446655440000'")?)?
+        assert v2.len() == 1 && t_is_int(v2[0][0], 1)
+        assert t_sql_fails(mut db, "INSERT INTO uu VALUES (2, 'not-a-uuid')")?
+        assert t_sql_fails(mut db, "INSERT INTO uu VALUES (2, '550e8400e29b41d4a716446655440000')")?
+        // 16-byte BLOB accepted, wrong length rejected.
+        t_changed(db.exec("INSERT INTO uu VALUES (3, X'00112233445566778899aabbccddeeff')")?)?
+        let (_, v3) = t_rows(db.exec("SELECT u FROM uu WHERE id = 3")?)?
+        assert v3.len() == 1 && t_is_text(v3[0][0], "00112233-4455-6677-8899-aabbccddeeff")
+        assert t_sql_fails(mut db, "INSERT INTO uu VALUES (4, X'0011')")?
+        // uuidv4()/uuidv7() scalar functions.
+        let (_, f1) = t_rows(db.exec("SELECT uuidv4(), uuidv7() FROM uu WHERE id = 1")?)?
+        assert f1.len() == 1
+        let u4 = Value.render(f1[0][0].clone())
+        let u7 = Value.render(f1[0][1].clone())
+        assert u4.len() == 36 && parse_uuid_text(u4).is_some()
+        assert u7.len() == 36 && parse_uuid_text(u7).is_some()
+        assert u4.byte(14) == '4'
+        assert u7.byte(14) == '7'
+        assert t_sql_fails(mut db, "CREATE TABLE bad (u UUID DEFAULT (uuidv4(1)))")?
+        assert t_sql_fails(mut db, "CREATE TABLE bad (u UUID DEFAULT (lower('x')))")?
+        assert t_sql_fails(mut db, "SELECT uuidv4(1) FROM uu")?
+        // Dynamic defaults survive schema round-trip (reopen).
+        Db.close(move db)
+        let db2 = Db.open(path)?
+        defer Db.close(move db2)
+        let schema = Db.dump_sql(mut db2)?
+        assert schema.contains("DEFAULT (uuidv7())")
+        assert schema.contains("DEFAULT CURRENT_TIMESTAMP")
+        assert schema.contains("BOOLEAN")
+        assert schema.contains("UUID")
+        t_changed(db2.exec("INSERT INTO bt (id) VALUES (7)")?)?
+        let (_, r7) = t_rows(db2.exec("SELECT u, t FROM bt WHERE id = 7")?)?
+        assert r7.len() == 1 && Value.render(r7[0][0].clone()).len() == 36
+        assert Value.render(r7[0][1].clone()).len() == 24
+    }
+}
+
+test "SQL DATE/TIME/TIMESTAMP strict types and date functions (F2 steps 5-6)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f2-temporal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE tm (id INTEGER PRIMARY KEY, d DATE, t TIME, ts TIMESTAMP)")?)?
+        t_changed(db.exec("INSERT INTO tm VALUES (1, '2024-02-29', '12:34:56.7', '2024-01-01T12:00:00+02:00'), (2, '2024-03-01', '01:02:03', '2024-01-01T09:30:00Z')")?)?
+        let (_, r) = t_rows(db.exec("SELECT d, t, ts FROM tm ORDER BY ts")?)?
+        assert r.len() == 2
+        assert t_is_text(r[0][2], "2024-01-01T09:30:00.000Z")
+        assert t_is_text(r[1][2], "2024-01-01T10:00:00.000Z")
+        assert t_is_text(r[1][0], "2024-02-29") && t_is_text(r[1][1], "12:34:56.700")
+        // Invalid calendar/time/offset values are rejected on write.
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2023-02-29', '12:00:00', '2024-01-01T00:00:00Z')")?
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2024-01-01', '24:00:00', '2024-01-01T00:00:00Z')")?
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2024-01-01', '12:00:00', '2024-13-01T00:00:00Z')")?
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2024-01-01', '12:00:00', '2024-01-01T00:00:00+25:00')")?
+        assert t_sql_fails(mut db, "INSERT INTO tm VALUES (3, '2024-01-01', 12, '2024-01-01T00:00:00Z')")?
+        // Literals in predicates are normalized to UTC canonical form.
+        let (_, q1) = t_rows(db.exec("SELECT id FROM tm WHERE ts = '2024-01-01T10:00:00Z'")?)?
+        assert q1.len() == 1 && t_is_int(q1[0][0], 1)
+        let (_, q2) = t_rows(db.exec("SELECT id FROM tm WHERE d = '2024-02-29' AND t = '12:34:56.700'")?)?
+        assert q2.len() == 1 && t_is_int(q2[0][0], 1)
+        // SQLite-reference fixture results for date/time/datetime/julianday/
+        // unixepoch/strftime and basic modifiers.
+        let (_, f) = t_rows(db.exec("SELECT date('2024-01-01T12:00:00+02:00'), datetime('2024-01-01T12:00:00+02:00'), time('2024-01-01 12:34:56.789'), julianday('2000-01-01'), unixepoch('2000-01-01T00:00:00Z'), strftime('%Y-%m-%d %H:%M:%S %f %w %j %s','2024-01-02 03:04:05.123'), date('2024-01-01','+1 day'), datetime('2024-01-01 23:00:00','+2 hours'), date('2024-03-15','start of month') FROM tm WHERE id = 1")?)?
+        assert f.len() == 1
+        assert t_is_text(f[0][0], "2024-01-01")
+        assert t_is_text(f[0][1], "2024-01-01 10:00:00")
+        assert t_is_text(f[0][2], "12:34:56")
+        match f[0][3] { .Real(x) => assert x == 2451544.5, _ => assert false }
+        assert t_is_int(f[0][4], 946684800)
+        assert t_is_text(f[0][5], "2024-01-02 03:04:05 05.123 2 002 1704164645")
+        assert t_is_text(f[0][6], "2024-01-02")
+        assert t_is_text(f[0][7], "2024-01-02 01:00:00")
+        assert t_is_text(f[0][8], "2024-03-01")
+        let (_, nowr) = t_rows(db.exec("SELECT date(), datetime(), julianday(), unixepoch() FROM tm WHERE id = 1")?)?
+        assert nowr.len() == 1 && Value.render(nowr[0][0].clone()).len() == 10
+        assert Value.render(nowr[0][1].clone()).len() == 19
+    }
+}
+
+test "SQL JSON strict validation and JSON functions (F2 steps 7-8)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f2-json")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE js (id INTEGER PRIMARY KEY, j JSON)")?)?
+        t_changed(db.exec("INSERT INTO js VALUES (1, '{\"a\":1,\"b\":[10,20],\"c\":{\"x\":true},\"s\":\"hi\\n\"}'), (2, ' [1, 2, 3] ')")?)?
+        // RFC 8259 strict validation on writes.
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '{\"a\":1,}')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '{\"a\":1} trailing')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '01')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '\"bad\\q\"')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '\"line\nbreak\"')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, '[1,2')")?
+        assert t_sql_fails(mut db, "INSERT INTO js VALUES (3, 123)")?
+        // String escapes and unicode surrogates validate and extract.
+        t_changed(db.exec("INSERT INTO js VALUES (3, '\"\\u00e9 \\ud83d\\ude00\"')")?)?
+        let (_, u) = t_rows(db.exec("SELECT json_extract(j, '$'), json_valid(j) FROM js WHERE id = 3")?)?
+        assert u.len() == 1 && t_is_text(u[0][0], "é 😀") && t_is_int(u[0][1], 1)
+        // JSON functions match SQLite reference outputs.
+        let (_, r) = t_rows(db.exec("SELECT json_extract(j,'$.a'), json_extract(j,'$.b'), json_extract(j,'$.c'), json_extract(j,'$.a','$.z'), json_type(j), json_type(j,'$.a'), json_type(j,'$.c.x'), json_type(j,'$.s'), json_array_length(j,'$.b'), json_array_length(j), json_extract(j,'$.\"b\"[1]') FROM js WHERE id = 1")?)?
+        assert r.len() == 1
+        assert t_is_int(r[0][0], 1)
+        assert t_is_text(r[0][1], "[10,20]")
+        assert t_is_text(r[0][2], "{\"x\":true}")
+        assert t_is_text(r[0][3], "[1,null]")
+        assert t_is_text(r[0][4], "object")
+        assert t_is_text(r[0][5], "integer")
+        assert t_is_text(r[0][6], "true")
+        assert t_is_text(r[0][7], "text")
+        assert t_is_int(r[0][8], 2)
+        assert t_is_int(r[0][9], 0)
+        assert t_is_int(r[0][10], 20)
+        let (_, n) = t_rows(db.exec("SELECT json_extract(j,'$.missing'), json_type(j,'$.missing'), json_array_length(j,'$.missing'), json_valid(j), json_valid('{x}') FROM js WHERE id = 1")?)?
+        assert n.len() == 1
+        assert t_is_null(n[0][0]) && t_is_null(n[0][1]) && t_is_null(n[0][2])
+        assert t_is_int(n[0][3], 1) && t_is_int(n[0][4], 0)
+        // Malformed JSON input to functions fails explicitly.
+        assert t_sql_fails(mut db, "SELECT json_extract('{bad}', '$.a') FROM js")?
+        assert t_sql_fails(mut db, "SELECT json_extract(j, 'bad') FROM js WHERE id = 1")?
+        let (_, q) = t_rows(db.exec("SELECT id FROM js WHERE json_extract(j,'$.a') = 1")?)?
+        assert q.len() == 1 && t_is_int(q[0][0], 1)
+    }
+}
+
+test "SQL DECIMAL(p,s) exact storage, comparisons, indexes and aggregates (F2 steps 9-10)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f2-decimal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        t_changed(db.exec("CREATE TABLE money (id INTEGER PRIMARY KEY, amt DECIMAL(10,2) NOT NULL DEFAULT '1.25', q DECIMAL(5,0))")?)?
+        t_changed(db.exec("INSERT INTO money (id, amt, q) VALUES (1, '0.10', '100'), (2, '0.20', 7), (3, '-5.00', '-3'), (4, '12345678.90', 0)")?)?
+        t_changed(db.exec("INSERT INTO money (id, q) VALUES (5, 9)")?)?
+        // Exact formatting and numeric ordering (including negative and default).
+        let (_, r) = t_rows(db.exec("SELECT id, amt, q FROM money ORDER BY amt")?)?
+        assert r.len() == 5
+        assert t_is_int(r[0][0], 3) && t_is_text(r[0][1], "-5.00") && t_is_text(r[0][2], "-3")
+        assert t_is_int(r[1][0], 1) && t_is_text(r[1][1], "0.10")
+        assert t_is_int(r[2][0], 2) && t_is_text(r[2][1], "0.20")
+        assert t_is_int(r[3][0], 5) && t_is_text(r[3][1], "1.25")
+        assert t_is_int(r[4][0], 4) && t_is_text(r[4][1], "12345678.90")
+        // SUM/MIN/MAX keep exact column scale; 0.10 + 0.20 = 0.30.
+        let (_, a) = t_rows(db.exec("SELECT SUM(amt), MIN(amt), MAX(amt), SUM(q) FROM money")?)?
+        assert a.len() == 1
+        assert t_is_text(a[0][0], "12345675.45")
+        assert t_is_text(a[0][1], "-5.00")
+        assert t_is_text(a[0][2], "12345678.90")
+        assert t_is_text(a[0][3], "113")
+        // AVG on DECIMAL is explicitly rejected (use numeric columns instead).
+        assert t_sql_fails(mut db, "SELECT AVG(amt) FROM money")?
+        // Strict exact input checks: excess scale, precision overflow, REAL and bad text.
+        assert t_sql_fails(mut db, "INSERT INTO money (id, amt) VALUES (6, '1.234')")?
+        assert t_sql_fails(mut db, "INSERT INTO money (id, amt) VALUES (6, '123456789.00')")?
+        assert t_sql_fails(mut db, "INSERT INTO money (id, amt) VALUES (6, 0.25)")?
+        assert t_sql_fails(mut db, "INSERT INTO money (id, amt) VALUES (6, 'abc')")?
+        assert t_sql_fails(mut db, "INSERT INTO money (id, q) VALUES (6, '100000')")?
+        // Predicates and UPDATE coerce literals to the exact scaled value.
+        let (_, p) = t_rows(db.exec("SELECT id FROM money WHERE amt > '0.15' ORDER BY amt")?)?
+        assert p.len() == 3 && t_is_int(p[0][0], 2) && t_is_int(p[1][0], 5) && t_is_int(p[2][0], 4)
+        let (_, p2) = t_rows(db.exec("SELECT id FROM money WHERE amt = '0.20' OR amt = 1.25 ORDER BY id")?)?
+        assert p2.len() == 2 && t_is_int(p2[0][0], 2) && t_is_int(p2[1][0], 5)
+        let (_, h) = t_rows(db.exec("SELECT SUM(amt) FROM money HAVING SUM(amt) > '0.15'")?)?
+        assert h.len() == 1 && t_is_text(h[0][0], "12345675.45")
+        t_changed(db.exec("UPDATE money SET amt = '2.50' WHERE id = 1")?)?
+        let (_, u) = t_rows(db.exec("SELECT amt FROM money WHERE id = 1")?)?
+        assert u.len() == 1 && t_is_text(u[0][0], "2.50")
+        // Indexed DECIMAL equality/range and ORDER BY index plan.
+        t_changed(db.exec("CREATE INDEX money_amt ON money(amt)")?)?
+        let (_, exp) = t_rows(db.exec("EXPLAIN QUERY PLAN SELECT id FROM money WHERE amt >= '0.15' ORDER BY amt")?)?
+        assert exp.len() == 2 && Value.render(exp[0][3].clone()).contains("SEARCH money USING INDEX money_amt") && Value.render(exp[1][3].clone()).contains("USE INDEX money_amt FOR ORDER BY")
+        let (_, ix) = t_rows(db.exec("SELECT id FROM money WHERE amt >= '0.15' ORDER BY amt")?)?
+        assert ix.len() == 4 && t_is_int(ix[0][0], 2) && t_is_int(ix[1][0], 5) && t_is_int(ix[2][0], 1) && t_is_int(ix[3][0], 4)
+        let (_, eq) = t_rows(db.exec("SELECT id FROM money WHERE amt = '2.50'")?)?
+        assert eq.len() == 1 && t_is_int(eq[0][0], 1)
+        let schema = Db.dump_sql(mut db)?
+        assert schema.contains("DECIMAL(10,2)")
+        assert schema.contains("DECIMAL(5,0)")
+        Db.close(move db)
+        // Reopen preserves precision/scale flags and decimal enforcement.
+        let db2 = Db.open(path)?
+        defer Db.close(move db2)
+        assert t_sql_fails(mut db2, "INSERT INTO money (id, amt) VALUES (6, '1.234')")?
+        t_changed(db2.exec("INSERT INTO money (id, amt, q) VALUES (6, '0.05', 1)")?)?
+        let (_, r2) = t_rows(db2.exec("SELECT amt, q FROM money WHERE id = 6")?)?
+        assert r2.len() == 1 && t_is_text(r2[0][0], "0.05") && t_is_text(r2[0][1], "1")
+    }
+}
+
+
+test "SQL F completion: RETURNING, INSERT SELECT and OR IGNORE/REPLACE" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f-dml")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        t_changed(db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL CHECK (v > 0), u INTEGER UNIQUE)")?)?
+        // RETURNING on INSERT (multi-row, expressions, aliases).
+        let (c1, r1) = t_rows(db.exec("INSERT INTO t (id, v, u) VALUES (1, 10, 100), (2, 20, 200) RETURNING id, v * 2 AS dbl")?)?
+        assert c1 == ["id", "dbl"] && r1.len() == 2
+        assert t_is_int(r1[0][0], 1) && t_is_int(r1[0][1], 20)
+        assert t_is_int(r1[1][0], 2) && t_is_int(r1[1][1], 40)
+        let (cstar, rstar) = t_rows(db.exec("INSERT INTO t VALUES (3, 30, 300) RETURNING *")?)?
+        assert cstar == ["id", "v", "u"] && rstar.len() == 1 && t_is_int(rstar[0][2], 300)
+        // INSERT ... SELECT (with WHERE and RETURNING).
+        let (_, ri) = t_rows(db.exec("INSERT INTO t (id, v, u) SELECT id + 10, v + 1, u + 1 FROM t WHERE id <= 2 RETURNING id, v, u")?)?
+        assert ri.len() == 2 && t_is_int(ri[0][0], 11) && t_is_int(ri[0][1], 11) && t_is_int(ri[1][2], 201)
+        // UPDATE/DELETE RETURNING.
+        let (_, ru) = t_rows(db.exec("UPDATE t SET v = v + 5 WHERE id IN (1, 2) RETURNING id, v")?)?
+        assert ru.len() == 2 && t_is_int(ru[0][1], 15) && t_is_int(ru[1][1], 25)
+        let (_, rd) = t_rows(db.exec("DELETE FROM t WHERE id = 3 RETURNING id, u")?)?
+        assert rd.len() == 1 && t_is_int(rd[0][0], 3) && t_is_int(rd[0][1], 300)
+        // UPSERT RETURNING: DO UPDATE returns updated row; DO NOTHING returns none.
+        let (_, rup) = t_rows(db.exec("INSERT INTO t (id, v, u) VALUES (1, 99, 100) ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1 RETURNING id, v")?)?
+        assert rup.len() == 1 && t_is_int(rup[0][0], 1) && t_is_int(rup[0][1], 100)
+        let (_, rno) = t_rows(db.exec("INSERT INTO t (id, v, u) VALUES (1, 5, 100) ON CONFLICT DO NOTHING RETURNING id")?)?
+        assert rno.len() == 0
+        // OR IGNORE skips PK/UNIQUE/NOT NULL/CHECK/duplicate-in-batch rows.
+        t_changed(db.exec("INSERT OR IGNORE INTO t (id, v, u) VALUES (2, 50, 500), (4, -1, 400), (5, 50, 200), (6, 50, 600), (6, 60, 700)")?)?
+        let (_, ig) = t_rows(db.exec("SELECT id, v FROM t ORDER BY id")?)?
+        assert ig.len() == 5
+        assert t_is_int(ig[0][0], 1) && t_is_int(ig[1][0], 2) && t_is_int(ig[1][1], 25)
+        assert t_is_int(ig[2][0], 6) && t_is_int(ig[2][1], 50)
+        assert t_is_int(ig[3][0], 11) && t_is_int(ig[4][0], 12)
+        // OR REPLACE resolves unique/PK conflicts by deleting conflicting rows.
+        t_changed(db.exec("INSERT OR REPLACE INTO t (id, v, u) VALUES (2, 77, 200), (7, 70, 200)")?)?
+        let (_, rep) = t_rows(db.exec("SELECT id, v, u FROM t WHERE u = 200")?)?
+        assert rep.len() == 1 && t_is_int(rep[0][0], 7) && t_is_int(rep[0][1], 70)
+        let (_, all) = t_rows(db.exec("SELECT id FROM t ORDER BY id")?)?
+        assert all.len() == 5
+        // INSERT ... SELECT with ON CONFLICT + RETURNING.
+        t_changed(db.exec("INSERT INTO t (id, v, u) SELECT 20, 200, 2000 FROM t WHERE id = 1 ON CONFLICT (id) DO UPDATE SET v = excluded.v")?)?
+        let (_, cf) = t_rows(db.exec("SELECT v FROM t WHERE id = 20")?)?
+        assert cf.len() == 1 && t_is_int(cf[0][0], 200)
+        // Prepared INSERT SELECT binds placeholders in the SELECT.
+        let ps = prepare_sql("INSERT INTO t (id, v, u) SELECT ?, ?, ? FROM t WHERE id = 1 RETURNING id")?
+        let (_, pr) = t_rows(db.exec_prepared(ps, [Value.Int(30), Value.Int(300), Value.Int(3000)])?)?
+        assert pr.len() == 1 && t_is_int(pr[0][0], 30)
+    }
+}
+
+test "SQL F completion: FK ON DELETE CASCADE/SET NULL, aggregates(expr), SAVEPOINT, DROP COLUMN" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-f-sql")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        // FK cascade / set null / restrict + schema round-trip.
+        t_changed(db.exec("CREATE TABLE par (id INTEGER PRIMARY KEY)")?)?
+        t_changed(db.exec("CREATE TABLE chi (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES par(id) ON DELETE CASCADE, note TEXT)")?)?
+        t_changed(db.exec("CREATE TABLE gchi (id INTEGER PRIMARY KEY, cid INTEGER, FOREIGN KEY (cid) REFERENCES chi(id) ON DELETE CASCADE)")?)?
+        t_changed(db.exec("CREATE TABLE sn (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES par(id) ON DELETE SET NULL)")?)?
+        t_changed(db.exec("CREATE TABLE rs (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES par(id) ON DELETE RESTRICT)")?)?
+        t_changed(db.exec("INSERT INTO par VALUES (1), (2), (3)")?)?
+        t_changed(db.exec("INSERT INTO chi VALUES (10, 1, 'a'), (11, 1, 'b'), (12, 2, 'c')")?)?
+        t_changed(db.exec("INSERT INTO gchi VALUES (100, 10), (101, 11)")?)?
+        t_changed(db.exec("INSERT INTO sn VALUES (20, 1), (21, 2)")?)?
+        t_changed(db.exec("INSERT INTO rs VALUES (30, 3)")?)?
+        let schema = Db.dump_sql(mut db)?
+        assert schema.contains("ON DELETE CASCADE") && schema.contains("ON DELETE SET NULL")
+        // Restrict blocks deleting a referenced parent row.
+        assert t_sql_fails(mut db, "DELETE FROM par WHERE id = 3")?
+        // Cascade deletes grandchildren then children; SET NULL nulls child FK.
+        t_changed(db.exec("DELETE FROM par WHERE id = 1")?)?
+        let (_, gc) = t_rows(db.exec("SELECT COUNT(*) FROM gchi")?)?
+        assert t_is_int(gc[0][0], 0)
+        let (_, ch) = t_rows(db.exec("SELECT id FROM chi ORDER BY id")?)?
+        assert ch.len() == 1 && t_is_int(ch[0][0], 12)
+        let (_, sn) = t_rows(db.exec("SELECT id, pid FROM sn ORDER BY id")?)?
+        assert sn.len() == 2 && t_is_null(sn[0][1]) && t_is_int(sn[1][1], 2)
+        // Aggregate expressions SUM(expr) and COUNT(CASE ...).
+        t_changed(db.exec("CREATE TABLE ag (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO ag VALUES (1,1,10),(2,1,20),(3,2,30),(4,2,40),(5,2,50)")?)?
+        let (_, ar) = t_rows(db.exec("SELECT grp, SUM(val + 1) AS s, COUNT(CASE WHEN val >= 40 THEN 1 END) AS c, SUM(DISTINCT val * 2) AS sd FROM ag GROUP BY grp ORDER BY grp")?)?
+        assert ar.len() == 2
+        assert t_is_int(ar[0][1], 32) && t_is_int(ar[0][2], 0) && t_is_int(ar[0][3], 60)
+        assert t_is_int(ar[1][1], 123) && t_is_int(ar[1][2], 2) && t_is_int(ar[1][3], 240)
+        let (_, ah) = t_rows(db.exec("SELECT grp FROM ag GROUP BY grp HAVING SUM(val + 1) > 50 ORDER BY SUM(val + 1) DESC")?)?
+        assert ah.len() == 1 && t_is_int(ah[0][0], 2)
+        let (_, ao) = t_rows(db.exec("SELECT grp FROM ag GROUP BY grp ORDER BY SUM(val + 1) DESC")?)?
+        assert t_is_int(ao[0][0], 2) && t_is_int(ao[1][0], 1)
+        // SAVEPOINT/ROLLBACK TO/RELEASE inside explicit and implicit transactions.
+        t_changed(db.exec("CREATE TABLE sp (id INTEGER PRIMARY KEY, v INTEGER)")?)?
+        t_changed(db.exec("BEGIN")?)?
+        t_changed(db.exec("INSERT INTO sp VALUES (1, 1)")?)?
+        t_changed(db.exec("SAVEPOINT a")?)?
+        t_changed(db.exec("INSERT INTO sp VALUES (2, 2)")?)?
+        t_changed(db.exec("SAVEPOINT b")?)?
+        t_changed(db.exec("UPDATE sp SET v = 20 WHERE id = 1")?)?
+        t_changed(db.exec("ROLLBACK TO a")?)?
+        let (_, s1) = t_rows(db.exec("SELECT id FROM sp")?)?
+        assert s1.len() == 1 && t_is_int(s1[0][0], 1)
+        let (_, s2) = t_rows(db.exec("SELECT v FROM sp WHERE id = 1")?)?
+        assert s2.len() == 1 && t_is_int(s2[0][0], 1)
+        // ROLLBACK TO keeps the savepoint usable; RELEASE removes it.
+        t_changed(db.exec("INSERT INTO sp VALUES (3, 3)")?)?
+        t_changed(db.exec("ROLLBACK TO a")?)?
+        let (_, s3) = t_rows(db.exec("SELECT COUNT(*) FROM sp")?)?
+        assert t_is_int(s3[0][0], 1)
+        t_changed(db.exec("INSERT INTO sp VALUES (4, 4)")?)?
+        t_changed(db.exec("RELEASE SAVEPOINT a")?)?
+        t_changed(db.exec("COMMIT")?)?
+        let (_, s4) = t_rows(db.exec("SELECT id FROM sp ORDER BY id")?)?
+        assert s4.len() == 2 && t_is_int(s4[0][0], 1) && t_is_int(s4[1][0], 4)
+        assert t_sql_fails(mut db, "ROLLBACK TO nope")?
+        // Implicit savepoint transaction: RELEASE outermost commits.
+        t_changed(db.exec("SAVEPOINT imp")?)?
+        t_changed(db.exec("INSERT INTO sp VALUES (5, 5)")?)?
+        t_changed(db.exec("RELEASE imp")?)?
+        let (_, s5) = t_rows(db.exec("SELECT COUNT(*) FROM sp")?)?
+        assert t_is_int(s5[0][0], 3)
+        // ALTER TABLE DROP COLUMN rewrites rows and shifts PK ordinal if needed.
+        t_changed(db.exec("CREATE TABLE dr (a TEXT, id INTEGER PRIMARY KEY, b INTEGER NOT NULL, c TEXT)")?)?
+        t_changed(db.exec("INSERT INTO dr VALUES ('x', 10, 5, 'y'), ('z', 20, 6, 'w')")?)?
+        t_changed(db.exec("ALTER TABLE dr DROP COLUMN a")?)?
+        let (cd, rd) = t_rows(db.exec("SELECT * FROM dr ORDER BY id")?)?
+        assert cd == ["id", "b", "c"] && rd.len() == 2
+        assert t_is_int(rd[0][0], 10) && t_is_int(rd[1][0], 20)
+        t_changed(db.exec("INSERT INTO dr (id, b) VALUES (30, 7)")?)?
+        t_changed(db.exec("ALTER TABLE dr DROP COLUMN c")?)?
+        let (_, rd2) = t_rows(db.exec("SELECT id, b FROM dr ORDER BY id")?)?
+        assert rd2.len() == 3 && t_is_int(rd2[2][0], 30)
+        // Rejected drops: PK, indexed, checked.
+        t_changed(db.exec("CREATE TABLE drx (id INTEGER PRIMARY KEY, v INTEGER CHECK (v > 0), w INTEGER)")?)?
+        t_changed(db.exec("CREATE INDEX drx_w ON drx(w)")?)?
+        assert t_sql_fails(mut db, "ALTER TABLE drx DROP COLUMN id")?
+        assert t_sql_fails(mut db, "ALTER TABLE drx DROP COLUMN v")?
+        assert t_sql_fails(mut db, "ALTER TABLE drx DROP COLUMN w")?
+    }
+}
+
+test "SQL read-path optimizations: correlated index, ordered join limit, hash grouping, simple select" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-read-opt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db = Db.open(path)?
+        defer Db.close(move db)
+        let v0 = Db.schema_version(db)
+        t_changed(db.exec("CREATE TABLE acct (id INTEGER PRIMARY KEY, name TEXT)")?)?
+        t_changed(db.exec("CREATE TABLE prod (id INTEGER PRIMARY KEY, name TEXT)")?)?
+        t_changed(db.exec("CREATE TABLE ord (id INTEGER PRIMARY KEY, acct_id INTEGER NOT NULL, prod_id INTEGER, qty INTEGER, total INTEGER, created_at INTEGER)")?)?
+        t_changed(db.exec("CREATE INDEX idx_ord_acct ON ord (acct_id, id)")?)?
+        t_changed(db.exec("CREATE INDEX idx_ord_prod ON ord (prod_id)")?)?
+        t_changed(db.exec("INSERT INTO acct VALUES (1, 'a1'), (2, 'a2'), (3, 'a3')")?)?
+        t_changed(db.exec("INSERT INTO prod VALUES (1, 'P1'), (2, 'P2')")?)?
+        t_changed(db.exec("INSERT INTO ord VALUES (1,1,1,2,20,0),(2,1,2,3,30,0),(3,1,1,1,10,0),(4,2,2,4,40,0),(5,2,99,5,50,0),(6,3,1,6,60,0),(7,3,NULL,NULL,NULL,0)")?)?
+        let v1 = Db.schema_version(db)
+        assert v1 > v0
+        // Correlated scalar subquery uses the composite index for outer-col comparisons.
+        let (_, c1) = t_rows(db.exec("SELECT a.id, (SELECT COALESCE(SUM(o.total), 0) FROM ord o WHERE o.acct_id = a.id) AS spent FROM acct a ORDER BY a.id")?)?
+        assert c1.len() == 3
+        assert t_is_int(c1[0][1], 60) && t_is_int(c1[1][1], 90) && t_is_int(c1[2][1], 60)
+        let (_, c2) = t_rows(db.exec("SELECT a.id, (SELECT COALESCE(SUM(o.total), 0) FROM ord o WHERE a.id = o.acct_id) AS spent FROM acct a ORDER BY a.id")?)?
+        assert c2.len() == 3 && t_is_int(c2[0][1], 60) && t_is_int(c2[1][1], 90) && t_is_int(c2[2][1], 60)
+        // Ordered join with LIMIT stops after enough joined rows; missing right rows
+        // are skipped for INNER and null-extended for LEFT.
+        let (_, j1) = t_rows(db.exec("SELECT o.id, p.name FROM ord o JOIN prod p ON p.id = o.prod_id WHERE o.acct_id = 2 ORDER BY o.id DESC LIMIT 1")?)?
+        assert j1.len() == 1 && t_is_int(j1[0][0], 4) && t_is_text(j1[0][1], "P2")
+        let (_, j2) = t_rows(db.exec("SELECT o.id, p.name FROM ord o LEFT JOIN prod p ON p.id = o.prod_id WHERE o.acct_id = 2 ORDER BY o.id DESC LIMIT 2")?)?
+        assert j2.len() == 2 && t_is_int(j2[0][0], 5) && t_is_null(j2[0][1]) && t_is_int(j2[1][0], 4)
+        // Hash GROUP BY on one integer column (including NULL) and simple-column
+        // aggregate fast path with NULL inputs.
+        let (_, g1) = t_rows(db.exec("SELECT prod_id, COUNT(*), COUNT(total), SUM(total), AVG(total), MIN(total), MAX(total) FROM ord WHERE prod_id IS NOT NULL GROUP BY prod_id ORDER BY prod_id")?)?
+        assert g1.len() == 3
+        assert t_is_int(g1[0][0], 1) && t_is_int(g1[0][1], 3) && t_is_int(g1[0][3], 90) && t_is_int(g1[0][4], 30) && t_is_int(g1[0][5], 10) && t_is_int(g1[0][6], 60)
+        assert t_is_int(g1[1][0], 2) && t_is_int(g1[1][1], 2) && t_is_int(g1[1][3], 70) && t_is_int(g1[1][4], 35)
+        assert t_is_int(g1[2][0], 99) && t_is_int(g1[2][1], 1) && t_is_int(g1[2][3], 50)
+        let (_, g2) = t_rows(db.exec("SELECT COUNT(*), COUNT(total), SUM(total), AVG(total), MIN(total), MAX(total) FROM ord WHERE prod_id IS NULL")?)?
+        assert g2.len() == 1 && t_is_int(g2[0][0], 1) && t_is_int(g2[0][1], 0)
+        assert t_is_null(g2[0][2]) && t_is_null(g2[0][3]) && t_is_null(g2[0][4]) && t_is_null(g2[0][5])
+        // Simple-select fast path: qualified/aliased columns, non-PK predicate,
+        // and canonical UUID/DECIMAL projection.
+        let (cols, s1) = t_rows(db.exec("SELECT o.id AS oid, o.total AS amt FROM ord AS o WHERE o.acct_id = 1")?)?
+        assert cols == ["oid", "amt"] && s1.len() == 3 && t_is_int(s1[0][0], 1) && t_is_int(s1[2][1], 10)
+        t_changed(db.exec("CREATE TABLE typ (id INTEGER PRIMARY KEY, u UUID, d DECIMAL(8,2))")?)?
+        t_changed(db.exec("INSERT INTO typ VALUES (1, '550e8400-e29b-41d4-a716-446655440000', '12.30')")?)?
+        let (_, s2) = t_rows(db.exec("SELECT id, u, d FROM typ WHERE id = 1")?)?
+        assert s2.len() == 1 && t_is_text(s2[0][1], "550e8400-e29b-41d4-a716-446655440000") && t_is_text(s2[0][2], "12.30")
+        // Schema version increments on local DDL and stays stable across data-only reads.
+        let v2 = Db.schema_version(db)
+        let _ = db.exec("SELECT id FROM ord WHERE id = 1")?
+        let _ = db.exec("SELECT id FROM ord WHERE id = 2")?
+        let v3 = Db.schema_version(db)
+        assert v3 == v2
+        t_changed(db.exec("CREATE INDEX idx_typ_d ON typ(d)")?)?
+        assert Db.schema_version(db) > v3
+        // UPDATE skips index maintenance for unchanged indexed columns but
+        // still updates indexes/unique checks when an indexed value changes.
+        t_changed(db.exec("CREATE TABLE uidx (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)")?)?
+        t_changed(db.exec("INSERT INTO uidx VALUES (1, 10, 1), (2, 20, 2)")?)?
+        t_changed(db.exec("UPDATE uidx SET v = v + 1 WHERE id = 1")?)?
+        let (_, u1) = t_rows(db.exec("SELECT id FROM uidx WHERE u = 10")?)?
+        assert u1.len() == 1 && t_is_int(u1[0][0], 1)
+        t_changed(db.exec("UPDATE uidx SET u = 30 WHERE id = 1")?)?
+        let (_, u2) = t_rows(db.exec("SELECT id FROM uidx WHERE u = 10")?)?
+        assert u2.len() == 0
+        let (_, u3) = t_rows(db.exec("SELECT id FROM uidx WHERE u = 30")?)?
+        assert u3.len() == 1 && t_is_int(u3[0][0], 1)
+        assert t_sql_fails(mut db, "UPDATE uidx SET u = 20 WHERE id = 1")?
+        let (_, u4) = t_rows(db.exec("SELECT u FROM uidx WHERE id = 1")?)?
+        assert t_is_int(u4[0][0], 30)
+    }
+}

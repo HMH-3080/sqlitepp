@@ -30,12 +30,12 @@ API:
 - `db.all(sql, params?)` -> array of objects; `db.get(...)` -> object/undefined
 - `db.prepare(sql)` -> `Statement` (`bindCount`, `bind`, `bindAll`, `reset`, `clearBindings`, `step`, `columns`, `row`, `finalize`)
 - `db.begin()/commit()/rollback()/inTransaction()/transaction(fn)`
-- `db.checkpoint() -> bool`, `db.setLaneQuota(bytes)`, `db.laneBytes`, `db.backup(path)`, `db.changes()`, `db.close()`
+- `db.checkpoint() -> bool`, `db.setLaneQuota(bytes)`, `db.laneBytes`, `db.backup(path)`, `db.changes()`, `db.lastInsertRowid()`, `db.close()`
 - Error classes: `SqlppError`, `SqlppInterfaceError`, `SqlppDatabaseError`, `SqlppOperationalError`, `SqlppIntegrityError`, `SqlppProgrammingError`, `SqlppNotSupportedError`; constants in `sqlpp.constants`.
 
 Limits:
 - Synchronous API (no async worker pool yet); Node event loop blocks during calls.
-- `REAL` maps to JS `number` (floats), `BLOB` maps to Node `Buffer` / `Uint8Array`.
+- `REAL` maps to JS `number` (floats), `BLOB` maps to Node `Buffer` / `Uint8Array`; `Date` parameters bind as UTC ISO `...mmmZ` text; UUID/DECIMAL/JSON/DATE/TIME values pass through as canonical strings.
 - `INTEGER` results are JS `Number` (int64 values beyond 2^53 lose precision); use the C ABI or a future BigInt option for exact 64-bit values.
 - Statements are materialized rows on step; finalize statements before closing DB (close auto-finalizes tracked statements).
 - Tests: `SQLPP_LIBRARY=/tmp/libsqlpp.so ./node/build.sh && node --test node/test/sqlpp.test.mjs`.

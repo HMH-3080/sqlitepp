@@ -65,7 +65,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
               <p><span class="plan-n">2</span><span>SEARCH products USING INTEGER PRIMARY KEY (rowid=?)</span></p>
               <p><span class="plan-n">3</span><span>USE INDEX idx_orders_account FOR ORDER BY</span></p>
             </div>
-            <figcaption>Verified in the test suite. With the ordered composite index, this benchmark join read fell from 151 µs to 17.7 µs.</figcaption>
+            <figcaption>Verified in the test suite. With the ordered composite index and read-path pass, this benchmark join read fell from 520 µs to 51 µs at 10k orders.</figcaption>
           </figure>
         </div>
       </div>
@@ -131,7 +131,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
           <dl class="spec-list">
             <div class="spec-row">
               <dt>engine</dt>
-              <dd>4 KiB pages, WAL v2 with CRC-32, snapshot isolation, 256 read snapshots, online checkpoint, WAL-direct group commit.</dd>
+              <dd>4 KiB pages, WAL v2 with CRC-32, snapshot isolation, 256 read snapshots, persistent 512-page version-validated LRU page cache, split/online checkpoint, WAL-direct group commit.</dd>
             </div>
             <div class="spec-row">
               <dt>indexes</dt>
@@ -139,11 +139,11 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
             </div>
             <div class="spec-row">
               <dt>sql</dt>
-              <dd>Joins including right and full outer, USING, CTEs, views, correlated subqueries, UNION and set operations, UPSERT, CHECK, foreign key restrict, AUTOINCREMENT, aggregates, scalar expressions and prepared bindings.</dd>
+              <dd>Joins including right and full outer, USING, CTEs, views, correlated subqueries, UNION and set operations, UPSERT, RETURNING, INSERT OR IGNORE/REPLACE/SELECT, immediate ON DELETE CASCADE/SET NULL/RESTRICT, SAVEPOINT, CHECK, AUTOINCREMENT, aggregates over expressions, scalar expressions and prepared bindings.</dd>
             </div>
             <div class="spec-row">
               <dt>drivers</dt>
-              <dd>Stateful C ABI, Python DB-API with prepared statement cache, Node addon, Go cgo package, interactive CLI and REPL, binary backup and restore.</dd>
+              <dd>Stateful C ABI, Python DB-API with prepared-statement and schema-versioned metadata caches + packed row fetch, Node addon, Go cgo package, interactive CLI and REPL, binary backup and restore.</dd>
             </div>
             <div class="spec-row">
               <dt>durability</dt>
@@ -151,7 +151,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
             </div>
             <div class="spec-row">
               <dt>proof</dt>
-              <dd>119 Blood tests, 29 driver tests, 72 differential SQL statements across 4 seeds, C stateful example and zero lint findings.</dd>
+              <dd>148 Blood tests, 44 driver tests (23 Python + 10 Node + 11 Go), 85 differential SQL statements across 4 seeds, C stateful example and zero lint findings.</dd>
             </div>
           </dl>
         </div>
@@ -184,13 +184,13 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
             <p class="lede">An early preview. These are the gaps tracked before v1.0.</p>
           </div>
           <ul class="limits-list">
-            <li><strong>page cache.</strong> Still per transaction. Auto commit reads start a fresh cache, and a shared cache is roadmap.</li>
-            <li><strong>WAL.</strong> Full 4 KiB pages per commit. Write throughput tracks commit fsync, and checkpoints rewrite the main file and checksum sidecar.</li>
+            <li><strong>page cache and plans.</strong> Each connection keeps a persistent 512-page version-validated LRU cache, but there is no cross-process shared page cache or full prepared-plan cache yet.</li>
+            <li><strong>WAL and writes.</strong> Full 4 KiB pages per commit. Checkpoints now use incremental checksum updates and split materialization outside the main lock, but write-path B-tree/catalog work still leaves a ~1.7× gap to native SQLite3 on tiny tmpfs transactions.</li>
             <li><strong>hot keys.</strong> Same row conflicts retry. One hot transaction can stretch tail latency even when disjoint work commits in parallel.</li>
-            <li><strong>planner.</strong> No cost model. Non primary key joins materialize and nested loop, and index ordered reads are limited to integer columns in one direction.</li>
-            <li><strong>SQL.</strong> Recursive CTE, foreign key actions, INSERT SELECT, RETURNING, aggregate expressions, joins in UPDATE and DELETE, table level composite keys, SAVEPOINT and LIKE ESCAPE are not in yet.</li>
-            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT8 has no CAT7 migration. Binary backup requires no active transactions, and snapshot slots are fixed at 256.</li>
-            <li><strong>release.</strong> CI covers checks, driver tests, differential SQL and the site build, but performance regression gates and an automated release pipeline are not wired up yet. Metrics and tracing are still future work.</li>
+            <li><strong>planner.</strong> No cost model; general joins materialize and nested loop (only ordered PK joins with LIMIT use an early-stop path), and index ordered reads are limited to integer columns in one direction.</li>
+            <li><strong>SQL.</strong> Recursive CTEs, CREATE VIEW column lists, deferred FKs and ON UPDATE actions, table-level composite UNIQUE/PRIMARY KEY declarations, alias.*, joins in UPDATE/DELETE, LIKE ESCAPE and DROP COLUMN on indexed/checked/FK columns are not in yet.</li>
+            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT9 has no migration from older formats. Binary backup requires no active transactions, and snapshot slots are fixed at 256.</li>
+            <li><strong>release.</strong> CI covers checks, lint, driver tests, differential SQL, C examples, the perf gate and the site build; automated release publishing, metrics and tracing are still future work.</li>
           </ul>
           <div class="limits-actions">
             <a class="btn btn-primary" href={docs.benchmarks}>read the benchmarks</a>
@@ -217,7 +217,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
           <a href={docs.examples}>examples</a>
           <a href={docs.blood}>blood language</a>
         </div>
-        <p class="footer-fine">Early preview, not production software. Benchmarks run on a local encrypted btrfs NVMe volume. This site is built with Astro and lives in the repository under site/.</p>
+        <p class="footer-fine">Early preview, not production software. Benchmarks run on local encrypted-btrfs NVMe and tmpfs volumes; host variance is documented in BENCHMARKS.md. This site is built with Astro and lives in the repository under site/.</p>
       </div>
     </div>
   </footer>

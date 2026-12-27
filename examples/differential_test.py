@@ -120,6 +120,10 @@ def main():
             item_ins.append(f"INSERT INTO items VALUES ({i}, {(i - 1) % 4 + 1}, {i * 7}, 'k{i % 5}')")
         setup += ";\n".join(item_ins) + ";\n"
         setup += "CREATE INDEX ix_items_ab ON items (a, b);\n"
+        setup += "CREATE TABLE np (a INTEGER, b TEXT);\n"
+        setup += "INSERT INTO np VALUES (10, 'p'), (20, 'q'), (30, 'r');\n"
+        setup += "CREATE TABLE ad (id INTEGER PRIMARY KEY, a INTEGER, b TEXT);\n"
+        setup += "INSERT INTO ad VALUES (1, 7, 'beta'), (2, 8, 'gamma');\n"
 
         p = subprocess.run([args.sqlpp, sp_db, setup], text=True, capture_output=True)
         if p.returncode != 0:
@@ -164,6 +168,19 @@ def main():
             "SELECT id, a, b FROM items WHERE a = 3 ORDER BY b DESC, id",
             "DELETE FROM items WHERE a = 4 AND b > 200",
             "SELECT id, a, b FROM items ORDER BY a, b, id",
+            "SELECT rowid, id FROM t WHERE id <= 5 ORDER BY rowid",
+            "SELECT oid, _rowid_, name FROM t WHERE rowid = 7",
+            "SELECT rowid FROM t ORDER BY rowid DESC LIMIT 5",
+            "SELECT id, rowid + val FROM t WHERE rowid BETWEEN 2 AND 6 ORDER BY rowid",
+            "SELECT rowid, a, b FROM np WHERE rowid >= 2 ORDER BY _rowid_ DESC",
+            "SELECT grp, SUM(val + 1), COUNT(CASE WHEN val > 50 THEN 1 END) FROM t GROUP BY grp ORDER BY grp",
+            "INSERT OR IGNORE INTO u (id, v) VALUES (1, 'dup-a'), (7, 'g')",
+            "INSERT OR REPLACE INTO u (id, v) VALUES (8, 'a'), (9, 'h')",
+            "INSERT INTO u (id, v) SELECT id + 100, 'sel' || id FROM t WHERE id IN (1, 2) RETURNING id, v",
+            "SELECT id, v FROM u ORDER BY id",
+            "UPDATE items SET b = b + 1 WHERE id = 2 RETURNING id, b",
+            "ALTER TABLE ad DROP COLUMN b",
+            "SELECT * FROM ad ORDER BY id",
         ]
         for _ in range(30):
             queries.append(f"SELECT id, grp, name, val FROM t WHERE {build_expr(rng, 2)} ORDER BY id")

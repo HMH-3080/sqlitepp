@@ -1,0 +1,435 @@
+/// Calendar and clock helpers for DATE/TIME/TIMESTAMP strict types and the
+/// SQLite-flavoured date functions. All stored timestamps are UTC text with
+/// fixed-width canonical forms; arithmetic uses Unix milliseconds (i64).
+namespace sqlpp
+
+@derive(Copy)
+pub struct DateParts {
+    pub year: i64
+    pub month: u64
+    pub day: u64
+    pub hour: u64
+    pub minute: u64
+    pub second: u64
+    pub millis: u64
+}
+
+priv fn tv_digit(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u64()) } else { .None }
+}
+
+priv fn tv_two(s: str, at: u64) -> Option<u64> {
+    if at + 2 > s.len() { return .None }
+    let a = match tv_digit(s.byte(at)) { .Some(v) => v, .None => return .None }
+    let b = match tv_digit(s.byte(at + 1)) { .Some(v) => v, .None => return .None }
+    .Some(a * 10 + b)
+}
+
+priv fn tv_four(s: str, at: u64) -> Option<u64> {
+    if at + 4 > s.len() { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let d = match tv_digit(s.byte(at + i)) { .Some(x) => x, .None => return .None }
+        v = v * 10 + d
+        i += 1
+    }
+    .Some(v)
+}
+
+pub fn tv_is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+pub fn tv_days_in_month(year: i64, month: u64) -> u64 {
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        31
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else if month == 2 {
+        if tv_is_leap(year) { 29 } else { 28 }
+    } else {
+        0
+    }
+}
+
+pub fn tv_days_from_civil(y_in: i64, m_in: u64, d_in: u64) -> i64 {
+    let y = y_in - (if m_in <= 2 { 1 } else { 0 })
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp: i64 = if m_in > 2 { m_in.to_i64() - 3 } else { m_in.to_i64() + 9 }
+    let doy = (153 * mp + 2) / 5 + d_in.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn tv_civil_from_days(days_in: i64) -> (i64, u64, u64) {
+    let z = days_in + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = y + (if m <= 2 { 1 } else { 0 })
+    (year, m.to_u64(), d.to_u64())
+}
+
+/// Parses a strict calendar date (`YYYY-MM-DD`) and validates leap/month days.
+pub fn tv_parse_date(s_in: str) -> Option<(i64, u64, u64)> {
+    let s = std.text.trim(s_in)
+    if s.len() != 10 { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let y = match tv_four(s, 0) { .Some(v) => v, .None => return .None }
+    let m = match tv_two(s, 5) { .Some(v) => v, .None => return .None }
+    let d = match tv_two(s, 8) { .Some(v) => v, .None => return .None }
+    if m < 1 || m > 12 { return .None }
+    let dim = tv_days_in_month(y.to_i64(), m)
+    if d < 1 || d > dim { return .None }
+    .Some((y.to_i64(), m, d))
+}
+
+/// Parses `HH:MM:SS[.fff]` (1-9 fractional digits, truncated to ms).
+pub fn tv_parse_time_only(s_in: str) -> Option<(u64, u64, u64, u64)> {
+    let s = std.text.trim(s_in)
+    if s.len() < 8 { return .None }
+    if s.byte(2) != ':' || s.byte(5) != ':' { return .None }
+    let h = match tv_two(s, 0) { .Some(v) => v, .None => return .None }
+    let mi = match tv_two(s, 3) { .Some(v) => v, .None => return .None }
+    let se = match tv_two(s, 6) { .Some(v) => v, .None => return .None }
+    if h > 23 || mi > 59 || se > 59 { return .None }
+    let ms: u64 = 0
+    if s.len() > 8 {
+        if s.byte(8) != '.' || s.len() == 9 { return .None }
+        let frac = s.len() - 9
+        if frac > 9 { return .None }
+        let mut_ms: u64 = 0
+        let digits: u64 = 0
+        let i: u64 = 0
+        while i < frac {
+            let d = match tv_digit(s.byte(9 + i)) { .Some(v) => v, .None => return .None }
+            if i < 3 {
+                mut_ms = mut_ms * 10 + d
+                digits += 1
+            }
+            i += 1
+        }
+        while digits < 3 { mut_ms = mut_ms * 10; digits += 1 }
+        ms = mut_ms
+    }
+    .Some((h, mi, se, ms))
+}
+
+/// Parses an ISO-like timestamp with optional time and `Z`/`±HH:MM` offset,
+/// normalizing to UTC Unix milliseconds. Date-only is midnight UTC.
+pub fn tv_parse_datetime(s_in: str) -> Option<i64> {
+    let s = std.text.trim(s_in)
+    if s.len() < 10 { return .None }
+    let (y, mo, d) = match tv_parse_date(s[0..10].clone()) { .Some(v) => v, .None => return .None }
+    if s.len() == 10 {
+        return .Some(tv_days_from_civil(y, mo, d) * 86_400_000i64)
+    }
+    let sep = s.byte(10)
+    if sep != 'T' && sep != ' ' && sep != 't' { return .None }
+    if s.len() < 19 { return .None }
+    if s.byte(13) != ':' || s.byte(16) != ':' { return .None }
+    let h = match tv_two(s, 11) { .Some(v) => v, .None => return .None }
+    let mi = match tv_two(s, 14) { .Some(v) => v, .None => return .None }
+    let se = match tv_two(s, 17) { .Some(v) => v, .None => return .None }
+    if h > 23 || mi > 59 || se > 59 { return .None }
+    let ms: u64 = 0
+    let pos: u64 = 19
+    if pos < s.len() && s.byte(pos) == '.' {
+        let start = pos + 1
+        let end = start
+        while end < s.len() {
+            let c = s.byte(end)
+            if c >= '0' && c <= '9' { end += 1 } else { break }
+        }
+        let frac = end - start
+        if frac == 0 || frac > 9 { return .None }
+        let mut_m: u64 = 0
+        let digits: u64 = 0
+        let i: u64 = 0
+        while i < frac {
+            let dig = match tv_digit(s.byte(start + i)) { .Some(v) => v, .None => return .None }
+            if i < 3 { mut_m = mut_m * 10 + dig; digits += 1 }
+            i += 1
+        }
+        while digits < 3 { mut_m = mut_m * 10; digits += 1 }
+        ms = mut_m
+        pos = end
+    }
+    let offset_min: i64 = 0
+    if pos < s.len() {
+        let c = s.byte(pos)
+        if c == 'Z' || c == 'z' {
+            if pos + 1 != s.len() { return .None }
+        } else if c == '+' || c == '-' {
+            if pos + 6 != s.len() || s.byte(pos + 3) != ':' { return .None }
+            let oh = match tv_two(s, pos + 1) { .Some(v) => v, .None => return .None }
+            let om = match tv_two(s, pos + 4) { .Some(v) => v, .None => return .None }
+            if oh > 23 || om > 59 { return .None }
+            let mag: i64 = (oh * 60 + om).to_i64()
+            if c == '+' { offset_min = mag } else { offset_min = 0i64 - mag }
+        } else {
+            return .None
+        }
+    }
+    let days = tv_days_from_civil(y, mo, d)
+    let base = days * 86_400_000i64
+        + h.to_i64() * 3_600_000i64
+        + mi.to_i64() * 60_000i64
+        + se.to_i64() * 1000i64
+        + ms.to_i64()
+    .Some(base - offset_min * 60_000i64)
+}
+
+pub fn tv_parts_from_ms(ms: i64) -> DateParts {
+    let day_ms: i64 = 86_400_000
+    let mut_days = ms / day_ms
+    let mut_rem = ms % day_ms
+    if mut_rem < 0 {
+        mut_rem += day_ms
+        mut_days -= 1
+    }
+    let (y, m, d) = tv_civil_from_days(mut_days)
+    let hour = (mut_rem / 3_600_000i64).to_u64()
+    let min = ((mut_rem % 3_600_000i64) / 60_000i64).to_u64()
+    let sec = ((mut_rem % 60_000i64) / 1000i64).to_u64()
+    let milli = (mut_rem % 1000i64).to_u64()
+    DateParts { year: y, month: m, day: d, hour, minute: min, second: sec, millis: milli }
+}
+
+pub fn tv_pad(mut out: str, v: i64, width: u64) {
+    let negative = v < 0
+    let mag: u64 = if negative { (0i64 - v).to_u64() } else { v.to_u64() }
+    let tmp: str = ""
+    std.text.push_u64(mut tmp, mag)
+    if negative { out.push("-") }
+    let pad: u64 = if tmp.len() < width { width - tmp.len() } else { 0 }
+    let i: u64 = 0
+    while i < pad { out.push("0"); i += 1 }
+    out.push(tmp)
+}
+
+pub fn tv_format_date(ms: i64) -> str {
+    let p = tv_parts_from_ms(ms)
+    let out: str = ""
+    tv_pad(mut out, p.year, 4)
+    out.push("-")
+    tv_pad(mut out, p.month.to_i64(), 2)
+    out.push("-")
+    tv_pad(mut out, p.day.to_i64(), 2)
+    out
+}
+
+pub fn tv_format_time(ms: i64) -> str {
+    let p = tv_parts_from_ms(ms)
+    let out: str = ""
+    tv_pad(mut out, p.hour.to_i64(), 2)
+    out.push(":")
+    tv_pad(mut out, p.minute.to_i64(), 2)
+    out.push(":")
+    tv_pad(mut out, p.second.to_i64(), 2)
+    out
+}
+
+pub fn tv_format_datetime(ms: i64) -> str {
+    let d = tv_format_date(ms)
+    let t = tv_format_time(ms)
+    let out = d.clone()
+    out.push(" ")
+    out.push(t)
+    out
+}
+
+pub fn tv_format_canonical_timestamp(ms: i64) -> str {
+    let p = tv_parts_from_ms(ms)
+    let out = tv_format_date(ms)
+    out.push("T")
+    out.push(tv_format_time(ms))
+    out.push(".")
+    tv_pad(mut out, p.millis.to_i64(), 3)
+    out.push("Z")
+    out
+}
+
+pub fn tv_format_canonical_time(ms: i64) -> str {
+    let p = tv_parts_from_ms(ms)
+    let out = tv_format_time(ms)
+    out.push(".")
+    tv_pad(mut out, p.millis.to_i64(), 3)
+    out
+}
+
+pub fn tv_julian_day(ms: i64) -> f64 {
+    2440587.5 + ms.to_f64() / 86_400_000.0
+}
+
+pub fn tv_ms_from_julian(jd: f64) -> i64 {
+    let x = (jd - 2440587.5) * 86_400_000.0
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+
+/// Day-of-year 1..366.
+pub fn tv_day_of_year(p: DateParts) -> u64 {
+    let start = tv_days_from_civil(p.year, 1, 1)
+    let cur = tv_days_from_civil(p.year, p.month, p.day)
+    (cur - start + 1).to_u64()
+}
+
+/// Formats SQLite-ish strftime codes for a UTC instant.
+pub fn tv_strftime(fmt: str, ms: i64) -> str {
+    let p = tv_parts_from_ms(ms)
+    let out: str = ""
+    let pos: u64 = 0
+    let done = false
+    while !done {
+        let found_opt: Option<u64> = try {
+            .Some(fmt.find_from("%", pos)?)
+        } catch {
+            std.NotFound => .None,
+        }
+        let found = match found_opt {
+            .Some(v) => v,
+            .None => {
+                if pos < fmt.len() { out.push(fmt[pos..fmt.len()].clone()) }
+                done = true
+                u64.MAX
+            },
+        }
+        if done { break }
+        if found > pos { out.push(fmt[pos..found].clone()) }
+        if found + 1 >= fmt.len() {
+            out.push("%")
+            done = true
+            break
+        }
+        let spec = fmt.byte(found + 1)
+        if spec == 'Y' { tv_pad(mut out, p.year, 4) }
+        else if spec == 'm' { tv_pad(mut out, p.month.to_i64(), 2) }
+        else if spec == 'd' { tv_pad(mut out, p.day.to_i64(), 2) }
+        else if spec == 'H' { tv_pad(mut out, p.hour.to_i64(), 2) }
+        else if spec == 'M' { tv_pad(mut out, p.minute.to_i64(), 2) }
+        else if spec == 'S' { tv_pad(mut out, p.second.to_i64(), 2) }
+        else if spec == 'f' {
+            tv_pad(mut out, p.second.to_i64(), 2)
+            out.push(".")
+            tv_pad(mut out, p.millis.to_i64(), 3)
+        }
+        else if spec == 'j' { tv_pad(mut out, tv_day_of_year(p).to_i64(), 3) }
+        else if spec == 'w' {
+            let days = ms / 86_400_000i64
+            let mut_w = (days + 4) % 7
+            if mut_w < 0 { mut_w += 7 }
+            std.text.push_u64(mut out, mut_w.to_u64())
+        }
+        else if spec == 's' {
+            let secs = ms / 1000i64
+            std.text.push_i64(mut out, secs)
+        }
+        else if spec == 'J' {
+            let jd = tv_julian_day(ms)
+            std.text.push_f64_shortest(mut out, jd)
+        }
+        else if spec == 'F' {
+            out.push(tv_format_date(ms))
+        }
+        else if spec == 'T' {
+            out.push(tv_format_time(ms))
+        }
+        else if spec == '%' { out.push("%") }
+        else {
+            out.push("%")
+            out.push(fmt[found + 1..found + 2].clone())
+        }
+        pos = found + 2
+    }
+    out
+}
+
+/// Parses the numeric portion of a simple SQLite-style modifier such as
+/// `+3 days`, `-2 hours`, `+90 minutes`, `+5 seconds`. Returns signed count + unit.
+priv fn tv_parse_day_modifier(s: str) -> Option<(i64, str)> {
+    let t = std.text.trim(s)
+    if t.len() < 3 { return .None }
+    let sign: i64 = if t.byte(0) == '+' { 1 } else if t.byte(0) == '-' { -1 } else { return .None }
+    let mut_i: u64 = 1
+    let mut_v: i64 = 0
+    let mut_n: u64 = 0
+    while mut_i < t.len() {
+        let d = match tv_digit(t.byte(mut_i)) { .Some(x) => x, .None => break }
+        mut_v = mut_v * 10 + d.to_i64()
+        mut_n += 1
+        mut_i += 1
+    }
+    if mut_n == 0 { return .None }
+    let rest = std.text.trim(t[mut_i..t.len()].clone())
+    if rest.len() == 0 { return .None }
+    .Some((sign * mut_v, rest))
+}
+
+/// Applies simple modifiers (days/hours/minutes/seconds, start of day/month/year,
+/// no-op `utc`/`localtime`). Returns None on unsupported modifier.
+pub fn tv_apply_modifier(ms: i64, m: str) -> Option<i64> {
+    let t = std.text.trim(m)
+    if t.len() == 0 { return .None }
+    if ci_eq(t, "utc") || ci_eq(t, "localtime") { return .Some(ms) }
+    if ci_eq(t, "start of day") {
+        let p = tv_parts_from_ms(ms)
+        return .Some(tv_days_from_civil(p.year, p.month, p.day) * 86_400_000i64)
+    }
+    if ci_eq(t, "start of month") {
+        let p = tv_parts_from_ms(ms)
+        return .Some(tv_days_from_civil(p.year, p.month, 1) * 86_400_000i64)
+    }
+    if ci_eq(t, "start of year") {
+        let p = tv_parts_from_ms(ms)
+        return .Some(tv_days_from_civil(p.year, 1, 1) * 86_400_000i64)
+    }
+    match tv_parse_day_modifier(t) {
+        .Some((n, unit)) => {
+            let u = std.text.trim(unit)
+            if ci_eq(u, "day") || ci_eq(u, "days") { return .Some(ms + n * 86_400_000i64) }
+            if ci_eq(u, "hour") || ci_eq(u, "hours") { return .Some(ms + n * 3_600_000i64) }
+            if ci_eq(u, "minute") || ci_eq(u, "minutes") { return .Some(ms + n * 60_000i64) }
+            if ci_eq(u, "second") || ci_eq(u, "seconds") { return .Some(ms + n * 1000i64) }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// Extracts canonical UTC date text from a date/timestamp input.
+pub fn tv_canonical_date(s: str) -> Option<str> {
+    match tv_parse_datetime(s) {
+        .Some(ms) => .Some(tv_format_date(ms)),
+        .None => .None,
+    }
+}
+
+/// Extracts canonical UTC time text with milliseconds (`HH:MM:SS.mmm`) from a
+/// time-only string or a full timestamp input.
+pub fn tv_canonical_time(s: str) -> Option<str> {
+    match tv_parse_time_only(s) {
+        .Some((h, mi, se, ms)) => {
+            let v = h * 3_600_000u64 + mi * 60_000u64 + se * 1000u64 + ms
+            .Some(tv_format_canonical_time(v.to_i64()))
+        },
+        .None => match tv_parse_datetime(s) {
+            .Some(ms) => .Some(tv_format_canonical_time(ms)),
+            .None => .None,
+        },
+    }
+}
+
+/// Extracts canonical UTC timestamp text (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn tv_canonical_timestamp(s: str) -> Option<str> {
+    match tv_parse_datetime(s) {
+        .Some(ms) => .Some(tv_format_canonical_timestamp(ms)),
+        .None => .None,
+    }
+}

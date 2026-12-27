@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func testDB(t *testing.T) (string, string) {
@@ -399,5 +400,99 @@ func TestTransactRetriesTypedConflictsOnly(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("rows=%d, want 1", n)
+	}
+}
+
+func TestLastInsertRowidAndRowidColumn(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE r (a TEXT, b INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	rid, err := c.LastInsertRowid()
+	if err != nil || rid != 0 {
+		t.Fatalf("initial last rowid=%d err=%v", rid, err)
+	}
+	if _, err := c.Exec("INSERT INTO r VALUES ('q', 7), ('r', 8)"); err != nil {
+		t.Fatal(err)
+	}
+	rid, err = c.LastInsertRowid()
+	if err != nil || rid != 2 {
+		t.Fatalf("after insert last rowid=%d err=%v", rid, err)
+	}
+	rows, err := c.Query("SELECT rowid, last_insert_rowid() FROM r WHERE rowid = 2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if len(rows.Data) != 1 {
+		t.Fatalf("rows=%v", rows.Data)
+	}
+	gotRowid, _ := rows.Data[0][0].(int64)
+	gotLast, _ := rows.Data[0][1].(int64)
+	if gotRowid != 2 || gotLast != 2 {
+		t.Fatalf("row=%v", rows.Data[0])
+	}
+	if _, err := c.Exec("UPDATE r SET b = 9 WHERE rowid = 1"); err != nil {
+		t.Fatal(err)
+	}
+	rid, err = c.LastInsertRowid()
+	if err != nil || rid != 2 {
+		t.Fatalf("after update last rowid=%d err=%v", rid, err)
+	}
+}
+
+func TestStrictTypeAdapters(t *testing.T) {
+	dir, db := testDB(t)
+	defer os.RemoveAll(dir)
+	c := mustOpen(t, db)
+	defer c.Close()
+	if _, err := c.Exec("CREATE TABLE ta (id INTEGER PRIMARY KEY, flag BOOLEAN, u UUID, d DATE, ts TIMESTAMP, j JSON, m DECIMAL(10,2))"); err != nil {
+		t.Fatal(err)
+	}
+	instant := time.Date(2024, 1, 1, 12, 0, 0, 0, time.FixedZone("EET", 2*3600))
+	if _, err := c.Run("INSERT INTO ta (flag, u, d, ts, j, m) VALUES (?,?,?,?,?,?)",
+		true, "550E8400-E29B-41D4-A716-446655440000", instant, instant, `{"a":1}`, "0.30"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c.Query("SELECT flag, u, d, ts, j, m FROM ta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if len(rows.Data) != 1 {
+		t.Fatalf("rows=%v", rows.Data)
+	}
+	if !rows.Next() {
+		t.Fatal("no row")
+	}
+	var flag int64
+	var u, d, ts, j, m string
+	if err := rows.Scan(&flag, &u, &d, &ts, &j, &m); err != nil {
+		t.Fatal(err)
+	}
+	if flag != 1 || u != "550e8400-e29b-41d4-a716-446655440000" || d != "2024-01-01" ||
+		ts != "2024-01-01T10:00:00.000Z" || j != `{"a":1}` || m != "0.30" {
+		t.Fatalf("got flag=%v u=%q d=%q ts=%q j=%q m=%q", flag, u, d, ts, j, m)
+	}
+	tsRows, err := c.Query("SELECT ts, d FROM ta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tsRows.Close()
+	if !tsRows.Next() {
+		t.Fatal("no ts row")
+	}
+	var gotTS, gotD time.Time
+	if err := tsRows.Scan(&gotTS, &gotD); err != nil {
+		t.Fatal(err)
+	}
+	if !gotTS.Equal(instant) || gotD.Format("2006-01-02") != "2024-01-01" {
+		t.Fatalf("time scan: ts=%v d=%v", gotTS, gotD)
+	}
+	if _, err := c.Run("INSERT INTO ta (m) VALUES (?)", "1.234"); err == nil {
+		t.Fatal("expected excess-scale decimal rejection")
 	}
 }

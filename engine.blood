@@ -52,9 +52,21 @@ pub shareable extern service ShmLockSys {
     fn sync_fail(ptr: u64, epoch: u64) -> i32 = "sqlpp_shm_sync_fail";
     fn sync_complete_all(ptr: u64, epoch: u64, end: u64) -> i32 = "sqlpp_shm_sync_complete_all";
     fn sync_wait(ptr: u64, seq: u32, ms: i32) -> i32 = "sqlpp_shm_sync_wait";
+    fn free_push(ptr: u64, id: u64) -> u64 = "sqlpp_shm_free_push";
+    fn free_pop(ptr: u64) -> u64 = "sqlpp_shm_free_pop";
+    fn free_top(ptr: u64) -> u64 = "sqlpp_shm_free_top";
+    fn free_count(ptr: u64) -> u64 = "sqlpp_shm_free_count";
+    fn free_push_ret(ptr: u64, id: u64) -> u64 = "sqlpp_shm_free_push_ret";
+    fn free_pop_ret(ptr: u64) -> u64 = "sqlpp_shm_free_pop_ret";
+    fn free_clear(ptr: u64) -> i32 = "sqlpp_shm_free_clear";
+    fn free_gen(ptr: u64) -> u64 = "sqlpp_shm_free_gen";
     fn pid_alive(pid: u32) -> i32 = "sqlpp_pid_alive";
     fn now_ns() -> u64 = "sqlpp_now_ns";
     fn sleep_us(us: u64) -> i32 = "sqlpp_sleep_us";
+    fn unix_ms() -> u64 = "sqlpp_unix_ms";
+    fn random_u64() -> u64 = "sqlpp_random_u64";
+    fn uuid_v7_hi() -> u64 = "sqlpp_uuid_v7_hi";
+    fn uuid_v7_lo() -> u64 = "sqlpp_uuid_v7_lo";
 }
 
 /// File-backed snapshot registry geometry (slots of 24 bytes: active u32,
@@ -62,10 +74,12 @@ pub shareable extern service ShmLockSys {
 priv const SNAP_SLOTS: u64 = 256
 priv const SNAP_SLOT_SIZE: u64 = 24
 priv const SNAP_FILE_SIZE: u64 = SNAP_SLOTS * SNAP_SLOT_SIZE
-/// Per-transaction FIFO page cache capacity (snapshot pages, writes bypass it).
-pub const PAGE_CACHE_PAGES: u64 = 128
-/// Default per-engine lane growth budget before the next shared write starts
-/// an online/quiescent checkpoint (0 disables automatic checkpoints).
+/// Persistent per-connection page cache capacity (snapshot pages validated by
+/// version key + page count; bounded stamp-LRU eviction, writes bypass it).
+pub const PAGE_CACHE_PAGES: u64 = 512
+/// Default global WAL footprint budget; a successful shared commit above it
+/// try-locks the checkpoint mutex and runs an online/quiescent checkpoint
+/// (0 disables automatic checkpoints). API name remains lane_quota.
 pub const DEFAULT_LANE_QUOTA: u64 = 64 * 1024 * 1024
 priv const WAL_IDX_HEADER: u64 = 64
 priv const WAL_IDX_ENTRY: u64 = 48
@@ -81,7 +95,7 @@ priv const WAL_IDX_KIND_LANE: u64 = 3
 priv const LANE_MAGIC: u64 = 0x314e_4c50_5051_4c53
 priv const LANE_VERSION: u64 = 2
 priv const LANE_HEADER_SIZE: u64 = 64
-priv const SHM_FILE_SIZE: u64 = 40960
+priv const SHM_FILE_SIZE: u64 = 593920
 priv const SHM_META_MAGIC: u64 = 0x3154_454d_5050_5153
 priv const SHM_META_VERSION: u64 = 2
 priv const SHM_META_FILE_SIZE: u64 = 2096
@@ -159,7 +173,19 @@ pub struct CacheEntry {
     pub key: u64
     pub pages: u64
     pub data: Vec<u8>
+    /// Logical access tick for LRU eviction (higher = more recently used).
+    pub stamp: u64
 }
+
+/// Persistent version-validated page cache carried across statements and
+/// transactions. Bounded by `PAGE_CACHE_PAGES`, evicted by lowest access stamp.
+pub struct PageCache {
+    priv pages: Map<u64, CacheEntry>
+    priv clock: u64
+}
+
+pub fn PageCache.new() -> PageCache { PageCache { pages: Map.new(), clock: 0 } }
+pub fn PageCache.len(c: view PageCache) -> u64 { c.pages.len() }
 
 /// A write transaction: a snapshot, a private set of dirty pages, and the pages
 /// it read (kept for `.Serializable` validation). Consumed by
@@ -173,7 +199,7 @@ pub struct WriteTx {
     priv reads: Set<u64>
     priv snap_slot: u64
     priv snap_token: u64
-    priv cache: Map<u64, CacheEntry>
+    priv cache: PageCache
     priv cache_hits: u64
     priv cache_misses: u64
     /// Optional final page count requested via `WriteTx.set_page_count`
@@ -202,6 +228,12 @@ pub struct WriteTx {
     priv free_batch_succ: u64
     priv free_batch_active: bool
     priv free_pending: Vec<u64>
+    /// Shared-mode freelist pages claimed from shm during this transaction
+    /// (removed from the shared stack under the main lock). Cleared on a
+    /// successful commit; returned to the shared ret stack on rollback or
+    /// conflict so a later commit can re-link them.
+    priv free_claimed: Vec<u64>
+    priv free_claim_gen: u64
     /// Pages whose dirty bytes were rewritten by leaf merge during
     /// conflict resolution (commit-time), so the publish path recomputes
     /// CRC only for these and reuses staged CRCs for the rest.
@@ -262,6 +294,12 @@ pub struct Engine {
     priv snap_hint: u64
     priv stat_merged_commits: u64
     priv stat_conflict_commits: u64
+    /// Page cache handed back from the most recently consumed transaction
+    /// (commit/conflict) so Db can keep it across statements.
+    priv last_tx_cache: Option<PageCache>
+    /// Main shared-lock time spent inside the most recent checkpoint (ns),
+    /// excluding the unlocked main-materialization phase.
+    priv ckpt_lock_ns: u64
 }
 
 // ---------------------------------------------------------------------------
@@ -471,6 +509,191 @@ priv fn shm_publish(e: view Engine) needs { ShmLockSys } {
     }
 }
 
+/// Shared freelist stack capacity (must match `SQLPP_FREE_CAP` in shm_lock.c).
+priv const SHM_FREE_CAP: u64 = 65536
+
+/// Returns freelist pages claimed by a transaction that is being rolled back
+/// or conflicted. Caller holds the shared main lock. Pages reclaimed after a
+/// VACUUM/checkpoint generation change are dropped (they may now be live).
+priv fn return_shared_free_claims(e: view Engine, ids: Vec<u64>, gen: u64) needs { ShmLockSys } {
+    if e.shm_ptr == 0 || ids.len() == 0 { return }
+    if ShmLockSys.free_gen(e.shm_ptr) != gen { return }
+    let i: u64 = 0
+    while i < ids.len() {
+        let _ = ShmLockSys.free_push_ret(e.shm_ptr, ids[i])
+        i += 1
+    }
+}
+
+/// Shared-mode freelist allocation: pops one page from the shared ret stack
+/// (pages returned by failed transactions) or the chain-ordered free stack
+/// under the main lock, recording it in the transaction for rollback return.
+/// Returns 0 when no free page is available (caller extends the file).
+pub fn Engine.claim_shared_free_page(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if !e.shared || e.shm_ptr == 0 { return 0 }
+    shared_lock(e)?
+    let ptr = e.shm_ptr
+    let id: u64 = ShmLockSys.free_pop_ret(ptr)
+    if id == 0 { id = ShmLockSys.free_pop(ptr) }
+    if id != 0 {
+        tx.free_claimed.push(id)
+        tx.free_claim_gen = ShmLockSys.free_gen(ptr)
+    }
+    shared_unlock(e)
+    id
+}
+
+priv struct FreeCommitPlan {
+    trim: bool
+    accepted: Vec<u64>
+    changed: bool
+}
+
+/// Prepares a shared transaction's freelist state under the commit lock
+/// without mutating the shared stacks yet (the WAL must commit first so a
+/// failed write can never expose live pages as free). Stamps newly freed
+/// pages into `tx.dirty` linked onto the durable page-0 chain, and injects
+/// the merged page 0 with the new head. The returned plan is applied after
+/// the WAL/index publish succeeds.
+priv fn prepare_shared_freelist(mut e: Engine, mut tx: WriteTx) -> FreeCommitPlan needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if !e.shared || e.shm_ptr == 0 { return FreeCommitPlan { trim: false, accepted: [], changed: false } }
+    let trim = false
+    match tx.trim_pages {
+        .Some(_) => { trim = true },
+        .None => {},
+    }
+    if tx.free_pending.len() == 0 && tx.free_claimed.len() == 0 && !trim {
+        return FreeCommitPlan { trim: false, accepted: [], changed: false }
+    }
+    let ptr = e.shm_ptr
+    if trim {
+        tx.free_pending = []
+        tx.free_claimed = []
+        let page0_vec: Vec<u8> = match tx.dirty.get_cloned(0) {
+            .Some(v) => {
+                let b = std.bytes.Bytes.from_vec(v)
+                catalog_set_free_head(mut b, NONE_PAGE)?
+                b.into_vec()
+            },
+            .None => {
+                let pv = Engine.read_page(e, e.last_txid, 0)?
+                let b = std.bytes.Bytes.from_vec(move pv)
+                catalog_set_free_head(mut b, NONE_PAGE)?
+                b.into_vec()
+            },
+        }
+        tx.dirty.insert(0, move page0_vec)
+        return FreeCommitPlan { trim: true, accepted: [], changed: true }
+    }
+    let old_top_raw = ShmLockSys.free_top(ptr)
+    let old_top: u64 = if old_top_raw == 0 { NONE_PAGE } else { old_top_raw }
+    let pending: Vec<u64> = std.mem.take(mut tx.free_pending)
+    let cnt = ShmLockSys.free_count(ptr)
+    let avail = if cnt < SHM_FREE_CAP { SHM_FREE_CAP - cnt } else { 0 }
+    let accepted: Vec<u64> = []
+    let pi: u64 = 0
+    while pi < pending.len() && accepted.len() < avail {
+        if pending[pi] != 0 { accepted.push(pending[pi]) }
+        pi += 1
+    }
+    let k = accepted.len()
+    let j: u64 = 0
+    while j < k {
+        let next: u64 = if j + 1 < k { accepted[j + 1] } else { old_top }
+        tx.dirty.insert(accepted[j], encode_free_page(next).into_vec())
+        j += 1
+    }
+    let had_claim = tx.free_claimed.len() > 0
+    if k > 0 || had_claim {
+        let top_raw = if k > 0 { accepted[0] } else { ShmLockSys.free_top(ptr) }
+        let head_val: u64 = if top_raw == 0 { NONE_PAGE } else { top_raw }
+        let page0_vec: Vec<u8> = match tx.dirty.get_cloned(0) {
+            .Some(v) => {
+                let b = std.bytes.Bytes.from_vec(v)
+                catalog_set_free_head(mut b, head_val)?
+                b.into_vec()
+            },
+            .None => {
+                let pv = Engine.read_page(e, e.last_txid, 0)?
+                let b = std.bytes.Bytes.from_vec(move pv)
+                catalog_set_free_head(mut b, head_val)?
+                b.into_vec()
+            },
+        }
+        tx.dirty.insert(0, move page0_vec)
+    }
+    tx.free_claimed = []
+    FreeCommitPlan { trim: false, accepted, changed: k > 0 || had_claim }
+}
+
+/// Publishes the prepared shared freelist mutation after the WAL commit
+/// record is written: pushes freed pages onto the shared stack (or clears it
+/// for VACUUM). Accepting newly freed pages only here keeps a failed WAL
+/// write from exposing live pages as free.
+priv fn finish_shared_freelist(e: view Engine, plan: FreeCommitPlan) needs { ShmLockSys } {
+    if e.shm_ptr == 0 || !plan.changed { return }
+    if plan.trim {
+        let _ = ShmLockSys.free_clear(e.shm_ptr)
+        return
+    }
+    let r = plan.accepted.len()
+    while r > 0 {
+        r -= 1
+        let _ = ShmLockSys.free_push(e.shm_ptr, plan.accepted[r])
+    }
+}
+
+/// Rebuilds the shared free stack from the recovered committed page-0 chain.
+/// Safe only when no snapshot/writer is active across processes (checked by
+/// the caller under the shared lock); runs at open so a crashed/stale shm
+/// head can never resurrect a page a lost WAL transaction overwrote.
+priv fn rebuild_shm_free_stack(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if !e.shared || e.shm_ptr == 0 { return }
+    if snap_any_active(e)? { return }
+    let _ = ShmLockSys.free_clear(e.shm_ptr)
+    let p0_opt: Option<Vec<u8>> = try {
+        .Some(Engine.read_page(e, e.last_txid, 0)?)
+    } catch {
+        Error.NotFound => .None,
+        err => fail err,
+    }
+    let head: u64 = match p0_opt {
+        .None => NONE_PAGE,
+        .Some(v) => try {
+            catalog_free_head(std.bytes.Bytes.from_vec(move v))?
+        } catch {
+            Error.Corrupt => NONE_PAGE,
+            err => fail err,
+        },
+    }
+    if head == NONE_PAGE { return }
+    let ids: Vec<u64> = []
+    let cur: u64 = head
+    let guard: u64 = 0
+    while cur != NONE_PAGE && guard < SHM_FREE_CAP {
+        if cur == 0 { break }
+        let pv_opt: Option<Vec<u8>> = try {
+            .Some(Engine.read_page(e, e.last_txid, cur)?)
+        } catch {
+            Error.NotFound => .None,
+            err => fail err,
+        }
+        match pv_opt {
+            .Some(v) => {
+                let next = decode_free_page(std.bytes.Bytes.from_vec(move v))?
+                ids.push(cur)
+                cur = next
+            },
+            .None => { break },
+        }
+    }
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        let _ = ShmLockSys.free_push(e.shm_ptr, ids[i])
+    }
+}
+
 priv fn shm_gc_limit(e: view Engine) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.shm_ptr != 0 { return ShmLockSys.gc_limit(e.shm_ptr) }
     meta_get_u64(e, 40)?
@@ -555,6 +778,21 @@ priv fn shm_min_snap_epoch(e: view Engine) -> u64 needs { std.sys.Fs, ShmLockSys
         i += 1
     }
     best
+}
+
+/// Non-blocking exclusive lock on a file descriptor (checkpoint election).
+priv fn try_lock_raw(raw: i32) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    loop {
+        try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            return true
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => return false,
+            std.sys.IoError { kind, .. } => if kind.is_interrupted() { continue } else { return false },
+        }
+    }
 }
 
 priv fn lock_quiet_raw(raw: i32) -> bool needs { std.sys.Fs, ShmLockSys } {
@@ -723,9 +961,37 @@ priv fn chk_u64(b: [u8], at: u64) -> u64 {
     chk_u32(b, at).to_u64() | (chk_u32(b, at + 4).to_u64() << 32)
 }
 
+@derive(Copy)
+priv struct PageCrc {
+    page: u64
+    crc: u32
+}
+
+/// Whether `<path>-sum` matches this engine's current checkpoint base and
+/// passes its own table checksum (old sidecars with reserved=0 are accepted).
+priv fn main_checksum_matches(mut e: Engine) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let size = file_size_raw(e.sum_raw)?
+    if size < MAIN_SUM_HEADER { return false }
+    let hb_vec = read_exact_raw(e.sum_raw, 0, MAIN_SUM_HEADER)?
+    let hb = std.bytes.Bytes.from_vec(move hb_vec)
+    let hv = hb.view_of()
+    if chk_u32(hv, 0) != MAIN_SUM_MAGIC { return false }
+    if chk_u64(hv, 8) != e.base_txid { return false }
+    let pages = chk_u64(hv, 16)
+    if pages != e.base_pages { return false }
+    if size != MAIN_SUM_HEADER + pages * 4 { return false }
+    let tcrc = chk_u32(hv, 4)
+    if tcrc != 0 && pages > 0 {
+        let sums_vec = read_exact_raw(e.sum_raw, MAIN_SUM_HEADER, pages * 4)?
+        let sums = std.bytes.Bytes.from_vec(move sums_vec)
+        if std.hash.crc32(sums.view_of()) != tcrc { return false }
+    }
+    true
+}
+
 /// Writes checksums of the current main file (anchored at `base_txid` and
-/// `pages`) to `<path>-sum`, replacing any previous sidecar contents. Called
-/// after the main file is synced and before the WAL header is reset.
+/// `pages`) to `<path>-sum`, replacing any previous sidecar contents. Full
+/// rebuild path used when the previous sidecar is missing/stale/corrupt.
 priv fn write_main_checksum(mut e: Engine, base_txid: u64, pages: u64) needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let total: u64 = MAIN_SUM_HEADER + pages * 4
     let out = std.bytes.Bytes.zeroed(total)
@@ -740,6 +1006,56 @@ priv fn write_main_checksum(mut e: Engine, base_txid: u64, pages: u64) needs { s
         let crc: u32 = std.hash.crc32(data.view_of())
         out.put_u32_le(MAIN_SUM_HEADER + p * 4, crc)
         p += 1
+    }
+    if pages > 0 {
+        let tcrc = std.hash.crc32(out.view_range(MAIN_SUM_HEADER, total))
+        out.put_u32_le(4, tcrc)
+    }
+    write_at_raw(e.sum_raw, 0, out.view_of())?
+    truncate_raw(e.sum_raw, total)?
+    sync_raw(e.sum_raw)?
+}
+
+/// D1 incremental sidecar update: keeps unchanged page CRCs from the previous
+/// valid sidecar, applies CRCs of pages rewritten this checkpoint from memory
+/// (`updates`, no main-file page re-reads), zero-fills grown page ids, and
+/// stamps + checksums the CRC table. Falls back to a full rebuild when the
+/// previous sidecar does not match this engine's checkpoint base.
+priv fn write_main_checksum_incremental(mut e: Engine, base_txid: u64, pages: u64, updates: Vec<PageCrc>) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    if !main_checksum_matches(mut e)? {
+        write_main_checksum(mut e, base_txid, pages)?
+        return
+    }
+    let old_pages = e.base_pages
+    let total: u64 = MAIN_SUM_HEADER + pages * 4
+    let out = std.bytes.Bytes.zeroed(total)
+    out.put_u32_le(0, MAIN_SUM_MAGIC)
+    out.put_u32_le(4, 0)
+    out.put_u64_le(8, base_txid)
+    out.put_u64_le(16, pages)
+    let copy_n = if old_pages < pages { old_pages } else { pages }
+    if copy_n > 0 {
+        let old_vec = read_exact_raw(e.sum_raw, MAIN_SUM_HEADER, copy_n * 4)?
+        let old = std.bytes.Bytes.from_vec(move old_vec)
+        out.copy_from_slice(MAIN_SUM_HEADER, old.view_of(), 0, copy_n * 4)
+    }
+    if pages > old_pages {
+        let zero_page = std.bytes.Bytes.zeroed(PAGE_SIZE)
+        let zero_crc: u32 = std.hash.crc32(zero_page.view_of())
+        let p: u64 = old_pages
+        while p < pages {
+            out.put_u32_le(MAIN_SUM_HEADER + p * 4, zero_crc)
+            p += 1
+        }
+    }
+    for upd in updates {
+        if upd.page < pages {
+            out.put_u32_le(MAIN_SUM_HEADER + upd.page * 4, upd.crc)
+        }
+    }
+    if pages > 0 {
+        let tcrc = std.hash.crc32(out.view_range(MAIN_SUM_HEADER, total))
+        out.put_u32_le(4, tcrc)
     }
     write_at_raw(e.sum_raw, 0, out.view_of())?
     truncate_raw(e.sum_raw, total)?
@@ -767,6 +1083,8 @@ priv fn validate_main_checksum(e: view Engine, require_wal_base: bool) needs { s
     let sums_vec = read_exact_raw(e.sum_raw, MAIN_SUM_HEADER, pages * 4)?
     let sums = std.bytes.Bytes.from_vec(move sums_vec)
     let sv = sums.view_of()
+    let tcrc = chk_u32(hv, 4)
+    if tcrc != 0 && std.hash.crc32(sv) != tcrc { fail Error.Corrupt }
     let p: u64 = 0
     while p < pages {
         let has_wal: bool = match e.versions.get_view(p) {
@@ -1554,6 +1872,7 @@ priv fn init_shared(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Erro
         sync_raw(e.snaps_raw)?
     }
     init_engine(mut e)?
+    rebuild_shm_free_stack(mut e)?
     shm_publish(e)
     let idx_size = file_size_raw(e.idx_raw)?
     let header_ok = idx_header_matches(e)
@@ -1714,6 +2033,8 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         snap_hint: SNAP_SLOTS,
         stat_merged_commits: 0,
         stat_conflict_commits: 0,
+        last_tx_cache: .None,
+        ckpt_lock_ns: 0,
     }
     let setup: Result<(), Error> = try {
         if shared {
@@ -1851,11 +2172,11 @@ pub fn Engine.committed_pages(e: view Engine) -> u64 { e.page_count }
 /// Bytes staged in this engine's own lane file since its last checkpoint.
 pub fn Engine.lane_bytes(e: view Engine) -> u64 { e.lane_cursor }
 
-/// Current per-engine lane quota in bytes (0 disables auto-checkpoint).
+/// Current global WAL auto-checkpoint quota in bytes (0 disables it).
 pub fn Engine.lane_quota(e: view Engine) -> u64 { e.lane_quota }
 
-/// Changes the per-engine lane quota; the next shared write checks it and
-/// starts a checkpoint when the lane has reached the budget.
+/// Changes the global WAL quota; shared commits above it try to elect a
+/// checkpoint elector after the commit (never inside begin_write).
 pub fn Engine.set_lane_quota(mut e: Engine, bytes: u64) { e.lane_quota = bytes }
 
 pub fn Engine.sync_mode(e: view Engine) -> SyncMode {
@@ -1911,6 +2232,8 @@ pub fn Engine.epoch(e: view Engine) -> u64 { e.epoch }
 pub fn Engine.is_shared(e: view Engine) -> bool { e.shared }
 pub fn Engine.merged_commits(e: view Engine) -> u64 { e.stat_merged_commits }
 pub fn Engine.conflict_commits(e: view Engine) -> u64 { e.stat_conflict_commits }
+pub fn Engine.checkpoint_lock_ns(e: view Engine) -> u64 { e.ckpt_lock_ns }
+pub fn Engine.take_last_commit_cache(mut e: Engine) -> Option<PageCache> { std.mem.replace(mut e.last_tx_cache, .None) }
 
 /// Whether an IO failure left this handle poisoned (reopen to recover).
 pub fn Engine.is_poisoned(e: view Engine) -> bool { e.poisoned }
@@ -1989,7 +2312,7 @@ pub fn Engine.pages_visible(e: view Engine, snapshot: u64) -> u64 { pages_at(e, 
 
 /// A cached page only when its version key and page bound match `snapshot`.
 priv fn cached_snapshot_page(e: view Engine, tx: WriteTx, snapshot: u64, page: u64) -> Option<Vec<u8>> {
-    match tx.cache.get_cloned(page) {
+    match tx.cache.pages.get_cloned(page) {
         .Some(entry) => {
             let pages = pages_at(e, snapshot)
             if entry.key == Engine.page_version_key(e, snapshot, page) && entry.pages == pages && page < pages {
@@ -2024,13 +2347,6 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             },
             .None => {},
         }
-        if e.lane_quota > 0 && e.lane_cursor >= e.lane_quota {
-            let hopt = snap_min_active(e)?
-            match hopt {
-                .None => { let _ = checkpoint_locked(mut e)? },
-                .Some(h) => { let _ = checkpoint_incremental_locked(mut e, h)? },
-            }
-        }
         let (slot, token) = snap_register(mut e, e.last_txid)?
         return WriteTx {
             snapshot: e.last_txid,
@@ -2041,7 +2357,7 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             reads: Set.new(),
             snap_slot: slot,
             snap_token: token,
-            cache: Map.new(),
+            cache: PageCache.new(),
             cache_hits: 0,
             cache_misses: 0,
             trim_pages: .None,
@@ -2053,6 +2369,8 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
             free_batch_succ: 0,
             free_batch_active: false,
             free_pending: [],
+            free_claimed: [],
+            free_claim_gen: 0,
             merged_pages: [],
         }
     }
@@ -2068,7 +2386,7 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
         reads: Set.new(),
         snap_slot: 0,
         snap_token: 0,
-        cache: Map.new(),
+        cache: PageCache.new(),
         cache_hits: 0,
         cache_misses: 0,
         trim_pages: .None,
@@ -2080,29 +2398,32 @@ pub fn Engine.begin_write(mut e: Engine, mode: Isolation) -> WriteTx needs { std
         free_batch_succ: 0,
         free_batch_active: false,
         free_pending: [],
+        free_claimed: [],
+        free_claim_gen: 0,
         merged_pages: [],
     }
 }
 
 /// Starts an optimistic write transaction carrying an existing validated page
-/// cache across auto-commit reads (avoids re-decoding repeatedly read pages).
-pub fn Engine.begin_write_cached(mut e: Engine, mode: Isolation, move cache: Map<u64, CacheEntry>) -> WriteTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
+/// cache across statements/transactions (avoids re-reading cached pages).
+pub fn Engine.begin_write_cached(mut e: Engine, mode: Isolation, move cache: PageCache) -> WriteTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let tx = Engine.begin_write(mut e, mode)?
     tx.cache = move cache
     tx
 }
 
 /// Discards a transaction and returns its still-valid page cache for reuse.
-pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> Map<u64, CacheEntry> needs { std.sys.Fs, ShmLockSys } {
+pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> PageCache needs { std.sys.Fs, ShmLockSys } {
     let WriteTx {
         snapshot: _, handle, mode: _, max_page: _, dirty: _, reads: _,
         snap_slot, snap_token, cache, cache_hits: _, cache_misses: _, trim_pages: _,
         alloc_next: _, alloc_end: _, alloc_epoch: _,
         free_batch: _, free_batch_pos: _, free_batch_succ: _, free_batch_active: _, free_pending: _,
-        merged_pages: _,
+        free_claimed, free_claim_gen, merged_pages: _,
     } = move tx
     if e.shared {
         let locked: bool = shared_lock_quiet(e)
+        if locked { return_shared_free_claims(e, free_claimed, free_claim_gen) }
         let _ = snap_release(e, snap_slot, snap_token)
         if locked {
             maybe_gc_lanes(e)
@@ -2220,26 +2541,56 @@ pub fn WriteTx.read(mut tx: WriteTx, e: view Engine, page: u64) -> Vec<u8> needs
         .Some(data) => return data,
         .None => {},
     }
-    match cached_snapshot_page(e, tx, tx.snapshot, page) {
-        .Some(data) => {
-            tx.cache_hits += 1
-            return data
+    match tx.cache.pages.get_view(page) {
+        .Some(ent) => {
+            let expected_pages = pages_at(e, tx.snapshot)
+            if ent.key == Engine.page_version_key(e, tx.snapshot, page) && ent.pages == expected_pages && page < expected_pages {
+                let data = ent.data.clone()
+                // Stamp-based LRU refresh only once the cache is full; under
+                // capacity insertion order does not affect eviction yet.
+                if tx.cache.pages.len() >= PAGE_CACHE_PAGES {
+                    tx.cache.clock += 1
+                    let stamp = tx.cache.clock
+                    match tx.cache.pages.index_of_opt(page) {
+                        .Some(idx) => tx.cache.pages.with_value_mut(idx, |mut ce: CacheEntry| -> () { ce.stamp = stamp }),
+                        .None => {},
+                    }
+                }
+                tx.cache_hits += 1
+                return data
+            }
         },
         .None => {},
     }
     tx.cache_misses += 1
     let data = Engine.read_page(e, tx.snapshot, page)?
-    if tx.cache.len() >= PAGE_CACHE_PAGES {
-        let keys = tx.cache.keys_view()
-        if keys.len() > 0 {
-            let oldest = keys[0]
-            let evicted = tx.cache.shift_remove(oldest)
-            let _ = evicted
-        }
-    }
     let key = Engine.page_version_key(e, tx.snapshot, page)
     let pages = pages_at(e, tx.snapshot)
-    tx.cache.insert(page, CacheEntry { key, pages, data: data.clone() })
+    tx.cache.clock += 1
+    let stamp = tx.cache.clock
+    // Drop any stale entry for this page before considering eviction.
+    let stale = tx.cache.pages.remove(page)
+    let _ = stale
+    if tx.cache.pages.len() >= PAGE_CACHE_PAGES {
+        let oldest_key: u64 = {
+            let vals = tx.cache.pages.values_view()
+            let ks = tx.cache.pages.keys_view()
+            let oi: u64 = 0
+            let os: u64 = vals[0].stamp
+            let i: u64 = 1
+            while i < vals.len() {
+                if vals[i].stamp < os {
+                    os = vals[i].stamp
+                    oi = i
+                }
+                i += 1
+            }
+            ks[oi]
+        }
+        let evicted = tx.cache.pages.remove(oldest_key)
+        let _ = evicted
+    }
+    tx.cache.pages.insert(page, CacheEntry { key, pages, data: data.clone(), stamp })
     data
 }
 
@@ -2258,6 +2609,41 @@ pub fn WriteTx.cache_len(tx: WriteTx) -> u64 { tx.cache.len() }
 
 /// Whether `tx` conflicts with versions currently in `e` (write set always,
 /// read set too for `.Serializable`).
+/// True when `page` had a committed FREE-page version between `after_txid`
+/// and `up_to_txid`: the page was freed and later reallocated, so a new leaf
+/// at that id is a different logical page and must not be leaf-merged with
+/// an older snapshot's page.
+priv fn page_had_free_version(e: view Engine, page: u64, after_txid: u64, up_to_txid: u64) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    match e.versions.get_view(page) {
+        .Some(vs) => {
+            let i: u64 = 0
+            while i < vs.len() {
+                let v = vs[i]
+                if v.txid > after_txid && v.txid <= up_to_txid {
+                    let data = read_version_page(e, v)?
+                    let is_free = try {
+                        let _ = decode_free_page(std.bytes.Bytes.from_vec(move data))?
+                        true
+                    } catch {
+                        Error.Corrupt => false,
+                        Error.Io => false,
+                        Error.NotFound => false,
+                        Error.StaleSnapshot => false,
+                        Error.BadPageSize => false,
+                        Error.Sql { .. } => false,
+                        Error.Conflict => false,
+                        Error.Busy => false,
+                    }
+                    if is_free { return true }
+                }
+                i += 1
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
 /// Resolves write conflicts against the refreshed index. Returns `true` when
 /// the transaction must abort with `.Conflict`. Snapshot transactions try a
 /// row-level merge for leaf pages: if a newer commit changed only inline values
@@ -2312,6 +2698,7 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
                 .Some(v) => v,
                 .None => return .Conflict,
             }
+            if page_had_free_version(e, p, baseline, latest_tx(e, p))? { return .Conflict }
             match tx.dirty.get_cloned(p) {
                 .Some(dv) => {
                     match btree_merge_leaf_values(move bv, move dv, move lv)? {
@@ -2413,13 +2800,19 @@ priv fn flush_pending_wal_sync(mut e: Engine) needs { std.sys.Fs, ShmLockSys } f
 
 priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64, force_wal_pages: bool) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
+    let cache_out = std.mem.replace(mut tx.cache, PageCache.new())
+    e.last_tx_cache = .Some(move cache_out)
     if resolved is .Conflict {
+        return_shared_free_claims(e, tx.free_claimed, tx.free_claim_gen)
         e.stat_conflict_commits += 1
         return .Conflict
     }
     if resolved is .Merged { e.stat_merged_commits += 1 }
+    let fl_plan = prepare_shared_freelist(mut e, mut tx)?
+    let fl_changed = fl_plan.changed
+    let pub_pages: Vec<u64> = if fl_changed { tx.dirty.keys() } else { dirty_pages.clone() }
     let final_crcs: Vec<u32> = []
-    let use_wal_pages = force_wal_pages || (resolved is .Merged && dirty_pages.len() > 0)
+    let use_wal_pages = force_wal_pages || fl_changed || (resolved is .Merged && dirty_pages.len() > 0)
     let t_crc0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
     if use_wal_pages {
         // Merged leaf pages changed after lane staging. Write their final bytes
@@ -2428,16 +2821,16 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         // CRC is recomputed only for pages leaf-merge rewrote; pages untouched
         // since staging reuse their staged CRC (lane mode) — in WAL-direct
         // mode crcs is empty and every page is computed exactly once here.
-        for i in 0..dirty_pages.len() {
-            match tx.dirty.get_view(dirty_pages[i]) {
+        for i in 0..pub_pages.len() {
+            match tx.dirty.get_view(pub_pages[i]) {
                 .Some(data) => {
                     let was_merged = false
                     let mi: u64 = 0
                     while mi < tx.merged_pages.len() {
-                        if tx.merged_pages[mi] == dirty_pages[i] { was_merged = true }
+                        if tx.merged_pages[mi] == pub_pages[i] { was_merged = true }
                         mi += 1
                     }
-                    if i < crcs.len() && !was_merged {
+                    if !fl_changed && i < crcs.len() && !was_merged {
                         final_crcs.push(crcs[i])
                     } else {
                         final_crcs.push(std.hash.crc32(data.view_of()))
@@ -2447,28 +2840,28 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
             }
         }
     } else {
-        for i in 0..dirty_pages.len() {
+        for i in 0..pub_pages.len() {
             if i < crcs.len() { final_crcs.push(crcs[i]) } else { final_crcs.push(0u32) }
         }
     }
     let txid: u64 = e.last_txid + 1
     let start: u64 = e.wal_end
     let per_page: u64 = if use_wal_pages { RECORD_HEADER_SIZE + PAGE_SIZE } else { RECORD_HEADER_SIZE + 24 }
-    let batch = std.bytes.Bytes.with_capacity(dirty_pages.len() * per_page + RECORD_HEADER_SIZE)
+    let batch = std.bytes.Bytes.with_capacity(pub_pages.len() * per_page + RECORD_HEADER_SIZE)
     let used_offsets: Vec<u64> = []
     if use_wal_pages {
-        for i in 0..dirty_pages.len() {
+        for i in 0..pub_pages.len() {
             let payload_at: u64 = start + batch.len() + RECORD_HEADER_SIZE
             used_offsets.push(payload_at)
-            match tx.dirty.get_view(dirty_pages[i]) {
-                .Some(data) => append_page_record(mut batch, txid, dirty_pages[i], data.view_of()),
+            match tx.dirty.get_view(pub_pages[i]) {
+                .Some(data) => append_page_record(mut batch, txid, pub_pages[i], data.view_of()),
                 .None => {},
             }
         }
     } else {
-        for i in 0..dirty_pages.len() {
+        for i in 0..pub_pages.len() {
             used_offsets.push(offsets[i])
-            append_lane_record(mut batch, txid, dirty_pages[i], lane_id, offsets[i], final_crcs[i])
+            append_lane_record(mut batch, txid, pub_pages[i], lane_id, offsets[i], final_crcs[i])
         }
     }
     let used_lane_id: u64 = if use_wal_pages { 0u64 } else { lane_id }
@@ -2493,27 +2886,28 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     }
     let t_iw0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
     let idx_res: Result<(), Error> = try {
-        idx_append_lane_tx(e, txid, dirty_pages, used_offsets, used_lane_id, final_crcs, new_pages)?
+        idx_append_lane_tx(e, txid, pub_pages, used_offsets, used_lane_id, final_crcs, new_pages)?
         .Ok(())
     } catch { err => .Err(err) }
     if e.prof_enabled { e.prof_idx_write_ns += ShmLockSys.now_ns() - t_iw0 }
     match idx_res {
-        .Ok(_) => { e.idx_end += (dirty_pages.len() + 1) * WAL_IDX_ENTRY },
+        .Ok(_) => { e.idx_end += (pub_pages.len() + 1) * WAL_IDX_ENTRY },
         .Err(err) => {
             e.poisoned = true
             fail err
         },
     }
-    for i in 0..dirty_pages.len() {
-        add_version(mut e.versions, dirty_pages[i], Version { txid, offset: used_offsets[i], lane_id: used_lane_id, crc: final_crcs[i] })
+    finish_shared_freelist(e, fl_plan)
+    for i in 0..pub_pages.len() {
+        add_version(mut e.versions, pub_pages[i], Version { txid, offset: used_offsets[i], lane_id: used_lane_id, crc: final_crcs[i] })
     }
     e.sizes.push(SizeMark { txid, pages: new_pages })
     e.last_txid = txid
     e.page_count = new_pages
     e.wal_end = start + batch.len()
     shm_publish(e)
-    if !use_wal_pages && dirty_pages.len() > 0 {
-        e.lane_cursor = offsets[0] + dirty_pages.len() * PAGE_SIZE
+    if !use_wal_pages && pub_pages.len() > 0 {
+        e.lane_cursor = offsets[0] + pub_pages.len() * PAGE_SIZE
     }
     .Committed { txid }
 }
@@ -2523,7 +2917,10 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
 /// publishes the new versions. Caller holds the commit lock when shared.
 priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
+    let cache_out = std.mem.replace(mut tx.cache, PageCache.new())
+    e.last_tx_cache = .Some(move cache_out)
     if resolved is .Conflict {
+        return_shared_free_claims(e, tx.free_claimed, tx.free_claim_gen)
         e.stat_conflict_commits += 1
         return .Conflict
     }
@@ -2596,8 +2993,9 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
 pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.poisoned { fail Error.Io }
     // Flush deferred freelist frees into this transaction's write set
-    // before lane staging/WAL append snapshots the dirty pages.
-    btree_flush_free_pending(e, mut tx)?
+    // before lane staging/WAL append snapshots the dirty pages (shared mode
+    // publishes frees under the commit lock inside the publish path).
+    if !e.shared { btree_flush_free_pending(e, mut tx)? }
     if e.shared {
         // Stage page payloads outside the global lock in this engine's own lane
         // slot (parallel with other writers), sync them, then take the lock only
@@ -2730,6 +3128,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
                     }
                     if e.prof_enabled { e.prof_wal_sync_ns += ShmLockSys.now_ns() - t_wal0 }
                 }
+                maybe_auto_checkpoint(mut e)
                 return .Committed { txid }
             },
             .Conflict => return .Conflict,
@@ -2738,6 +3137,16 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
     let handle = tx.handle
     let _ = e.active.remove(handle)
     publish_tx(mut e, move tx)?
+}
+
+/// Returns shared freelist claims rolled back by a SQL savepoint to the ret
+/// stack (dropped if the generation changed). Acquires the main lock briefly.
+pub fn Engine.return_free_claims(e: view Engine, ids: Vec<u64>, gen: u64) needs { std.sys.Fs, ShmLockSys } {
+    if !e.shared || e.shm_ptr == 0 || ids.len() == 0 { return }
+    if shared_lock_quiet(e) {
+        return_shared_free_claims(e, ids, gen)
+        shared_unlock(e)
+    }
 }
 
 /// Discards a write transaction: nothing is published and its snapshot pin is
@@ -2799,27 +3208,10 @@ priv fn reset_all_lanes(e: view Engine) needs { std.sys.Fs, ShmLockSys } fails {
     truncate_raw(e.lanes_raw, 0)?
 }
 
-/// Materializes the latest committed state into the main file and resets the
-/// WAL. Caller has already verified that no snapshot needs the current WAL.
-priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    flush_pending_wal_sync(mut e)?
-    let target: u64 = e.last_txid
-    let target_pages: u64 = e.page_count
-    for page in 0..target_pages {
-        match e.versions.get_view(page) {
-            .Some(vs) => {
-                if vs.len() > 0 {
-                    let latest = vs[vs.len() - 1]
-                    let data = read_version_page(e, latest)?
-                    write_at_raw(e.db_raw, page * PAGE_SIZE, data.view_of())?
-                }
-            },
-            .None => {},
-        }
-    }
-    truncate_raw(e.db_raw, target_pages * PAGE_SIZE)?
-    sync_raw(e.db_raw)?
-    write_main_checksum(mut e, target, target_pages)?
+/// Resets the WAL/idx/alloc/lane state after a full checkpoint materialized
+/// the latest committed state into the main file. Caller holds the shared
+/// lock and has verified that no snapshot needs the old WAL.
+priv fn finish_full_checkpoint(mut e: Engine, target: u64, target_pages: u64) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     // Reset the WAL to an empty log anchored at the new main-file state.
     let new_salt = e.salt + 1
     let header = encode_wal_header(new_salt, target, target_pages)
@@ -2854,28 +3246,46 @@ priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs
     .Done { txid: target, pages: target_pages }
 }
 
+/// Materializes the latest committed state into the main file and resets the
+/// WAL. Caller has already verified that no snapshot needs the current WAL.
+priv fn checkpoint_locked(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    flush_pending_wal_sync(mut e)?
+    let target: u64 = e.last_txid
+    let target_pages: u64 = e.page_count
+    let updates: Vec<PageCrc> = []
+    let changed_pages = e.versions.keys()
+    for page in changed_pages {
+        if page < target_pages {
+            match e.versions.get_view(page) {
+                .Some(vs) => {
+                    if vs.len() > 0 {
+                        let latest = vs[vs.len() - 1]
+                        let data = read_version_page(e, latest)?
+                        let crc: u32 = std.hash.crc32(data.view_of())
+                        write_at_raw(e.db_raw, page * PAGE_SIZE, data.view_of())?
+                        updates.push(PageCrc { page, crc })
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    truncate_raw(e.db_raw, target_pages * PAGE_SIZE)?
+    sync_raw(e.db_raw)?
+    write_main_checksum_incremental(mut e, target, target_pages, updates)?
+    finish_full_checkpoint(mut e, target, target_pages)?
+}
+
 /// Online/incremental checkpoint at `horizon`: materializes the exact page
 /// state visible at `horizon` into the main file, compacts retained WAL records
 /// (`txid > horizon`) into a fresh WAL inode referencing a consolidated lane
 /// file, and rebuilds the WAL index. Old lane files stay intact until snapshots
 /// from older epochs finish (then `try_gc_lanes` truncates them). Caller holds
 /// the shared lock and refreshed `e`.
-priv fn checkpoint_incremental_locked(mut e: Engine, horizon: u64) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    flush_pending_wal_sync(mut e)?
-    let horizon_pages = pages_at(e, horizon)
-    let page: u64 = 0
-    while page < horizon_pages {
-        if visible_version(e, horizon, page) is .Some(v) {
-            let vv = v
-            let data = read_version_page(e, vv)?
-            write_at_raw(e.db_raw, page * PAGE_SIZE, data.view_of())?
-        }
-        page += 1
-    }
-    truncate_raw(e.db_raw, horizon_pages * PAGE_SIZE)?
-    sync_raw(e.db_raw)?
-    write_main_checksum(mut e, horizon, horizon_pages)?
-
+/// Compacts retained versions (txid > horizon) into a fresh WAL/lane/index
+/// generation after main and `<path>-sum` already reflect `horizon`. Caller
+/// holds the shared lock and refreshed `e`.
+priv fn finish_incremental_checkpoint(mut e: Engine, horizon: u64, horizon_pages: u64) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let new_lane_id = alloc_lane_id(mut e)?
     let new_lane_path: str = "${e.path}-lane-${new_lane_id}"
     let new_lane_fd = open_file_raw(new_lane_path, .ReadWriteCreate)?
@@ -3028,22 +3438,172 @@ priv fn checkpoint_incremental_locked(mut e: Engine, horizon: u64) -> Checkpoint
     .Done { txid: horizon, pages: horizon_pages }
 }
 
+/// A page version copied/materialized by the split checkpoint. Caller holds the
+/// checkpoint mutex (`sum_raw` flock) for the whole operation.
+@derive(Copy)
+priv struct CheckJob {
+    page: u64
+    version: Version
+}
+
+/// D3 split checkpoint for shared engines: capture the horizon H0 and changed
+/// page versions under the main lock, materialize H0 pages into main outside
+/// the lock, then reacquire the lock to write only the delta `(H0, H]`, fsync
+/// main, update `<path>-sum` incrementally, and reset/compact the WAL. Main
+/// file recovery stays safe because the old WAL remains authoritative for all
+/// written pages if the process fails mid-copy. Caller holds the checkpoint
+/// mutex and refreshed state is done in phase 1/3.
+priv fn shared_checkpoint_split(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    // Phase 1: short locked metadata snapshot.
+    let t1 = ShmLockSys.now_ns()
+    shared_lock(e)?
+    let phase1: Result<(u64, Vec<CheckJob>), Error> = try {
+        refresh_locked(mut e)?
+        let h0: u64 = match snap_min_active(e)? {
+            .Some(h) => h,
+            .None => e.last_txid,
+        }
+        let pages0 = pages_at(e, h0)
+        let jobs: Vec<CheckJob> = []
+        let keys = e.versions.keys()
+        let i: u64 = 0
+        while i < keys.len() {
+            let pg = keys[i]
+            if pg < pages0 {
+                match visible_version(e, h0, pg) {
+                    .Some(v) => {
+                        if v.lane_id != 0 && v.lane_id != e.lane_id { ensure_lane_fd(mut e, v.lane_id)? }
+                        jobs.push(CheckJob { page: pg, version: v })
+                    },
+                    .None => {},
+                }
+            }
+            i += 1
+        }
+        .Ok((h0, jobs))
+    } catch { err => .Err(err) }
+    let lock_ns1 = ShmLockSys.now_ns() - t1
+    shared_unlock(e)
+    let p1 = match phase1 {
+        .Ok(v) => v,
+        .Err(err) => { e.poisoned = true; e.ckpt_lock_ns = lock_ns1; fail err },
+    }
+    let (h0, jobs) = p1
+    // Phase 2: materialize H0 pages outside the shared main lock.
+    let updates: Vec<PageCrc> = []
+    let outside: Result<(), Error> = try {
+        let i: u64 = 0
+        while i < jobs.len() {
+            let job = jobs[i]
+            let data = read_version_page(e, job.version)?
+            let crc: u32 = std.hash.crc32(data.view_of())
+            write_at_raw(e.db_raw, job.page * PAGE_SIZE, data.view_of())?
+            updates.push(PageCrc { page: job.page, crc })
+            i += 1
+        }
+        .Ok(())
+    } catch { err => .Err(err) }
+    match outside {
+        .Err(err) => { e.poisoned = true; e.ckpt_lock_ns = lock_ns1; fail err },
+        .Ok(_) => {},
+    }
+    // Phase 3: reacquire lock for delta (H0, H], fsync, checksum, WAL reset.
+    let t3 = ShmLockSys.now_ns()
+    shared_lock(e)?
+    let phase3: Result<CheckpointOutcome, Error> = try {
+        flush_pending_wal_sync(mut e)?
+        refresh_locked(mut e)?
+        let active_now = snap_min_active(e)?
+        let has_active = match active_now { .Some(_) => true, .None => false }
+        let h: u64 = match active_now {
+            .Some(v) => v,
+            .None => e.last_txid,
+        }
+        let horizon: u64 = if h < h0 { h0 } else { h }
+        let h_pages = pages_at(e, horizon)
+        let keys = e.versions.keys()
+        let i: u64 = 0
+        while i < keys.len() {
+            let pg = keys[i]
+            if pg < h_pages {
+                match visible_version(e, horizon, pg) {
+                    .Some(v) => {
+                        if v.txid > h0 {
+                            if v.lane_id != 0 && v.lane_id != e.lane_id { ensure_lane_fd(mut e, v.lane_id)? }
+                            let data = read_version_page(e, v)?
+                            let crc: u32 = std.hash.crc32(data.view_of())
+                            write_at_raw(e.db_raw, pg * PAGE_SIZE, data.view_of())?
+                            updates.push(PageCrc { page: pg, crc })
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            i += 1
+        }
+        truncate_raw(e.db_raw, h_pages * PAGE_SIZE)?
+        sync_raw(e.db_raw)?
+        write_main_checksum_incremental(mut e, horizon, h_pages, updates)?
+        if !has_active {
+            .Ok(finish_full_checkpoint(mut e, horizon, h_pages)?)
+        } else {
+            .Ok(finish_incremental_checkpoint(mut e, horizon, h_pages)?)
+        }
+    } catch { err => .Err(err) }
+    let lock_ns3 = ShmLockSys.now_ns() - t3
+    shared_unlock(e)
+    e.ckpt_lock_ns = lock_ns1 + lock_ns3
+    match phase3 {
+        .Ok(out) => out,
+        .Err(err) => {
+            e.poisoned = true
+            fail err
+        },
+    }
+}
+
+/// Try-lock elected automatic checkpoint after a commit when the global WAL
+/// footprint exceeds the configured quota. Failure to elect another process
+/// simply skips; checkpoint errors poison this handle like explicit ones.
+priv fn maybe_auto_checkpoint(mut e: Engine) needs { std.sys.Fs, ShmLockSys } {
+    if !e.shared || e.lane_quota == 0 { return }
+    if e.wal_end <= WAL_HEADER_SIZE { return }
+    if e.wal_end - WAL_HEADER_SIZE < e.lane_quota { return }
+    if !try_lock_raw(e.sum_raw) { return }
+    let res: Result<CheckpointOutcome, Error> = try {
+        .Ok(shared_checkpoint_split(mut e)?)
+    } catch { err => .Err(err) }
+    let _ = unlock_quiet_raw(e.sum_raw)
+    match res {
+        .Ok(_) => {},
+        .Err(err) => {
+            e.poisoned = true
+            match err {
+                Error.Io => {},
+                Error.Corrupt => {},
+                Error.NotFound => {},
+                Error.StaleSnapshot => {},
+                Error.BadPageSize => {},
+                Error.Sql { .. } => {},
+                Error.Conflict => {},
+                Error.Busy => {},
+            }
+        },
+    }
+}
+
 /// In-process engines return `.Busy` while an active snapshot predates the
-/// latest commit. Shared engines (`open_shared`) return `.Busy` while any
-/// transaction in any process is active (conservative quiescent checkpoint).
+/// latest commit. Shared engines materialize pages outside the main lock and
+/// elect a single checkpoint through the `<path>-sum` flock (auto trigger uses
+/// non-blocking try-lock; explicit checkpoints wait for that mutex).
 pub fn Engine.checkpoint(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.poisoned { fail Error.Io }
     if e.shared {
-        shared_lock(e)?
-        defer { shared_unlock(e) }
+        lock_raw(e.sum_raw, .Exclusive)?
         let res: Result<CheckpointOutcome, Error> = try {
-            refresh_locked(mut e)?
-            let horizon_opt = snap_min_active(e)?
-            match horizon_opt {
-                .None => .Ok(checkpoint_locked(mut e)?),
-                .Some(h) => .Ok(checkpoint_incremental_locked(mut e, h)?),
-            }
+            .Ok(shared_checkpoint_split(mut e)?)
         } catch { err => .Err(err) }
+        let _ = unlock_quiet_raw(e.sum_raw)
         match res {
             .Ok(outcome) => outcome,
             .Err(err) => {
@@ -3056,9 +3616,11 @@ pub fn Engine.checkpoint(mut e: Engine) -> CheckpointOutcome needs { std.sys.Fs,
         for i in 0..snaps.len() {
             if snaps[i] < e.last_txid { return .Busy }
         }
+        let t0 = ShmLockSys.now_ns()
         let res: Result<CheckpointOutcome, Error> = try {
             .Ok(checkpoint_locked(mut e)?)
         } catch { err => .Err(err) }
+        e.ckpt_lock_ns = ShmLockSys.now_ns() - t0
         match res {
             .Ok(outcome) => outcome,
             .Err(err) => {

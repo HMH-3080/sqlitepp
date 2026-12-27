@@ -42,11 +42,89 @@ releases.
 - `--bench-profile` commit breakdown reports `crc`, `wal_write` and `idx_write`
   time spent inside the publish lock (WAL batch checksum/assembly, WAL append,
   WAL-index append).
+- Strict types phase 1 (F2 steps 1-4): `BOOLEAN` columns (strict 0/1
+  storage with `TRUE`/`FALSE` literals and rejection of other values),
+  `UUID` columns (canonical hyphenated text parsed to 16-byte BLOB storage,
+  canonical text projection, text-literal equality, invalid input
+  rejected), `uuidv4()`/`uuidv7()` SQL functions (v7 monotonic within the
+  process and clamped against clock rollback), and restricted dynamic
+  column defaults `DEFAULT (uuidv4())`, `DEFAULT (uuidv7())`, and
+  `DEFAULT CURRENT_TIMESTAMP` evaluated per inserted row and persisted in
+  the catalog.
+- Shared freelist published in shm (Pass 4 C2b): a 65536-entry free-page
+  stack and 4096-entry returned-claims stack in the append-only shm v3
+  layout (593920 bytes); shared allocations pop unique pages under the
+  main lock, freed pages are stamped/linked and the page-0 freelist head is
+  merged into the WAL commit under the commit lock, claims return on
+  rollback/conflict, VACUUM clears the stacks, and open rebuilds them from
+  the committed page-0 chain when no snapshot is active. Leaf merge now
+  refuses pages that had a committed FREE version. Queue conflicts at 16
+  writers drop ~0.9 → ~0.12/tx with throughput ~6.5–7k → ~10–11k tx/s
+  (`--bench-mw2 queue` ~13.3k → ~21k tx/s).
+- SQL completion (Pass 4 F): `RETURNING` on INSERT/UPDATE/DELETE/UPSERT,
+  `INSERT OR IGNORE`/`INSERT OR REPLACE`, `INSERT ... SELECT`, immediate
+  foreign-key `ON DELETE CASCADE`/`SET NULL`/`RESTRICT` actions (persisted in
+  catalog `CAT9` and rendered in schema/dump), aggregate arguments as scalar
+  expressions (`SUM(x + 1)`, `COUNT(CASE ...)`), `SAVEPOINT`/`RELEASE`/
+  `ROLLBACK TO` with transaction-state snapshots and shared freelist claim
+  return, and `ALTER TABLE DROP COLUMN` for unreferenced columns. Differential
+  SQL test extended to 85 statements x 4 seeds.
+- Checkpoint D phase (D1-D3): incremental `<path>-sum` sidecar updates
+  from rewritten pages with a CRC-32 table checksum (full rebuild fallback
+  on missing/stale sidecars); global WAL footprint auto-checkpoint quota
+  checked after commits with non-blocking `<path>-sum` flock election (no
+  checkpoint inside `begin_write`); split shared checkpoints materializing
+  horizon H0 pages outside the main lock and writing only the `(H0, H]`
+  delta + fsync + WAL reset under the lock; `.stats` exposes `ckpt_lock_ns`.
+  `ckpt_probe` at 82.5 MB improves ≈49.6 → 26.1 ms and becomes flat in
+  database size; measured main-lock time 2.24 ms at 103 MB.
+- Strict types phase 2 (F2 steps 5-12): `DATE`/`TIME`/`TIMESTAMP` strict
+  fixed-width UTC text types with calendar validation and offset-to-UTC
+  normalization; `date/time/datetime/julianday/unixepoch/strftime` SQL
+  functions with SQLite-reference fixtures and basic modifiers; `JSON`
+  column type with strict RFC 8259 validation plus
+  `json_valid/json_extract/json_type/json_array_length` and JSONPath subset;
+  exact `DECIMAL(p,s)` scaled-integer storage (scale packed in catalog
+  flags, precision byte) with strict exact input, overflow/scale errors,
+  decimal text projection, comparisons, ordered indexes and exact
+  SUM/MIN/MAX; driver adapters for Python `uuid.UUID`/`Decimal`/
+  `datetime`, Node `Date`, and Go `time.Time` bind/scan.
+- Rowid API (Pass 4 E2): per-connection `Db.last_insert_rowid()`, C ABI
+  `sqlpp_last_insert_rowid`, SQL scalar function `last_insert_rowid()`, and
+  the hidden virtual `rowid` column (with `oid`/`_rowid_` aliases and
+  qualified `table.rowid`) for single base-table queries in SELECT/WHERE/
+  ORDER BY and UPDATE/DELETE WHERE. Drivers expose `cursor.lastrowid`
+  (Python), `db.lastInsertRowid()` (Node), and `Conn.LastInsertRowid()` (Go).
 - `BENCHMARKS.md`: same-host baseline matrix for the multi-writer work
   ("Pass 4 baseline", 2026-12-25).
 
+### Added
+
+- C ABI `sqlpp_schema_version` (schema-change token for driver metadata
+  caches) and `sqlpp_fetch_row_pack` (packed row fetch + cursor advance used by
+  the Python driver; additive exports in `include/sqlpp.h`).
+
 ### Changed
 
+- Read-heavy path optimization pass: correlated outer-column predicates now
+  feed the base-table index planner; single INNER/LEFT PK joins with an ordered
+  base index and LIMIT stop early; single-integer GROUP BY uses a hash map and
+  simple-column aggregates accumulate directly; simple single-table SELECTs
+  bypass general scope/projection setup; B-tree point lookups, leaf collection
+  and inline leaf inserts use direct page-byte fast paths; UPDATE skips
+  unchanged index/unique maintenance; Python caches column metadata by schema
+  version and reads rows via `sqlpp_fetch_row_pack` with lazy `lastrowid`.
+  Same-host 4×3,000-request median improved **4,265→~10,300 req/s (~2.4×)**;
+  20k mixed run **2,869→7,153 req/s (~2.5×)** with read p50 **0.44→0.11 ms**
+  and write p50 **0.31→0.18 ms** (see `BENCHMARKS.md`; still ~0.5–0.65×
+  SQLite3 on tmpfs).
+- Persistent version-validated LRU page cache (512 pages) per connection:
+  cache entries are keyed by committed page version + logical page count, now
+  carried across auto-commit reads/writes, explicit `SqlTx` transactions and
+  SQL sessions (`BEGIN`/`COMMIT`/`ROLLBACK`, savepoints); `ROLLBACK TO` keeps
+  snapshot pages validated, and peer commits/checkpoints/VACUUM invalidate by
+  version key. `--bench` auto-commit updates ~9% faster and mixed-workload
+  read/write p50 lower in same-host comparison.
 - Benchmark methodology: workers perform rolled-back read+transaction warmup
   with a separate RNG and start the measured clock behind a ready/go barrier,
   excluding interpreter startup, imports, connection setup/teardown and warmup

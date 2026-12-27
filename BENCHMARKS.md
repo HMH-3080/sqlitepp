@@ -96,25 +96,26 @@ reported as `ops in us (ops/s)` with integer division.
 ### Observed output (400 rows, fresh run)
 
 ```text
-bulk_insert: 400 ops in 18660 us (21436 ops/s)
-ipk_point_select: 200 ops in 1773 us (112757 ops/s)
-text_index_equality: 200 ops in 3106 us (64372 ops/s)
-text_index_range: 50 ops in 22721 us (2200 ops/s)
-composite_index_equality: 50 ops in 1479 us (33784 ops/s)
-auto_commit_update: 100 ops in 10320 us (9689 ops/s)
-join_group_aggregate: 5 ops in 2146 us (2328 ops/s)
-subquery_derived_aggregate: 10 ops in 1305 us (7660 ops/s)
-delete_range: 200 ops in 9866 us (20271 ops/s)
-vacuum: 1 ops in 193 us (5159 ops/s)
+bulk_insert: 400 ops in 6299 us (63502 ops/s)
+ipk_point_select: 200 ops in 638 us (313456 ops/s)
+text_index_equality: 200 ops in 992 us (201552 ops/s)
+text_index_range: 50 ops in 6899 us (7247 ops/s)
+composite_index_equality: 50 ops in 539 us (92639 ops/s)
+auto_commit_update: 100 ops in 4832 us (20693 ops/s)
+join_group_aggregate: 5 ops in 1742 us (2869 ops/s)
+subquery_derived_aggregate: 10 ops in 1089 us (9181 ops/s)
+delete_range: 200 ops in 4589 us (43576 ops/s)
+vacuum: 1 ops in 586 us (1706 ops/s)
 ```
 
 Interpretation/limits:
 - 400-row synthetic workload; useful for stage-level regression/smoke checks,
   not SQLite parity.
-- `auto_commit_update` improved with in-place `btree_put` (was ~7,283 ops/s
-  before this optimization on the same host/session; current ~9,689 ops/s).
-- Each auto-commit statement opens/commits its own transaction; per-WriteTx
-  page cache does not persist across statements.
+- `auto_commit_update` improved with in-place `btree_put`/unchanged-index
+  skipping and the persistent page cache (from ~9,689 ops/s in M4q to ~20,693
+  ops/s after the Pass 4 read-path/cache passes; same host class).
+- Each auto-commit statement opens/commits its own transaction, but the
+  version-validated LRU page cache now persists across statements.
 - TEXT range scans use 8-byte prefix buckets and recheck full strings.
 - Timings depend on host `/tmp` filesystem (tmpfs here) and CPU scheduling; no
   medians over repetitions are calculated by the CLI.
@@ -563,28 +564,28 @@ conflict/retry handling and parent invariant verification). Python driver layer
 **Current harness** (`--warmup 20` rolled-back read+transaction warmup with a
 separate RNG, ready/go barrier excluding interpreter startup/import/connect/
 shutdown from timing, `max(end_ns) - min(start_ns)` across workers, read/write
-latency split, `--json-out`). Local **`/tmp` tmpfs** steady-state run: 4 workers ×
-5000 requests (20,000 total; 11,007 reads + 8,993 writes), median of 2
-alternating-order runs, `--seed 42`:
+latency split, `--json-out`). Latest local **`/tmp` tmpfs** steady-state run after
+the read-path pass (Pass 4 P1b; 4 workers × 5000 requests = 20,000 total;
+11,007 reads + 8,993 writes, single same-host pair, `--seed 42`):
 
-| engine | req/s (median of 2) | measured wall | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **2,959** (2,958 / 2,959) | 6,761 ms | 11,007 | 8,993 | 76 | 0.80 / 8.08 ms | 0.33 / 0.50 ms | 0.37 / 6.60 / 13.58 ms | OK (balance/stock/order-total exact) |
-| SQLite3 WAL | 14,151 (14,151 / 12,974) | 1,542 ms | 11,007 | 8,993 | 0 | 0.02 / 2.11 ms | 0.04 / 1.13 ms | 0.03 / 1.83 / 53.59 ms | OK |
-| ratio | **0.21×** | | | | | | | | |
+| engine | req/s | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Sqlite++ | **7,153** | 11,007 | 8,993 | 122 | 0.12 / 4.51 ms | 0.18 / 0.36 ms | OK (balance/stock/order-total exact) |
+| SQLite3 WAL | 13,692 | 11,007 | 8,993 | 0 | 0.02 / 2.2 ms | 0.04 / 1.1 ms | OK (balance/stock/order-total exact) |
+| ratio | **0.52×** | | | | | | | |
 
-Measured wall is the worker-timestamp window (`max(end_ns) - min(start_ns)`),
->=1.5 s per engine, eliminating the short-sample noise of earlier runs. Repeat
-variance: Sqlite++ <0.1%, SQLite3 ~9% on this shared host. At this scale the
-correlated-subquery read shape (`SUM(o.total)` over `orders`) grows with the
-8,993 inserted orders, so read p95 is 8.08 ms while writes remain 0.33/0.50 ms.
+Paired 4×3,000-request medians of 3 measured **4,265→10,354 req/s (~2.4×)**
+for Sqlite++ after the pass (ratio 0.26×→0.59×; read p50 0.44→0.11 ms, read
+p95 5.26→2.57 ms, write p50 0.31→0.18 ms). Full before/after numbers and
+variance are in the `Pass 4 P1b` section at the end of this file; host variance
+is significant on shared tmpfs runs (SQLite3 12.8–17.9k req/s across samples).
 
 Cross-engine final `accounts`/`products`/`orders` tables are compared row-for-row
-on every repeat and were identical. On tmpfs tiny reads are dominated by Python
-ctypes vs native sqlite3 overhead and durable writes are nearly free, so SQLite3
-wins; on durable NVMe FULL-fsync workloads Sqlite++ wins throughput and tail
-latency (historical table below). Shared hosts are noisy: treat single runs as
-directional, not SLOs.
+on every repeat and were identical. The read-path pass cut the gap substantially
+but not fully; remaining cost is write-path B-tree/catalog work and fixed
+per-statement overhead vs native SQLite3. On durable NVMe FULL-fsync workloads
+Sqlite++ wins throughput and tail latency (historical table below). Shared hosts
+are noisy: treat single runs as directional, not SLOs.
 
 **Performance gate (`examples/perf_gate.py`):** stdlib-only CI regression guard
 around the fixed steady-state harness. Runs `--workers 4 --requests 5000
@@ -976,6 +977,75 @@ identical behavior for existing callers. The C2-reserved FIFO words
 remain in the layout unused. Revisit FIFO only under a lock redesign
 that keeps a barging fast path (e.g. ticketed wakeup with spin barging
 bounded by queue length) — measured, not assumed. 135 tests green.
+
+### Pass 4 phase C2b (2026-12-27): shared freelist stacks in shm
+
+The freelist head and free-page stack move out of optimistic page-0
+validation into the append-only shm v3 layout (593920 bytes: 65536-id
+chain-ordered free stack, 4096-id returned-claims stack, reset
+generation). Shared `btree_alloc_page` pops one unique page per claim
+under the main lock (ret stack first, then chain stack) and falls back to
+the batched fresh-id allocator; freed pages stay deferred in the
+transaction (never reused inside the same transaction) and are stamped
+into the WAL as `FREE` page records under the commit lock, with the new
+head merged into the latest page-0 catalog after conflict resolution. The
+shm stacks are mutated only after the WAL/index commit succeeds, so a
+failed write cannot expose live pages; conflicted/rolled-back claims
+return to the ret stack, VACUUM clears the stacks, and opening with no
+active snapshots rebuilds the stack from the committed page-0 chain.
+Leaf-merge validation rejects any page whose version history contains a
+committed `FREE` version, closing the old-snapshot merge hazard on reused
+page ids.
+
+Results (same host tmpfs, 16 writers):
+
+| Metric | Before (B3 baseline window) | After C2b |
+|---|---:|---:|
+| `mw_probe queue` conflicts/tx | 0.87–0.99 | **0.12** (repeat 8 median, ~412/3200) |
+| `mw_probe queue` tx/s | 6,550–7,000 | **~10,100** |
+| `--bench-mw2 queue` conflicts/tx | 0.74–0.89 | **0.092–0.10** (443–478/4800, 3 runs) |
+| `--bench-mw2 queue` tx/s | 13,099–13,529 | **20,450–21,276** |
+
+Acceptance met (`queue` ≤0.4 conflicts/tx and ≥8,000 tx/s). Verification
+L0–L4 green: 138 Blood tests (+1 shared freelist reuse/rollback/VACUUM),
+lint 0, header identical, differential 77 statements × 4 seeds, drivers
+22 Python + 9 Node + 10 Go, C examples, soak tmpfs (8×3 s balance intact),
+`perf_gate` PASS, `mw_probe` all workloads PASS. Space limit: stacks cap
+overflowing frees and returned claims as orphaned pages until VACUUM; a
+crash while other writers are active can leak claimed ids the same way.
+
+### Pass 4 phase D (2026-12-27): checkpoint D1-D3 (incremental `-sum` + split lock)
+
+D1 makes `<path>-sum` updates incremental: the header reserved word carries
+a CRC-32 of the page-CRC table, and a checkpoint copies unchanged page CRCs,
+applies CRCs of pages it just materialized from memory, zero-fills grown page
+ids, truncates shrunk tables, then writes/syncs the compact table; missing or
+stale sidecars fall back to the full O(N) rebuild. D2 changes the auto trigger
+from per-engine `lane_cursor` to the global WAL footprint checked after
+commit, with a non-blocking flock on `<path>-sum` electing one checkpointing
+process (and no checkpoint inside `begin_write`). D3 splits shared
+checkpoints: horizon H0 pages are materialized outside the main lock, then the
+lock is held only for the `(H0, H]` delta, main fsync, incremental `-sum`
+update, and WAL reset/compaction; `ckpt_lock_ns` is exposed in `.stats`.
+
+`examples/ckpt_probe.py` (tmpfs, 10 batches x 20,000 rows, single run on this host):
+
+| rows | main | checkpoint before D | checkpoint after D |
+|---:|---:|---:|---:|
+| 40,000 | 0 MB | 28.9 ms | 29.9 ms |
+| 80,000 | 20.7 MB | 34.7 ms | **25.2 ms** |
+| 120,000 | 41.3 MB | 39.5 ms | **25.8 ms** |
+| 160,000 | 61.9 MB | 45.2 ms | **25.1 ms** |
+| 200,000 | 82.5 MB | 49.6 ms | **26.1 ms** |
+
+Checkpoint time is now flat vs database size instead of growing linearly
+(≈49.6 → 26.1 ms at 82.5 MB; the remaining time is the outside-lock
+materialization of the 20.7 MB WAL tail). Main-lock time measured separately
+via CLI `.checkpoint` + `.stats` on a 103 MB database after a 20,000-row
+commit batch: `ckpt_lock_ns=2.24 ms` (acceptance ≤15 ms at 82 MB).
+Verification L0–L4 green: 144 Blood tests (+2), lint 0, header identical,
+drivers 23 Python + 10 Node + 11 Go, differential 77 x 4, soak tmpfs balance,
+`perf_gate` PASS.
 
 ### Pass 4 phase E1a (2026-12-26): typed Conflict/Busy errors + C API mapping
 
@@ -1559,3 +1629,93 @@ examples, `examples/soak_test.py` on tmpfs and on NVMe, and the benchmark
 matrix as median of 5 runs on tmpfs and 3 on NVMe. A metric counts as a
 regression only when it moves by more than max(5%, baseline spread) on tmpfs
 or 15% on NVMe.
+
+### Pass 4 phase F (2026-12-27): SQL completion (feature step)
+
+No engine hot-path change was targeted in F; the work adds SQL features
+(RETURNING, INSERT OR IGNORE/REPLACE/SELECT, FK ON DELETE actions, aggregate
+expressions, SAVEPOINT, DROP COLUMN) with correctness gates only. Verification
+L0–L4 green: 146 Blood tests (+2 F suites), lint 0, header identical, drivers
+23 Python + 10 Node + 11 Go, differential **85 statements x 4 seeds** matching
+SQLite3 (added aggregate-expression, OR IGNORE/REPLACE, INSERT SELECT
+RETURNING, UPDATE RETURNING and DROP COLUMN cases), soak tmpfs balance,
+`perf_gate` PASS.
+
+### Pass 4 P1 (2026-12-27): persistent version-validated LRU page cache
+
+Each connection now keeps a 512-page version-validated stamp-LRU cache
+(`PageCache`) across auto-commit reads/writes, explicit `SqlTx` transactions
+and SQL sessions/savepoints, instead of the previous 128-page per-`WriteTx`
+FIFO (with a read-only per-Db carry). Entries are still validated by committed
+page version + logical page count, so same-connection writes, peer shared
+commits, checkpoints and VACUUM never serve stale pages; dirty writes bypass
+the cache. Under capacity the hit path is one `Map.get_view` probe; LRU stamps
+refresh only when the cache is full, and eviction uses O(1) map removal plus
+an oldest-stamp scan on misses.
+
+Same-host measurements (tmpfs, `/dev/shm`):
+
+- `--bench`, 3 runs each, median: `auto_commit_update` 100 ops **7,232 us →
+  6,564 us (~9% faster)**; other stages within run-to-run noise
+  (`ipk_point_select` 988→1,002 us, `text_index_equality` 1,903→1,955 us,
+  `text_index_range` 13,062→13,263 us, `join_group_aggregate` 2,525→2,529 us).
+- `examples/perf_gate.py` 4 workers × 3,000 requests (3 runs each):
+  Sqlite++ 3,821 median req/s (base) vs 3,797 (current), within noise; read
+  p50 **0.54 → 0.50 ms**, write p50 **0.35 → 0.33 ms**. Full 20k gate PASS
+  (~2,955 req/s on this run, host-tuned floor 600).
+
+Verification: 147 Blood tests (lint 0), drivers 23 Python + 10 Node + 11 Go,
+C stateful example and header identical, differential 85 statements × 4 seeds,
+soak tmpfs balance, `perf_gate` PASS.
+
+### Pass 4 P1b (2026-12-27): read-heavy gap pass (planner, B-tree, driver)
+
+This pass attacks the read-heavy mixed-workload gap against SQLite3 with
+correctness-preserving fast paths rather than new SQL features:
+
+1. **SQL planner/execution**: correlated `inner.col <op> outer.col` predicates
+   are bound from the outer row and fed to the base-table index planner (q0
+   correlated SUM at 10k orders: **3,716→173 µs**); single INNER/LEFT PK joins
+   with a base index matching ORDER BY + LIMIT scan in index order and stop at
+   LIMIT+OFFSET after join filtering (q2: **520→51 µs**); single-integer
+   GROUP BY uses a hash map and simple-column aggregates accumulate directly
+   without row clones/value vectors (q3 at 10k: **9,922→3,355 µs**); simple
+   single-table SELECTs skip general scope/projection setup (q1 SKU lookup:
+   **39→17.6 µs** including Python driver).
+2. **B-tree hot paths**: `btree_get` leaf lookup scans the stored page bytes
+   directly; `btree_collect`/`btree_scan_range` decode leaves directly into
+   `LeafEntry`; inline leaf insert/replace shuffles raw page ranges without
+   decode/encode. Raw in-tx insert **52.7→28.4 µs**; update **41→13.7 µs**
+   after UPDATE skips untouched index/unique maintenance.
+3. **Python driver/C ABI**: schema-versioned column-metadata cache (metadata
+   path **9.4→1.1 µs/query**), `sqlpp_fetch_row_pack` (packed values + advance,
+   one C call per row instead of per-column type/value calls + step), slots
+   for `Cursor`, single-lock `Connection.execute`, fast `fetchall`, lazy
+   `lastrowid`.
+
+**Micro profile (single connection, 10,000 orders, µs/query, before→after;
+SQLite3 in parentheses):** q0 3,716→173 (25); q1 39→17.6 (4.5); q2 520→51
+(7.3); q3 9,922→3,355 (2,503); total 14,197→3,597 (2,534) = **3.95× faster
+on the four read shapes**, now ~1.4× SQLite3 on the aggregate scan and ~5–7×
+on point/correlated shapes.
+
+**Mixed workload (`examples/perf_gate.py`; before = `ccf6aef` baseline;
+same host; 4 workers, 20 warmup):**
+
+| Run | Sqlite++ req/s | SQLite3 req/s | ratio | read p50/p95 ms | write p50/p95 ms |
+|---|---:|---:|---:|---|---|
+| baseline 4×3,000 median of 3 | 4,265 | 16,667 | 0.26× | 0.44 / 5.26 | 0.31 / 0.52 |
+| after 4×3,000 median of 3 | **10,354** | 17,406 | **0.59×** | **0.11 / 2.57** | **0.18 / 0.34** |
+| baseline 4×5,000 single | 2,869 | 12,833 | 0.22× | 0.65 / 8.63 | 0.31 / 0.54 |
+| after 4×5,000 single | **7,153** | 13,692 | **0.52×** | **0.12 / 4.51** | **0.18 / 0.36** |
+
+Host variance is significant (SQLite3 12.8–17.9k on tmpfs); the 3k median
+pair shows **~2.4× Sqlite++ throughput** and the 20k pair **~2.5×**, cutting
+the gap but not fully closing it. Remaining gap is dominated by write-path
+B-tree/catalog write amplification and per-statement fixed overhead vs
+SQLite3's compiled C/bytecode engine; next work: core prepared-plan/write-path
+reductions (see `ROADMAP.md`).
+
+Verification: 148 Blood tests (+1 read-path suite), lint 0, header identical,
+drivers 23 Python + 10 Node + 11 Go, differential 85 statements × 4 seeds,
+soak tmpfs balance, `perf_gate` PASS.

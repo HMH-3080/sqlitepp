@@ -39,10 +39,10 @@ func main() {
 
 API summary:
 - `Open(path, ...Option)` with `Shared(bool)` and `LaneQuota(uint64)`; `Close`.
-- `Exec(script)`, `Run(sql, args...)`, `Query(sql, args...)`, `QueryInt64`, `Changes`.
+- `Exec(script)`, `Run(sql, args...)`, `Query(sql, args...)`, `QueryInt64`, `Changes`, `LastInsertRowid`.
 - `Prepare(sql)` -> `Stmt` with `BindCount`, `Bind`, `BindAll`, `Reset`, `ClearBindings`, `Exec`, `Query`, `Close`.
 - `Rows` (fully materialized): `Columns`, `Next`, `Row`, `Scan`, `Close`, `Err`.
 - `Begin`, `Commit`, `Rollback`, `InTransaction`, `Checkpoint`, `SetLaneQuota`, `LaneBytes`, `Backup`.
 - `Error{Code, Message}` with `ErrorCode(err)`; constants `Code*`, `Type*`.
 
-Limits: rows are materialized; `REAL` (`float64`) and `BLOB` (`[]byte`) are supported; one connection serializes calls via mutex (safe for goroutines, but concurrent transactions should use separate `Conn`s).
+Type adapters: `time.Time` binds as canonical UTC timestamp text and scans back from TEXT timestamps; UUID/DECIMAL/JSON/DATE/TIME pass through as canonical strings. Limits: rows are materialized; `REAL` (`float64`) and `BLOB` (`[]byte`) are supported; one connection serializes calls via mutex (safe for goroutines, but concurrent transactions should use separate `Conn`s).

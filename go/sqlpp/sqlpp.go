@@ -292,6 +292,17 @@ func (c *Conn) Changes() (uint64, error) {
 	return uint64(C.sqlpp_changes(C.uint64_t(c.handle))), nil
 }
 
+// LastInsertRowid returns the rowid of the most recent successful INSERT on
+// this connection (0 before any insert, unchanged by UPDATE/DELETE/SELECT).
+func (c *Conn) LastInsertRowid() (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return 0, err
+	}
+	return int64(C.sqlpp_last_insert_rowid(C.uint64_t(c.handle))), nil
+}
+
 // Begin starts an explicit SQL session transaction.
 func (c *Conn) Begin() error {
 	c.mu.Lock()
@@ -570,6 +581,11 @@ func (s *Stmt) Bind(idx int, value any) error {
 			return fail(CodeRange, "uint out of int64 range")
 		}
 		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case time.Time:
+		txt := v.UTC().Format("2006-01-02T15:04:05.000Z")
+		cs := C.CString(txt)
+		rc = int32(C.sp_bind_text(C.uint64_t(s.handle), C.uint32_t(idx), cs, C.size_t(len(txt))))
+		C.free(unsafe.Pointer(cs))
 	case string:
 		cs := C.CString(v)
 		rc = int32(C.sp_bind_text(C.uint64_t(s.handle), C.uint32_t(idx), cs, C.size_t(len(v))))
@@ -641,6 +657,11 @@ func (s *Stmt) bindLocked(idx int, value any) error {
 			return fail(CodeRange, "uint out of int64 range")
 		}
 		rc = int32(C.sqlpp_bind_i64(C.uint64_t(s.handle), C.uint32_t(idx), C.int64_t(v)))
+	case time.Time:
+		txt := v.UTC().Format("2006-01-02T15:04:05.000Z")
+		cs := C.CString(txt)
+		rc = int32(C.sp_bind_text(C.uint64_t(s.handle), C.uint32_t(idx), cs, C.size_t(len(txt))))
+		C.free(unsafe.Pointer(cs))
 	case string:
 		cs := C.CString(v)
 		rc = int32(C.sp_bind_text(C.uint64_t(s.handle), C.uint32_t(idx), cs, C.size_t(len(v))))
@@ -815,6 +836,24 @@ func (r *Rows) Row() []any {
 	return r.Data[r.pos-1]
 }
 
+func parseSQLTime(s string) (time.Time, error) {
+	layouts := []string{
+		"2006-01-02T15:04:05.000Z",
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	var lastErr error
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, nil
+		} else {
+			lastErr = err
+		}
+	}
+	return time.Time{}, lastErr
+}
+
 // Scan copies the current row into destination pointers.
 func (r *Rows) Scan(dest ...any) error {
 	row := r.Row()
@@ -878,6 +917,18 @@ func (r *Rows) Scan(dest ...any) error {
 				*p = n != 0
 			} else {
 				return fail(CodeMisuse, fmt.Sprintf("column %d is not INTEGER", i))
+			}
+		case *time.Time:
+			if v == nil {
+				*p = time.Time{}
+			} else if str, ok := v.(string); ok {
+				parsed, err := parseSQLTime(str)
+				if err != nil {
+					return fail(CodeMisuse, fmt.Sprintf("column %d is not a valid TIMESTAMP: %v", i, err))
+				}
+				*p = parsed
+			} else {
+				return fail(CodeMisuse, fmt.Sprintf("column %d is not TEXT TIMESTAMP", i))
 			}
 		default:
 			return fail(CodeMisuse, fmt.Sprintf("unsupported Scan destination %T", d))

@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-135%20Blood%20%2B%2038%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-148%20Blood%20%2B%2044%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="CI" src="https://github.com/HMH-3080/sqlitepp/actions/workflows/ci.yml/badge.svg">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
@@ -36,7 +36,7 @@ Sqlite++ takes the optimistic route:
 - **Snapshot transactions** + optimistic page-level conflict validation.
 - **Row-level leaf merge** for disjoint inline row updates on the same leaf page.
 - **Parallel commit staging** into per-writer lane files, published through a short process-shared spin/futex lock with group-commit-friendly WAL sync outside the lock.
-- **Online incremental checkpoint** at the oldest active snapshot horizon, with WAL compaction, lane GC, and automatic lane quotas.
+- **Online incremental checkpoint** at the oldest active snapshot horizon, with WAL compaction, lane GC, incremental CRC sidecar updates, split materialization outside the main lock, and a global WAL auto-checkpoint quota (try-lock elected).
 - **Embedded drivers**: stateful C ABI, Python DB-API 2.0, Node (N-API), Go (cgo).
 
 ---
@@ -89,7 +89,7 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 
 Balance conserved, checkpoint during load and backup/restore PASS for all four runs; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host (FastAPI Sqlite++ p95 1.53 s after removing the global RLock via a per-worker pool). Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. **After performance pass 3 (P4)** (nested ordered composite indexes, ORDER BY index, EXPLAIN QUERY PLAN, plus pass-1/2 caches/join pushdown/leaf merge): Sqlite++ **2,364 req/s** (2,239/2,364/2,442), p95 **1.32 s**, max 3.38 s, retries ~305, 0 failures, invariants OK vs SQLite3 Go 410 req/s (410/316/441, noisy run), p95 8.62 s, max 9.40 s = **5.77×** throughput / **6.56× lower p95**. Run-to-run NVMe spread is ~±7–15% on this noisy encrypted 89%-full btrfs host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; CLI `--bench` composite equality 43k–56k ops/s. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, mixed reads/order transactions on local NVMe, median of 3. **After performance pass 3 (P4)** (nested ordered composite indexes, ORDER BY index, EXPLAIN QUERY PLAN, plus pass-1/2 caches/join pushdown/leaf merge): Sqlite++ **2,364 req/s** (2,239/2,364/2,442), p95 **1.32 s**, max 3.38 s, retries ~305, 0 failures, invariants OK vs SQLite3 Go 410 req/s (410/316/441, noisy run), p95 8.62 s, max 9.40 s = **5.77×** throughput / **6.56× lower p95**. Run-to-run NVMe spread is ~±7–15% on this noisy encrypted 89%-full btrfs host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised tmpfs mixed throughput ~2.4×. See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Realistic mixed OLTP + analytics workload — `/tmp` tmpfs (steady-state, startup-excluded)
 
@@ -98,29 +98,27 @@ total; 55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order
 transactions with balance+stock updates and insert), `--warmup 20` rolled back
 behind a ready/go barrier so interpreter startup/import/connect/shutdown are
 excluded from timing; Python driver layer, SQLite3 WAL FULL + `BEGIN IMMEDIATE`
-+ `busy_timeout=5000`, median of 4 alternating-order pairs per build
-(`--seed 42`; measured wall median 7,004 ms for Sqlite++ and 1,619 ms for
-SQLite3 on the current branch; baseline `58ececc` median 2,955 req/s / 6,767 ms,
-spread 2,725–3,044, branch spread 2,820–2,898 — within shared-host noise):
++ `busy_timeout=5000`, `--seed 42`. Latest read-path pass (`perf/read-gap`,
+commit `6c3e6ae`; single same-host 20k pair; host variance is significant):
 
-| engine | req/s (median of 4) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | combined p50 / p95 / max | invariant |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **2,855** | 11,007 | 8,993 | 82 | 0.80 / 8.1 ms | 0.34 / 0.5 ms | ~0.38 / 6.5 / 14 ms | OK |
-| SQLite3 WAL | 12,955 | 11,007 | 8,993 | 0 | 0.02 / 2.2 ms | 0.04 / 1.1 ms | ~0.03 / 1.9 / 17 ms | OK |
-| ratio | **0.22×** | | | | | | | |
+| engine | req/s | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Sqlite++ | **7,153** | 11,007 | 8,993 | 122 | 0.12 / 4.51 ms | 0.18 / 0.36 ms | OK |
+| SQLite3 WAL | 13,692 | 11,007 | 8,993 | 0 | 0.02 / 2.2 ms | 0.04 / 1.1 ms | OK |
+| ratio | **0.52×** | | | | | | |
 
-Cross-engine final tables identical on every repeat. At this scale the
-correlated-subquery read scans a growing `orders` table (8,993 inserted orders),
-so read p95 dominates Sqlite++ latency. Core prepared/read microbenchmarks
-improved 8–32% on the same host (borrowed AST + runtime `?` resolution, parsed
-CHECK cache, borrowed catalog on read-only SELECT); the mixed workload above
-remains dominated by Python ctypes/page reads/retries, so its ~3% difference is
-not a claimed speedup — see [BENCHMARKS.md](BENCHMARKS.md) for full before/after
-numbers and variance. On tmpfs, SQLite3 wins tiny-query reads
-because fsync is nearly free and its native driver avoids ctypes overhead; on
-durable NVMe FULL-fsync workloads Sqlite++ wins throughput and tail latency
-(historical pre-fix NVMe numbers: 924 vs 383 req/s / 2.41×, startup time
-included — see [BENCHMARKS.md](BENCHMARKS.md) for full methodology and caveats).
+The same pass's 4×3,000-request paired median of 3 measured **4,265→10,354
+req/s (~2.4×)** for Sqlite++ (ratio 0.26×→0.59×; read p50 0.44→0.11 ms, read
+p95 5.26→2.57 ms, write p50 0.31→0.18 ms). Cross-engine final tables are
+identical on every repeat. The read-path pass adds correlated index planning,
+ordered PK-join LIMIT early stop, hash/simple-column aggregate fast paths,
+simple single-table SELECT/B-tree leaf/insert fast paths, unchanged-index
+UPDATE skipping, and Python schema-version metadata caching + packed row fetch.
+The remaining gap is concentrated in write-path B-tree/catalog overhead and
+per-statement fixed cost vs SQLite3's compiled C/bytecode engine; on durable
+NVMe FULL-fsync workloads Sqlite++ wins throughput and tail latency (historical
+pre-fix NVMe numbers: 924 vs 383 req/s / 2.41×, startup time included — see
+[BENCHMARKS.md](BENCHMARKS.md) for full methodology and caveats).
 CI enforces a catastrophic-regression guard via `examples/perf_gate.py
 --min-rate 600` (~31% of the observed `ubuntu-latest` steady-state rate of
 ~1,921 req/s).
@@ -222,34 +220,35 @@ node --test node/test/sqlpp.test.mjs
 - 4096-byte pages, WAL v2 with per-record CRC-32 + commit records, torn-tail/header recovery, snapshot reads; a readable WAL header from an unsupported WAL version, page size or format stamp is refused with an explicit error instead of being reset.
 - Optimistic multi-writer commits (`Snapshot` / `Serializable`), first-committer page validation, Snapshot leaf merge for disjoint inline row updates on a shared leaf.
 - Main-file checksum sidecar (`-sum`, per-page CRC), poisoned-handle state on IO failures, directory fsync on open.
-- Online/incremental checkpoint at the oldest active snapshot horizon, compact WAL tail + consolidated lane file, snapshot-epoch lane GC, lane quota with automatic checkpoint (default 64 MiB).
-- **Shared WAL-direct commits** (default): dirty pages are appended as full WAL page records under the publish lock and covered by one group WAL fsync, eliminating per-writer lane fsync; legacy per-writer append-only lane files (`-lane-<id>`) remain supported opt-in (`Engine.set_wal_direct/e,false`) with CRC-32 payloads verified on open/recovery/runtime reads. Process-shared hybrid spin/futex lock (`-shm`) with flock fallback on virtual FS; 256-slot snapshot registry + file-backed `-meta` (v2) fallback for SimFs tests.
+- Online/incremental checkpoint at the oldest active snapshot horizon, compact WAL tail + consolidated lane file, snapshot-epoch lane GC, global WAL quota with try-lock elected automatic checkpoint (default 64 MiB). Checkpoint materializes horizon pages outside the main lock (`-sum` updated incrementally from written pages, tables checksummed), then takes the lock only for the `(H0, H]` delta + fsync + WAL reset; `.stats` reports `ckpt_lock_ns`.
+- **Shared WAL-direct commits** (default): dirty pages are appended as full WAL page records under the publish lock and covered by one group WAL fsync, eliminating per-writer lane fsync; legacy per-writer append-only lane files (`-lane-<id>`) remain supported opt-in (`Engine.set_wal_direct/e,false`) with CRC-32 payloads verified on open/recovery/runtime reads. Process-shared hybrid spin/futex lock (`-shm`, v3 layout with shared freelist/returned-page stacks) with flock fallback on virtual FS; 1024-slot shm snapshot registry + file-backed `-meta` (v2) fallback for SimFs tests; shared freed pages are linked and published under the commit lock instead of as validated page-0 writes.
 - **Explicit cross-process leader/follower WAL group commit**: writers register WAL ends under the publish lock; one elected process fsyncs for all pending writers and wakes followers via a shm futex; sync failures poison callers; checkpoints flush pending WAL durability before rotating the WAL inode. Dead-owner recovery treats zombie PIDs as dead (`/proc/<pid>/stat` state `Z`). Sync modes are configurable via Engine/Db/C ABI/Python (`FULL` default, `NORMAL` skips per-commit WAL fsync, `OFF` skips commit fsyncs; checkpoints still sync main/WAL/sum); `--bench-profile` reports per-stage commit breakdown (lane write/sync, lock, refresh, publish, WAL sync).
 
 ### SQL layer
 - B+tree tables keyed by hidden rowid / `INTEGER PRIMARY KEY`; per-table/per-index `TMET` root metadata pages; overflow chains; leaf merges; freelist reuse; `VACUUM`. **Ordered single/composite secondary indexes** use nested B-trees (one level per indexed column) with leading-column equality/range scans, full-tuple equality/UNIQUE, and ordered `ORDER BY` scans for all-INT indexes (same direction) with LIMIT early stop; `EXPLAIN QUERY PLAN` is supported via CLI/SQL, prepared statements and drivers (columns `id,parent,notused,detail`). Prepared statements keep the parsed AST immutable and resolve `?` values at runtime (no AST clone/bind per execution); `Prepared.bind` remains available for API compatibility.
 - SQL DDL: `CREATE TABLE` with `NOT NULL`/`UNIQUE`/`DEFAULT`/`AUTOINCREMENT`/column & table `CHECK`/`REFERENCES` and table `FOREIGN KEY`, `CREATE [UNIQUE] INDEX` (with `IF NOT EXISTS`), `CREATE VIEW`/`DROP VIEW` (`IF NOT EXISTS`/`IF EXISTS`), `DROP TABLE/INDEX` (`IF EXISTS`), `ALTER ADD COLUMN`, `ALTER RENAME TO`, `ALTER RENAME [COLUMN] ... TO ...`, `VACUUM`, session `BEGIN/COMMIT/ROLLBACK`.
-- Scalar expressions across WHERE/JOIN ON/HAVING/GROUP BY/ORDER BY/SELECT projections/UPDATE SET (M7a-4): arithmetic `+ - * / %`, unary `-`, string concat `||`, parentheses, searched and simple-form `CASE [expr] WHEN ... THEN ... ELSE ... END`, `CAST(expr AS INTEGER|TEXT|REAL|BLOB)`, `COALESCE`/`IFNULL`/`NULLIF`, and functions `lower/upper/length/substr/trim/ltrim/rtrim/abs/round`; aggregate expressions like `SUM(x) + 1` in SELECT/HAVING/ORDER BY; `IN`/`BETWEEN`/`LIKE` with scalar left operands; `?` parameters bind inside expressions; arithmetic/string/comparison SQL NULL semantics (division/modulo by zero → NULL).
-- Queries: `SELECT [DISTINCT]`, `INNER/LEFT/RIGHT/FULL/CROSS JOIN`, comma joins and `USING(...)`, `WHERE` with three-valued NULL logic, uncorrelated & correlated `IN`/`EXISTS` and scalar subqueries (arbitrary scalar left sides), derived tables, non-recursive CTEs (`WITH`, multiple, column lists), views, `UNION`/`INTERSECT`/`EXCEPT` (`ALL`/`DISTINCT`), `GROUP BY`/`HAVING` over expressions, `COUNT/SUM/AVG/MIN/MAX` plus aggregate expressions, `ORDER BY` expressions/aggregates/aliases/ordinals and `LIMIT/OFFSET`, aliases/qualified columns.
-- DML: `INSERT` with column defaults/explicit `DEFAULT` and `ON CONFLICT ... DO NOTHING` / `DO UPDATE SET ... [WHERE ...]` using `excluded.col`; `UPDATE` supports expressions/IPK moves; `DELETE` supports scalar/correlated predicates; constraints (`CHECK`, immediate `FOREIGN KEY` restrict, `NOT NULL`, `UNIQUE`) enforced on writes.
+- Strict declared types (F2): `BOOLEAN` (strict 0/1 with `TRUE`/`FALSE` literals), `UUID` (canonical text parsed to 16-byte BLOB, canonical lowercase text projection, UUID equality with text literals), `DATE`/`TIME`/`TIMESTAMP` (fixed-width UTC text with strict calendar validation and offset-to-UTC normalization; lexical order = chronological), `JSON` (strict RFC 8259 validation on every write), and exact `DECIMAL(p,s)` (i64 scaled by 10^s, scale packed in catalog flags, precision stored per column, exact text/int input, strict overflow/scale errors, exact SUM/MIN/MAX and ordered indexes). Scalar functions include `uuidv4()`, `uuidv7()` (v7 monotonic with clock-rollback clamp), `date/time/datetime/julianday/unixepoch/strftime`, and `json_valid/json_extract/json_type/json_array_length`; dynamic defaults `DEFAULT (uuidv4())` / `DEFAULT (uuidv7())` / `DEFAULT CURRENT_TIMESTAMP` evaluate per inserted row and survive dump/restore.
+- Scalar expressions across WHERE/JOIN ON/HAVING/GROUP BY/ORDER BY/SELECT projections/UPDATE SET (M7a-4): arithmetic `+ - * / %`, unary `-`, string concat `||`, parentheses, searched and simple-form `CASE [expr] WHEN ... THEN ... ELSE ... END`, `CAST(expr AS INTEGER|TEXT|REAL|BLOB)`, `COALESCE`/`IFNULL`/`NULLIF`, and functions `lower/upper/length/substr/trim/ltrim/rtrim/abs/round` plus `last_insert_rowid()`, `uuidv4()`, `uuidv7()`, date/time functions and JSON functions; aggregate expressions like `SUM(x) + 1` in SELECT/HAVING/ORDER BY; `IN`/`BETWEEN`/`LIKE` with scalar left operands; `?` parameters bind inside expressions; arithmetic/string/comparison SQL NULL semantics (division/modulo by zero → NULL).
+- Queries: `SELECT [DISTINCT]`, virtual `rowid`/`oid`/`_rowid_` column for single tables (SELECT/WHERE/ORDER BY, UPDATE/DELETE WHERE), `INNER/LEFT/RIGHT/FULL/CROSS JOIN`, comma joins and `USING(...)`, `WHERE` with three-valued NULL logic, uncorrelated & correlated `IN`/`EXISTS` and scalar subqueries (arbitrary scalar left sides), derived tables, non-recursive CTEs (`WITH`, multiple, column lists), views, `UNION`/`INTERSECT`/`EXCEPT` (`ALL`/`DISTINCT`), `GROUP BY`/`HAVING` over expressions, `COUNT/SUM/AVG/MIN/MAX` over columns or scalar expressions (e.g. `SUM(x + 1)`, `COUNT(CASE WHEN ... THEN 1 END)`), aggregate expressions, `ORDER BY` expressions/aggregates/aliases/ordinals and `LIMIT/OFFSET`, aliases/qualified columns.
+- DML: `INSERT` with column defaults/explicit `DEFAULT`, `INSERT OR IGNORE`/`INSERT OR REPLACE`, `INSERT ... SELECT`, `ON CONFLICT ... DO NOTHING` / `DO UPDATE SET ... [WHERE ...]` using `excluded.col`, and `RETURNING` on INSERT/UPDATE/DELETE/UPSERT; `UPDATE` supports expressions/IPK moves; `DELETE` supports scalar/correlated predicates and immediate `ON DELETE CASCADE`/`SET NULL`/`RESTRICT` foreign-key actions; `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`; constraints (`CHECK`, `FOREIGN KEY`, `NOT NULL`, `UNIQUE`) enforced on writes; `ALTER TABLE DROP COLUMN` for unreferenced columns.
 - Prepared statements with `?` bind parameters in values (including `DEFAULT`), `UPDATE`/UPSERT assignments/WHERE, `DELETE`/`SELECT` predicates, `IN`/`BETWEEN`, correlated/scalar subqueries, CTEs/views, JOIN `ON`, `LIKE` patterns and `LIMIT`/`OFFSET`; parameters are resolved at runtime against the borrowed parsed AST (identifiers/DDL remain literal-only; a cost-based plan cache is roadmap).
 - Constraints: `NOT NULL`, `UNIQUE` (auto single-column indexes), `DEFAULT`, `AUTOINCREMENT` (persistent monotonic sequence), column/table `CHECK`, immediate `FOREIGN KEY`/`REFERENCES` restrict enforcement.
 
 ### Embedding & tooling
-- **Stateful C ABI** (`c_api_state.blood`, declarations in `include/sqlpp.h`): opaque connection/statement handles, `prepare/bind/step/reset/columns`, transactions, error codes/messages, checkpoint/backup, lane quota and sync-mode config (`sqlpp_set_sync_mode`/`sqlpp_sync_mode`).
-- **Python** DB-API 2.0 driver (`python/sqlpp/`): connections/cursors, qmark bindings, transactions, `executemany`/`executescript`, fetch/iteration, exception hierarchy, context manager, `sync_mode`/`set_sync_mode`.
-- **Node** N-API addon + synchronous wrapper (`node/sqlpp.js`): `connect`, prepared statements, transactions, backup/checkpoint, error classes.
-- **Go** cgo package (`go/sqlpp`): `Open/Run/Query/Prepare`, transactions, materialized `Rows`/`Scan`, typed errors.
+- **Stateful C ABI** (`c_api_state.blood`, declarations in `include/sqlpp.h`): opaque connection/statement handles, `prepare/bind/step/reset/columns`, transactions, error codes/messages, checkpoint/backup, lane quota and sync-mode config (`sqlpp_set_sync_mode`/`sqlpp_sync_mode`), `sqlpp_last_insert_rowid`, `sqlpp_schema_version` (driver metadata-cache invalidation), and `sqlpp_fetch_row_pack` (packed row fetch that advances the cursor).
+- **Python** DB-API 2.0 driver (`python/sqlpp/`): connections/cursors, qmark bindings, transactions, `executemany`/`executescript`, fetch/iteration, `rowcount`/`lastrowid`, adapters for `uuid.UUID`, `decimal.Decimal`, `datetime`/`date`/`time`, exception hierarchy, context manager, `sync_mode`/`set_sync_mode`.
+- **Node** N-API addon + synchronous wrapper (`node/sqlpp.js`): `connect`, prepared statements, transactions, backup/checkpoint, `lastInsertRowid()`, `Date` parameter adapter, error classes.
+- **Go** cgo package (`go/sqlpp`): `Open/Run/Query/Prepare`, transactions, materialized `Rows`/`Scan`, `LastInsertRowid()`, `time.Time` bind/scan adapters, typed errors.
 - Interactive CLI/REPL with `.tables`, `.schema`, `.stats`, `.integrity_check`, `.dump`, `.backup`, `.restore`, `.checkpoint`.
 - Benchmark harnesses + differential SQL test + web samples with k6 + multi-process kill/respawn soak harness (`examples/soak_test.py`).
 
 <details>
 <summary><b>Detailed limits & roadmap gaps</b></summary>
 
-- **Types:** `NULL`, `INTEGER`, `TEXT`, `REAL` (f64; integer literals/params are coerced to REAL in REAL columns), `BLOB` (hex `X'...'` literals + bind APIs), including REAL/BLOB compare/order/aggregate (SUM/AVG numeric; integer AVG remains integer division) and hash-based secondary/unique index maintenance (planner falls back to table scan for REAL/BLOB predicates).
-- **Not supported yet:** recursive CTEs; `CREATE VIEW` column lists; binary CAT7 databases (CAT8 magic bumped for nested ordered indexes; no migration yet); `INSERT OR REPLACE`/`INSERT OR IGNORE`/`RETURNING`/`INSERT ... SELECT`; foreign-key actions (`ON DELETE CASCADE`/`SET NULL`, deferred FKs — only immediate restrict), table-level composite `UNIQUE(...)`/`PRIMARY KEY(...)` declarations (use `CREATE UNIQUE INDEX` / single-column PK); aggregate calls over expressions (`SUM(x * y)` — arguments remain column refs/`*`); correlated compound/set-operation subqueries; `alias.*`; `ALTER TABLE DROP COLUMN`; placeholders in identifiers/DDL; SAVEPOINT; SQLite byte-format compatibility; multi-node/distributed.
+- **Types:** `NULL`, `INTEGER`, `BOOLEAN` (strict 0/1), `UUID` (16-byte canonical BLOB with text parsing/projection), `DATE`/`TIME`/`TIMESTAMP` (strict UTC text), `JSON` (validated TEXT), `DECIMAL(p,s)` (exact scaled i64, p ≤ 19; AVG on DECIMAL and REAL input to DECIMAL rejected), `TEXT`, `REAL` (f64; integer literals/params are coerced to REAL in REAL columns), `BLOB` (hex `X'...'` literals + bind APIs), including REAL/BLOB compare/order/aggregate (SUM/AVG numeric; integer AVG remains integer division) and hash-based secondary/unique index maintenance (planner falls back to table scan for REAL/BLOB predicates).
+- **Not supported yet:** recursive CTEs; `CREATE VIEW` column lists; binary CAT8 and earlier databases (CAT9 magic bumped for FK delete actions + strict type catalog metadata; no migration yet); deferred FKs and `ON UPDATE` FK actions; table-level composite `UNIQUE(...)`/`PRIMARY KEY(...)` declarations (use `CREATE UNIQUE INDEX` / single-column PK); correlated compound/set-operation subqueries; `alias.*`; `ALTER TABLE DROP COLUMN` on PK/indexed/FK/CHECK-referenced columns; placeholders in identifiers/DDL; SQLite byte-format compatibility; multi-node/distributed.
 - **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go drivers cache prepared statements (64 per connection/db; explicit prepared statements also available); no JSON/date types; UPDATE expressions/aggregate expression rules follow the SQL subset above.
-- **Durability/performance:** benchmarks include tmpfs and cautious local encrypted-btrfs NVMe (single-sample); `NORMAL`/`OFF` sync modes trade power-loss durability for speed (only `FULL` is power-loss-safe; checkpoints still sync), and `WAL-direct` shared commits grow the WAL by full pages until checkpoint (64 MiB default quota). `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active). `.integrity_check` verifies catalog/table-row/index-tree consistency including nested composite indexes but is not a full page-fault/checkpoint staleness audit; 256 fixed snapshot slots remain; persistent/shared page cache and full plan cache still roadmap.
+- **Durability/performance:** benchmarks include tmpfs and cautious local encrypted-btrfs NVMe (single-sample); `NORMAL`/`OFF` sync modes trade power-loss durability for speed (only `FULL` is power-loss-safe; checkpoints still sync), and `WAL-direct` shared commits grow the WAL by full pages until checkpoint (64 MiB default quota). `backup_to` requires no active transaction to produce a complete binary main-file copy (checkpoint can run online while traffic is active). `.integrity_check` verifies catalog/table-row/index-tree consistency including nested composite indexes but is not a full page-fault/checkpoint staleness audit; 256 fixed snapshot slots remain. Each connection keeps a persistent 512-page version-validated LRU cache across statements/transactions (no cross-process shared page cache or full plan cache yet). Read-path work adds correlated outer-column index planning, ordered PK-join LIMIT early stop, single-INT hash GROUP BY/simple-column aggregate fast paths, simple single-table SELECT fast path, B-tree leaf point/scan/insert fast paths, unchanged-index UPDATE skipping, and Python driver schema-version metadata caching + packed row fetch. On the read-heavy mixed workload this cut the gap by ~2.4× (3k-request median 4,265→~10,300 req/s; 20k single run 2,869→7,153 req/s), still ~0.5–0.65× SQLite3 on tmpfs (compiled C engine vs Blood/ctypes).
 - **Scope:** single-server embedded database. See [DESIGN.md](DESIGN.md) for architecture, file formats, protocol and detailed limitations; [BENCHMARKS.md](BENCHMARKS.md) for full results and caveats.
 
 </details>
@@ -328,7 +327,7 @@ sqlpp_close(conn);
 | Path | What it contains |
 |---|---|
 | `engine.blood`, `wal.blood` | page store, versions/snapshots, optimistic commit, checkpoint/GC, locks, lane staging, WAL v2 codec |
-| `storage.blood`, `btree.blood` | row/catalog/overflow codecs, `CAT8`/`TMET`, ordered B+tree |
+| `storage.blood`, `btree.blood` | row/catalog/overflow codecs, `CAT9`/`TMET`, ordered B+tree |
 | `sql.blood`, `db.blood` | SQL lexer/parser/prepared AST, execution, transactions, drivers-facing `Db` |
 | `main.blood`, `bench.blood` | CLI/REPL and benchmark harnesses |
 | `c_api.blood`, `c_api_state.blood` | one-shot `sqlpp_query` + stateful C ABI |
