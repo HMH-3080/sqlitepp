@@ -70,6 +70,102 @@ pub struct Db {
     /// only by INSERT statements; unchanged by UPDATE/DELETE/SELECT, failed
     /// statements, and rollbacks.
     priv last_rowid: i64
+    /// Active SAVEPOINT stack for the SQL session transaction.
+    priv savepoints: Vec<SessionSavepoint>
+    /// True when the session transaction was implicitly started by SAVEPOINT.
+    priv savepoint_implicit: bool
+}
+
+priv struct WriteTxSnapshot {
+    max_page: u64
+    trim_pages: Option<u64>
+    alloc_next: u64
+    alloc_end: u64
+    alloc_epoch: u64
+    free_batch: Vec<u64>
+    free_batch_pos: u64
+    free_batch_succ: u64
+    free_batch_active: bool
+    free_pending: Vec<u64>
+    free_claimed: Vec<u64>
+    free_claim_gen: u64
+    merged_pages: Vec<u64>
+}
+
+priv struct SessionSavepoint {
+    name: str
+    snap: WriteTxSnapshot
+    dirty_keys: Vec<u64>,
+    dirty_vals: Vec<Vec<u8>>,
+    reads: Vec<u64>,
+    batches: Vec<RowidBatch>,
+}
+
+priv fn tx_snapshot_capture(tx: view WriteTx) -> (WriteTxSnapshot, Vec<u64>, Vec<Vec<u8>>, Vec<u64>) {
+    let dkeys: Vec<u64> = []
+    let dvals: Vec<Vec<u8>> = []
+    let keys = tx.dirty.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        if tx.dirty.get_cloned(k) is .Some(v) {
+            dkeys.push(k)
+            dvals.push(v)
+        }
+        i += 1
+    }
+    let rkeys: Vec<u64> = []
+    let ritems = tx.reads.items_view()
+    let j: u64 = 0
+    while j < ritems.len() {
+        rkeys.push(ritems[j])
+        j += 1
+    }
+    let snap = WriteTxSnapshot {
+        max_page: tx.max_page,
+        trim_pages: tx.trim_pages,
+        alloc_next: tx.alloc_next,
+        alloc_end: tx.alloc_end,
+        alloc_epoch: tx.alloc_epoch,
+        free_batch: tx.free_batch.clone(),
+        free_batch_pos: tx.free_batch_pos,
+        free_batch_succ: tx.free_batch_succ,
+        free_batch_active: tx.free_batch_active,
+        free_pending: tx.free_pending.clone(),
+        free_claimed: tx.free_claimed.clone(),
+        free_claim_gen: tx.free_claim_gen,
+        merged_pages: tx.merged_pages.clone(),
+    }
+    (snap, dkeys, dvals, rkeys)
+}
+
+priv fn tx_snapshot_restore(mut tx: WriteTx, s: SessionSavepoint) {
+    tx.max_page = s.snap.max_page
+    tx.trim_pages = s.snap.trim_pages
+    tx.alloc_next = s.snap.alloc_next
+    tx.alloc_end = s.snap.alloc_end
+    tx.alloc_epoch = s.snap.alloc_epoch
+    tx.free_batch = s.snap.free_batch.clone()
+    tx.free_batch_pos = s.snap.free_batch_pos
+    tx.free_batch_succ = s.snap.free_batch_succ
+    tx.free_batch_active = s.snap.free_batch_active
+    tx.free_pending = s.snap.free_pending.clone()
+    tx.free_claimed = s.snap.free_claimed.clone()
+    tx.free_claim_gen = s.snap.free_claim_gen
+    tx.merged_pages = s.snap.merged_pages.clone()
+    tx.dirty.clear()
+    let i: u64 = 0
+    while i < s.dirty_keys.len() {
+        tx.dirty.insert(s.dirty_keys[i], s.dirty_vals[i].clone())
+        i += 1
+    }
+    tx.reads.clear()
+    let j: u64 = 0
+    while j < s.reads.len() {
+        tx.reads.insert(s.reads[j])
+        j += 1
+    }
+    tx.cache.clear()
 }
 
 pub struct SqlTx {
@@ -84,16 +180,16 @@ pub struct SqlTx {
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open(path)?
-    Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [], last_rowid: 0 }
+    Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [], last_rowid: 0, savepoints: [], savepoint_implicit: false }
 }
 
 pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let engine = Engine.open_shared(path)?
-    Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [], last_rowid: 0 }
+    Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [], last_rowid: 0, savepoints: [], savepoint_implicit: false }
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
-    let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _, page_cache: _, rowid_batches: _, session_batches: _, last_rowid: _ } = db
+    let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _, page_cache: _, rowid_batches: _, session_batches: _, last_rowid: _, savepoints: _, savepoint_implicit: _ } = db
     let _ = path
     let e = engine
     match session {
@@ -453,6 +549,11 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
                     }
                     out.push(")")
                 }
+                if fk.on_delete is .Cascade {
+                    out.push(" ON DELETE CASCADE")
+                } else if fk.on_delete is .SetNull {
+                    out.push(" ON DELETE SET NULL")
+                }
                 fi += 1
                 parts += 1
             }
@@ -650,7 +751,7 @@ pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLoc
     let data: Vec<u8> = try {
         std.sys.Fs.read(source)?
     } catch { std.sys.IoError { .. } => fail Error.Io }
-    let is_binary: bool = data.len() >= 4 && data[0] == 0x43 && data[1] == 0x41 && data[2] == 0x54 && data[3] == 0x38
+    let is_binary: bool = data.len() >= 4 && data[0] == 0x43 && data[1] == 0x41 && data[2] == 0x54 && data[3] == 0x39
     let script: str = if is_binary {
         let bdb = Db.open(source)?
         let text = Db.dump_sql(mut bdb)?
@@ -945,6 +1046,9 @@ priv fn exec_dispatch(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult 
         .Begin => exec_session_begin(mut db)?,
         .Commit => exec_session_commit(mut db)?,
         .Rollback => exec_session_rollback(mut db)?,
+        .Savepoint { name } => exec_savepoint(mut db, name)?,
+        .Release { name } => exec_release_savepoint(mut db, name)?,
+        .RollbackTo { name } => exec_rollback_to_savepoint(mut db, name)?,
         other => {
             let active = match db.session {
                 .Some(_) => true,
@@ -966,6 +1070,8 @@ priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLock
     }
     if active { fail Error.Sql { msg: "cannot start a transaction within a transaction" } }
     db.session_batches = db.rowid_batches.clone()
+    db.savepoints = []
+    db.savepoint_implicit = false
     let wt = Engine.begin_write(mut db.engine, .Snapshot)?
     db.session = .Some(wt)
     db.session_cache = .None
@@ -982,6 +1088,8 @@ priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLoc
             let res: Result<CommitOutcome, Error> = try {
                 .Ok(Engine.commit(mut db.engine, move tx)?)
             } catch { err => .Err(err) }
+            db.savepoints = []
+            db.savepoint_implicit = false
             match res {
                 .Err(err) => { db.rowid_batches = db.session_batches.clone(); fail err.clone() },
                 .Ok(.Committed { .. }) => .Changed { affected: 0 },
@@ -1003,9 +1111,113 @@ priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmL
         .Some(tx) => {
             Engine.rollback(mut db.engine, move tx)
             db.rowid_batches = db.session_batches.clone()
+            db.savepoints = []
+            db.savepoint_implicit = false
             .Changed { affected: 0 }
         },
     }
+}
+
+priv fn clone_tx_snapshot(snap: WriteTxSnapshot) -> WriteTxSnapshot {
+    WriteTxSnapshot {
+        max_page: snap.max_page,
+        trim_pages: snap.trim_pages,
+        alloc_next: snap.alloc_next,
+        alloc_end: snap.alloc_end,
+        alloc_epoch: snap.alloc_epoch,
+        free_batch: snap.free_batch.clone(),
+        free_batch_pos: snap.free_batch_pos,
+        free_batch_succ: snap.free_batch_succ,
+        free_batch_active: snap.free_batch_active,
+        free_pending: snap.free_pending.clone(),
+        free_claimed: snap.free_claimed.clone(),
+        free_claim_gen: snap.free_claim_gen,
+        merged_pages: snap.merged_pages.clone(),
+    }
+}
+
+priv fn clone_savepoint(sp: SessionSavepoint) -> SessionSavepoint {
+    SessionSavepoint {
+        name: sp.name.clone(),
+        snap: clone_tx_snapshot(sp.snap),
+        dirty_keys: sp.dirty_keys.clone(),
+        dirty_vals: sp.dirty_vals.clone(),
+        reads: sp.reads.clone(),
+        batches: sp.batches.clone(),
+    }
+}
+
+priv fn exec_savepoint(mut db: Db, name: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let had = match db.session { .Some(_) => true, .None => false }
+    if !had {
+        let _ = exec_session_begin(mut db)?
+        db.savepoint_implicit = true
+    }
+    let sess: Option<WriteTx> = move db.session
+    db.session = .None
+    match sess {
+        .None => fail Error.Sql { msg: "no transaction is active" },
+        .Some(tx) => {
+            let (snap, dkeys, dvals, rkeys) = tx_snapshot_capture(tx)
+            db.savepoints.push(SessionSavepoint { name: name.clone(), snap, dirty_keys: dkeys, dirty_vals: dvals, reads: rkeys, batches: db.rowid_batches.clone() })
+            db.session = .Some(tx)
+            .Changed { affected: 0 }
+        },
+    }
+}
+
+priv fn savepoint_index(savepoints: Vec<SessionSavepoint>, name: str) -> Option<u64> {
+    let i = savepoints.len()
+    while i > 0 {
+        i -= 1
+        if savepoints[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn exec_rollback_to_savepoint(mut db: Db, name: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let idx_opt = savepoint_index(db.savepoints, name)
+    let idx = match idx_opt { .Some(i) => i, .None => fail Error.Sql { msg: "no such savepoint: $name" } }
+    let sess: Option<WriteTx> = move db.session
+    db.session = .None
+    match sess {
+        .None => fail Error.Sql { msg: "no transaction is active" },
+        .Some(tx) => {
+            let cur_claims = tx.free_claimed.clone()
+            let cur_gen = tx.free_claim_gen
+            Engine.return_free_claims(db.engine, cur_claims, cur_gen)
+            db.rowid_batches = db.savepoints[idx].batches.clone()
+            let sp = clone_savepoint(db.savepoints[idx])
+            tx_snapshot_restore(mut tx, sp)
+            let new_sp: Vec<SessionSavepoint> = []
+            let k: u64 = 0
+            while k <= idx {
+                new_sp.push(clone_savepoint(db.savepoints[k]))
+                k += 1
+            }
+            db.savepoints = new_sp
+            db.session = .Some(tx)
+            db.session_cache = .None
+            .Changed { affected: 0 }
+        },
+    }
+}
+
+priv fn exec_release_savepoint(mut db: Db, name: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let idx_opt = savepoint_index(db.savepoints, name)
+    let idx = match idx_opt { .Some(i) => i, .None => fail Error.Sql { msg: "no such savepoint: $name" } }
+    let new_sp: Vec<SessionSavepoint> = []
+    let k: u64 = 0
+    while k < idx {
+        new_sp.push(clone_savepoint(db.savepoints[k]))
+        k += 1
+    }
+    db.savepoints = new_sp
+    if db.savepoints.len() == 0 && db.savepoint_implicit {
+        db.savepoint_implicit = false
+        let _ = exec_session_commit(mut db)?
+    }
+    .Changed { affected: 0 }
 }
 
 priv fn exec_session_stmt(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -1809,15 +2021,19 @@ priv fn exec_stmt_with_catalog(mut e: Engine, mut tx: WriteTx, stmt: Stmt, catal
         .AlterRename { table, new_name } => exec_alter_rename(e, mut tx, table, new_name, catalog)?,
         .AlterRenameColumn { table, old_name, new_name } => exec_alter_rename_column(e, mut tx, table, old_name, new_name, catalog)?,
         .AlterAddColumn { table, col, kind, scale, precision } => exec_alter_add_column(e, mut tx, table, col, kind, scale, precision, catalog)?,
-        .Insert { table, cols, rows, on_conflict } => exec_insert(mut e, mut tx, table, cols, rows, on_conflict, mut catalog.clone(), params, mut batches, mut last_rowid)?,
-        .Update { table, sets, cond } => exec_update(e, mut tx, table, sets, cond, mut catalog.clone(), params, last_rowid)?,
-        .Delete { table, cond } => exec_delete(e, mut tx, table, cond, mut catalog.clone(), params, last_rowid)?,
+        .AlterDropColumn { table, col } => exec_alter_drop_column(e, mut tx, table, col, catalog)?,
+        .Insert { table, cols, rows, select, on_conflict, or_action, returning } => exec_insert(mut e, mut tx, table, cols, rows, select, on_conflict, or_action, returning, mut catalog.clone(), params, mut batches, mut last_rowid)?,
+        .Update { table, sets, cond, returning } => exec_update(e, mut tx, table, sets, cond, returning, mut catalog.clone(), params, last_rowid)?,
+        .Delete { table, cond, returning } => exec_delete(e, mut tx, table, cond, returning, mut catalog.clone(), params, last_rowid)?,
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => exec_select(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, params, last_rowid)?,
         .SetOp { op, all, left, right, order_by, limit, offset } => exec_setop(e, mut tx, catalog, op, all, left, right, order_by, limit, offset, params, last_rowid)?,
         .Vacuum => exec_vacuum(e, mut tx)?,
         .Begin => fail Error.Sql { msg: "BEGIN cannot run inside a statement transaction" },
         .Commit => fail Error.Sql { msg: "COMMIT cannot run inside a statement transaction" },
         .Rollback => fail Error.Sql { msg: "ROLLBACK cannot run inside a statement transaction" },
+        .Savepoint { .. } => fail Error.Sql { msg: "SAVEPOINT requires the SQL session transaction" },
+        .Release { .. } => fail Error.Sql { msg: "RELEASE requires the SQL session transaction" },
+        .RollbackTo { .. } => fail Error.Sql { msg: "ROLLBACK TO requires the SQL session transaction" },
     }
 }
 
@@ -2073,6 +2289,234 @@ priv fn check_parent_refs(e: view Engine, mut tx: WriteTx, catalog: Catalog, par
     }
 }
 
+/// Projects RETURNING rows for INSERT/UPDATE/DELETE against the table's
+/// declared columns (honours UUID/DECIMAL canonical projection and aliases).
+priv fn exec_returning(table_name: str, cols: Vec<Column>, move ret: SelectList, rows: Vec<Vec<Value>>, params: Vec<Value>) -> ExecResult needs { ShmLockSys } fails { Error } {
+    let scope = ColumnScope {
+        cols: cols.clone(),
+        joined: false,
+        sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
+        using_merges: [],
+        outer_cols_len: 0,
+        local_sources_n: 1,
+    }
+    let out_names: Vec<str> = []
+    let proj: Vec<ProjItem> = []
+    match move ret {
+        .All => {
+            let i: u64 = 0
+            while i < cols.len() {
+                out_names.push(cols[i].name.clone())
+                proj.push(ProjItem.Col { idx: i })
+                i += 1
+            }
+        },
+        .Items(items) => {
+            for item in move items {
+                match item {
+                    .Column { name, alias } => {
+                        let ci = scope_col_index(scope, name)?
+                        let oname: str = match alias { .Some(a) => a, .None => base_col_name(name) }
+                        out_names.push(oname)
+                        proj.push(ProjItem.Col { idx: ci })
+                    },
+                    .Aggregate { call: _, alias: _ } => {
+                        fail Error.Sql { msg: "aggregate functions are not allowed in RETURNING" }
+                    },
+                    .Expr { expr, alias } => {
+                        validate_scalar_scope(scope, expr)?
+                        if scalar_has_agg(expr) { fail Error.Sql { msg: "aggregate functions are not allowed in RETURNING" } }
+                        let oname: str = match alias { .Some(a) => a, .None => scalar_label(expr, params)? }
+                        out_names.push(oname)
+                        proj.push(ProjItem.Expr { expr })
+                    },
+                }
+            }
+        },
+    }
+    let out_rows: Vec<Vec<Value>> = []
+    for row in rows {
+        let out_row: Vec<Value> = []
+        let i: u64 = 0
+        while i < proj.len() {
+            match proj[i] {
+                .Col { idx } => {
+                    let v = row[idx].clone()
+                    if cols[idx].kind is .Uuid {
+                        out_row.push(uuid_project(move v))
+                    } else if cols[idx].kind is .Decimal {
+                        out_row.push(decimal_project(move v, .Decimal, cols[idx].scale))
+                    } else {
+                        out_row.push(v)
+                    }
+                },
+                .Expr { expr } => out_row.push(eval_scalar_plain(scope, expr, row, [], params)?),
+                _ => fail Error.Corrupt,
+            }
+            i += 1
+        }
+        out_rows.push(out_row)
+    }
+    .Rows { columns: out_names, rows: out_rows }
+}
+
+/// Collects child rows whose FK columns match the parent key tuple `vals`.
+priv fn find_fk_child_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, child_ti: u64, child_ord: Vec<u64>, vals: Vec<Value>) -> Vec<PreparedInsert> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let out: Vec<PreparedInsert> = []
+    let child = catalog.tables[child_ti]
+    let clen = child.cols.len()
+    let entries = btree_collect(e, mut tx, child.root)?
+    for ent in move entries {
+        let cell = std.bytes.Bytes.from_vec(move ent.value)
+        let crow = decode_row(cell)?
+        if crow.len() != clen { fail Error.Corrupt }
+        let matched = true
+        let k: u64 = 0
+        while k < child_ord.len() {
+            let cv = crow[child_ord[k]].clone()
+            if value_is_null(cv) || !same_col_value(cv, vals[k]) {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if matched { out.push(PreparedInsert { key: ent.key, row: crow }) }
+    }
+    out
+}
+
+/// Applies ON DELETE foreign-key actions for a parent row being deleted:
+/// RESTRICT fails on any referencing row; CASCADE recursively deletes child
+/// rows (honouring their own FK actions); SET NULL rewrites child FK columns
+/// to NULL with index maintenance and constraint checks. Returns whether any
+/// catalog root changed.
+priv fn apply_fk_on_delete(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, parent_name: str, parent_row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let changed = false
+    // Pass 1: RESTRICT preflight before any mutation.
+    let cti: u64 = 0
+    while cti < catalog.tables.len() {
+        let child = catalog.tables[cti]
+        let fi: u64 = 0
+        while fi < child.fks.len() {
+            let fk = child.fks[fi]
+            if fk.ref_table == parent_name && fk.on_delete is .Restrict {
+                let target = resolve_fk_target(catalog, fk)?
+                let vals: Vec<Value> = []
+                let has_null = false
+                let k: u64 = 0
+                while k < target.cols.len() {
+                    let pv = parent_row[target.cols[k]].clone()
+                    if value_is_null(pv) { has_null = true }
+                    vals.push(pv)
+                    k += 1
+                }
+                if !has_null {
+                    let child_ord = fk_child_ordinals(child.cols, fk)?
+                    if find_fk_child_rows(e, mut tx, catalog, cti, child_ord, vals)?.len() > 0 {
+                        fail Error.Sql { msg: "FOREIGN KEY constraint failed" }
+                    }
+                }
+            }
+            fi += 1
+        }
+        cti += 1
+    }
+    // Pass 2: CASCADE / SET NULL.
+    let cti2: u64 = 0
+    while cti2 < catalog.tables.len() {
+        let child_name = catalog.tables[cti2].name.clone()
+        let child_cols = catalog.tables[cti2].cols.clone()
+        let child_fks: Vec<ForeignKey> = []
+        let f0: u64 = 0
+        while f0 < catalog.tables[cti2].fks.len() {
+            let fk0 = catalog.tables[cti2].fks[f0]
+            child_fks.push(ForeignKey { cols: fk0.cols.clone(), ref_table: fk0.ref_table.clone(), ref_cols: fk0.ref_cols.clone(), on_delete: fk0.on_delete })
+            f0 += 1
+        }
+        let cs_setnull = ColumnScope {
+            cols: child_cols.clone(),
+            joined: false,
+            sources: [JoinSource { qualifier: child_name.clone(), start: 0, ncols: child_cols.len() }],
+            using_merges: [],
+            outer_cols_len: 0,
+            local_sources_n: 1,
+        }
+        let fi: u64 = 0
+        while fi < child_fks.len() {
+            let fk = child_fks[fi]
+            if fk.ref_table == parent_name && !(fk.on_delete is .Restrict) {
+                let target = resolve_fk_target(catalog, fk)?
+                let vals: Vec<Value> = []
+                let has_null = false
+                let k: u64 = 0
+                while k < target.cols.len() {
+                    let pv = parent_row[target.cols[k]].clone()
+                    if value_is_null(pv) { has_null = true }
+                    vals.push(pv)
+                    k += 1
+                }
+                if !has_null {
+                    let child_ord = fk_child_ordinals(child_cols, fk)?
+                    let matches = find_fk_child_rows(e, mut tx, catalog, cti2, child_ord, vals)?
+                    if fk.on_delete is .Cascade {
+                        let mi: u64 = 0
+                        while mi < matches.len() {
+                            let m = matches[mi]
+                            if apply_fk_on_delete(e, mut tx, mut catalog, child_name, m.row)? {
+                                changed = true
+                            }
+                            if remove_row_indexes(e, mut tx, mut catalog, child_name, child_cols, m.key, m.row)? {
+                                changed = true
+                            }
+                            let old_root = catalog.tables[cti2].root
+                            let del = btree_delete(e, mut tx, old_root, m.key)?
+                            if !del.removed { fail Error.Corrupt }
+                            if del.root != old_root {
+                                catalog.tables[cti2].root = del.root
+                                changed = true
+                            }
+                            mi += 1
+                        }
+                    } else if fk.on_delete is .SetNull {
+                        let mi2: u64 = 0
+                        while mi2 < matches.len() {
+                            let m = matches[mi2]
+                            let nr = m.row.clone()
+                            let kk: u64 = 0
+                            while kk < child_ord.len() {
+                                nr[child_ord[kk]] = Value.Null
+                                kk += 1
+                            }
+                            let one: Vec<PreparedInsert> = [PreparedInsert { key: m.key, row: nr.clone() }]
+                            check_not_null_rows(child_name, child_cols, one)?
+                            if catalog.tables[cti2].parsed_checks.len() > 0 {
+                                check_rows_checks(cs_setnull, catalog.tables[cti2].parsed_checks, one)?
+                            }
+                            if remove_row_indexes(e, mut tx, mut catalog, child_name, child_cols, m.key, m.row)? {
+                                changed = true
+                            }
+                            let cell = encode_row(nr)
+                            let old_root = catalog.tables[cti2].root
+                            let nr_root = btree_put(e, mut tx, old_root, m.key, cell.view_of())?
+                            if nr_root != old_root {
+                                catalog.tables[cti2].root = nr_root
+                                changed = true
+                            }
+                            if add_row_indexes(e, mut tx, mut catalog, child_name, child_cols, m.key, nr)? {
+                                changed = true
+                            }
+                            mi2 += 1
+                        }
+                    }
+                }
+            }
+            fi += 1
+        }
+        cti2 += 1
+    }
+    changed
+}
+
 priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, if_not_exists: bool, checks: Vec<str>, fks: Vec<ForeignKey>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let i: u64 = 0
     while i < catalog.tables.len() {
@@ -2109,7 +2553,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
     let all_fks: Vec<ForeignKey> = []
     let autoinc_flag = false
     for chk in checks { all_checks.push(chk.clone()) }
-    for fk in fks { all_fks.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() }) }
+    for fk in fks { all_fks.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone(), on_delete: fk.on_delete }) }
     for c in cols {
         if c.autoinc { autoinc_flag = true }
         let dv: Option<Value> = if c.default_dynamic != 0 {
@@ -2135,7 +2579,7 @@ priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSp
             let rcols: Vec<str> = []
             if c.ref_col.len() > 0 { rcols.push(c.ref_col.clone()) }
             let one: Vec<str> = [c.name.clone()]
-            all_fks.push(ForeignKey { cols: one, ref_table: c.ref_table.clone(), ref_cols: rcols })
+            all_fks.push(ForeignKey { cols: one, ref_table: c.ref_table.clone(), ref_cols: rcols, on_delete: c.ref_action })
         }
     }
     let check_scope = ColumnScope {
@@ -2875,6 +3319,133 @@ priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: 
     .Changed { affected: 0 }
 }
 
+priv fn exec_alter_drop_column(e: view Engine, mut tx: WriteTx, table: str, col: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let ti = table_index(catalog.tables, table)?
+    let old_cols_n = catalog.tables[ti].cols.len()
+    if old_cols_n <= 1 { fail Error.Sql { msg: "cannot drop the only column of table ${table}" } }
+    let ci_opt = column_index_opt(catalog.tables[ti].cols, col)
+    let drop_ci = match ci_opt { .Some(c) => c, .None => fail Error.Sql { msg: "no such column: $col" } }
+    if catalog.tables[ti].pk_col == drop_ci { fail Error.Sql { msg: "cannot drop PRIMARY KEY column: $col" } }
+    // Reject indexes, foreign keys and CHECK expressions that reference it.
+    let ii: u64 = 0
+    while ii < catalog.indexes.len() {
+        if catalog.indexes[ii].table == table {
+            let k: u64 = 0
+            while k < catalog.indexes[ii].cols.len() {
+                if catalog.indexes[ii].cols[k] == drop_ci { fail Error.Sql { msg: "cannot drop column $col referenced by index ${catalog.indexes[ii].name}" } }
+                k += 1
+            }
+        }
+        ii += 1
+    }
+    let fki: u64 = 0
+    while fki < catalog.tables[ti].fks.len() {
+        let fk = catalog.tables[ti].fks[fki]
+        let k: u64 = 0
+        while k < fk.cols.len() {
+            if fk.cols[k] == col { fail Error.Sql { msg: "cannot drop column $col referenced by FOREIGN KEY" } }
+            k += 1
+        }
+        if fk.ref_table == table {
+            let k2: u64 = 0
+            while k2 < fk.ref_cols.len() {
+                if fk.ref_cols[k2] == col { fail Error.Sql { msg: "cannot drop column $col referenced by FOREIGN KEY" } }
+                k2 += 1
+            }
+        }
+        fki += 1
+    }
+    let tti: u64 = 0
+    while tti < catalog.tables.len() {
+        let fk: u64 = 0
+        while fk < catalog.tables[tti].fks.len() {
+            let f = catalog.tables[tti].fks[fk]
+            if f.ref_table == table {
+                let k: u64 = 0
+                while k < f.ref_cols.len() {
+                    if f.ref_cols[k] == col { fail Error.Sql { msg: "cannot drop column $col referenced by FOREIGN KEY" } }
+                    k += 1
+                }
+            }
+            fk += 1
+        }
+        tti += 1
+    }
+    let new_cols: Vec<Column> = []
+    let ci: u64 = 0
+    while ci < old_cols_n {
+        if ci != drop_ci { new_cols.push(catalog.tables[ti].cols[ci].clone()) }
+        ci += 1
+    }
+    // Validate remaining CHECK expressions against the new column scope.
+    if catalog.tables[ti].checks.len() > 0 {
+        let chk_scope = ColumnScope {
+            cols: new_cols.clone(),
+            joined: false,
+            sources: [JoinSource { qualifier: table.clone(), start: 0, ncols: new_cols.len() }],
+            using_merges: [],
+            outer_cols_len: 0,
+            local_sources_n: 1,
+        }
+        let chh: u64 = 0
+        while chh < catalog.tables[ti].checks.len() {
+            let ex = parse_expr_sql(catalog.tables[ti].checks[chh].clone())?
+            let vr: Result<(), Error> = try {
+                validate_scalar_scope(chk_scope, ex)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            match vr {
+                .Ok(_) => {},
+                .Err(_) => fail Error.Sql { msg: "cannot drop column $col referenced by CHECK constraint" },
+            }
+            chh += 1
+        }
+    }
+    let root = catalog.tables[ti].root
+    let old_entries = btree_collect(e, mut tx, root)?
+    let rewritten: Vec<LeafEntry> = []
+    for ent in move old_entries {
+        let key = ent.key
+        let cell = std.bytes.Bytes.from_vec(move ent.value)
+        let row = decode_row(cell)?
+        if row.len() != old_cols_n { fail Error.Corrupt }
+        let nr: Vec<Value> = []
+        let r: u64 = 0
+        while r < row.len() {
+            if r != drop_ci { nr.push(row[r].clone()) }
+            r += 1
+        }
+        rewritten.push(LeafEntry { key, value: encode_row(nr).into_vec() })
+    }
+    let cur_root = root
+    let i: u64 = 0
+    while i < rewritten.len() {
+        let del = btree_delete(e, mut tx, cur_root, rewritten[i].key)?
+        if !del.removed { fail Error.Corrupt }
+        cur_root = del.root
+        i += 1
+    }
+    let i2: u64 = 0
+    while i2 < rewritten.len() {
+        cur_root = btree_insert(e, mut tx, cur_root, rewritten[i2].key, rewritten[i2].value.view_of())?
+        i2 += 1
+    }
+    let fresh = load_catalog(e, mut tx)?
+    let ti2 = table_index(fresh.tables, table)?
+    fresh.tables[ti2].root = cur_root
+    fresh.tables[ti2].cols = new_cols
+    if fresh.tables[ti2].pk_col != NO_PK && fresh.tables[ti2].pk_col > drop_ci {
+        fresh.tables[ti2].pk_col = fresh.tables[ti2].pk_col - 1
+    }
+    let meta = fresh.tables[ti2].meta
+    if meta != 0 {
+        let seq = meta_seq_of(e, mut tx, meta)
+        write_meta_root(e, mut tx, meta, cur_root, seq)?
+    }
+    write_catalog(mut tx, fresh)?
+    .Changed { affected: 0 }
+}
+
 priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     match btree_max_key(e, mut tx, root)? {
         .Some(k) => {
@@ -3165,7 +3736,7 @@ priv fn insert_upsert_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog,
         let fki: u64 = 0
         while fki < catalog.tables[ti].fks.len() {
             let fk = catalog.tables[ti].fks[fki]
-            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone(), on_delete: fk.on_delete })
             fki += 1
         }
         check_child_fks(e, mut tx, catalog, fks_copy, cols, check_rows)?
@@ -3213,7 +3784,7 @@ priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Ca
         let fki: u64 = 0
         while fki < catalog.tables[ti].fks.len() {
             let fk = catalog.tables[ti].fks[fki]
-            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone(), on_delete: fk.on_delete })
             fki += 1
         }
         check_child_fks(e, mut tx, catalog, fks_copy, cols, check_rows)?
@@ -3245,15 +3816,33 @@ priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Ca
     true
 }
 
-priv fn exec_insert(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, on_conflict: Option<OnConflict>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, select: Vec<Stmt>, on_conflict: Option<OnConflict>, or_action: InsertOr, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let input_rows: Vec<Vec<Option<Value>>> = if select.len() > 0 {
+        let res = run_subquery(e, mut tx, catalog, select[0].clone(), params, last_rowid)?
+        match res {
+            .Rows { columns: _, rows: srows } => {
+                let out: Vec<Vec<Option<Value>>> = []
+                for r in srows {
+                    let vals: Vec<Option<Value>> = []
+                    for v in r { vals.push(.Some(v.clone())) }
+                    out.push(vals)
+                }
+                out
+            },
+            .Changed { .. } => fail Error.Sql { msg: "INSERT SELECT must return rows" },
+        }
+    } else {
+        rows
+    }
     match on_conflict {
-        .Some(oc) => exec_insert_upsert(mut e, mut tx, mut catalog, table, colnames, rows, oc, params, mut batches, mut last_rowid)?,
-        .None => exec_insert_plain(mut e, mut tx, table, colnames, rows, mut catalog, params, mut batches, mut last_rowid)?,
+        .Some(oc) => exec_insert_upsert(mut e, mut tx, mut catalog, table, colnames, input_rows, oc, returning, params, mut batches, mut last_rowid)?,
+        .None => exec_insert_plain(mut e, mut tx, table, colnames, input_rows, or_action, returning, mut catalog, params, mut batches, mut last_rowid)?,
     }
 }
 
-priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict, returning: Option<SelectList>, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let last_inserted: i64 = last_rowid
+    let returned: Vec<Vec<Value>> = []
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
     let table_name = catalog.tables[ti].name.clone()
@@ -3370,6 +3959,7 @@ priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog,
                         key = btree_key_of_rowid(n)
                     }
                 }
+                if returning.is_some() { returned.push(row.clone()) }
                 let _ = insert_upsert_row(e, mut tx, mut catalog, ti, table_name, cols, key, row)?
                 last_inserted = btree_rowid_of_key(key)
                 affected += 1
@@ -3410,6 +4000,7 @@ priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog,
                                 nr[ci] = coerce_value(raw_val, cols[ci].kind, cols[ci].scale, cols[ci].precision, cols[ci].name.clone())?
                                 si += 1
                             }
+                            if returning.is_some() { returned.push(nr.clone()) }
                             let _ = apply_upsert_update_row(e, mut tx, mut catalog, ti, existing.key, existing.row, nr, cols, table_name)?
                             affected += 1
                             changed = true
@@ -3428,10 +4019,89 @@ priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog,
         write_catalog_roots(e, mut tx, catalog)?
     }
     last_rowid = last_inserted
-    .Changed { affected }
+    match returning.clone() {
+        .Some(ret) => exec_returning(table_name, cols, move ret, returned, params)?,
+        .None => .Changed { affected },
+    }
 }
 
-priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+/// Finds existing rows that conflict with `row` on any PRIMARY KEY or UNIQUE
+/// index (used by INSERT OR REPLACE). Returned keys are distinct.
+priv fn collect_replace_conflicts(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, key: u64, row: Vec<Value>) -> Vec<PreparedInsert> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let out: Vec<PreparedInsert> = []
+    let seen: Set<u64> = Set.new()
+    let root = catalog.tables[ti].root
+    match btree_get(e, mut tx, root, key)? {
+        .Some(val) => {
+            let cell = std.bytes.Bytes.from_vec(move val)
+            let old_row = decode_row(cell)?
+            out.push(PreparedInsert { key, row: old_row })
+            seen.insert(key)
+        },
+        .None => {},
+    }
+    let ii: u64 = 0
+    while ii < catalog.indexes.len() {
+        let idx = catalog.indexes[ii]
+        if idx.table == table_name && idx.unique {
+            let vals: Vec<Value> = []
+            let any_null = false
+            let k: u64 = 0
+            while k < idx.cols.len() {
+                let v = row[idx.cols[k]].clone()
+                if value_is_null(v) { any_null = true }
+                vals.push(v)
+                k += 1
+            }
+            if !any_null {
+                let rids = index_lookup_rowids(e, mut tx, idx.root, cols, idx.cols, vals)?
+                let ri: u64 = 0
+                while ri < rids.len() {
+                    let rid = rids[ri]
+                    if !seen.contains(rid) {
+                        match btree_get(e, mut tx, root, rid)? {
+                            .Some(val) => {
+                                let cell = std.bytes.Bytes.from_vec(move val)
+                                let old_row = decode_row(cell)?
+                                let same = true
+                                let kk: u64 = 0
+                                while kk < idx.cols.len() {
+                                    if !same_col_value(old_row[idx.cols[kk]], row[idx.cols[kk]]) { same = false }
+                                    kk += 1
+                                }
+                                if same {
+                                    out.push(PreparedInsert { key: rid, row: old_row })
+                                    seen.insert(rid)
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    ri += 1
+                }
+            }
+        }
+        ii += 1
+    }
+    out
+}
+
+priv fn remove_replace_conflict(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, conf: PreparedInsert) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let changed = false
+    if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, conf.key, conf.row)? {
+        changed = true
+    }
+    let old_root = catalog.tables[ti].root
+    let del = btree_delete(e, mut tx, old_root, conf.key)?
+    if del.root != old_root {
+        catalog.tables[ti].root = del.root
+        changed = true
+    }
+    changed
+}
+
+priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, or_action: InsertOr, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let returned: Vec<Vec<Value>> = []
     let ti = table_index(catalog.tables, table)?
     let root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
@@ -3536,53 +4206,124 @@ priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: 
                 key = btree_key_of_rowid(n)
             }
         }
-        if seen.contains(key) { fail Error.Sql { msg: "duplicate INTEGER PRIMARY KEY or rowid" } }
+        if seen.contains(key) {
+            if or_action is .Ignore { continue }
+            if !(or_action is .Replace) { fail Error.Sql { msg: "duplicate INTEGER PRIMARY KEY or rowid" } }
+        }
         seen.insert(key)
         match btree_get(e, mut tx, root, key)? {
-            .Some(_) => fail Error.Sql { msg: "duplicate INTEGER PRIMARY KEY or rowid" },
+            .Some(_) => {
+                if or_action is .Ignore { continue }
+                if !(or_action is .Replace) { fail Error.Sql { msg: "duplicate INTEGER PRIMARY KEY or rowid" } }
+            },
             .None => {},
         }
         prepared.push(PreparedInsert { key, row })
     }
-    check_not_null_rows(table_name, cols, prepared)?
-    if catalog.tables[ti].parsed_checks.len() > 0 {
-        let check_scope = ColumnScope {
-            cols: cols.clone(),
-            joined: false,
-            sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
-            using_merges: [],
-            outer_cols_len: 0,
-            local_sources_n: 1,
-        }
-        validate_table_checks(check_scope, catalog.tables[ti].parsed_checks)?
-        check_rows_checks(check_scope, catalog.tables[ti].parsed_checks, prepared)?
+    let check_scope = ColumnScope {
+        cols: cols.clone(),
+        joined: false,
+        sources: [JoinSource { qualifier: table_name.clone(), start: 0, ncols: cols.len() }],
+        using_merges: [],
+        outer_cols_len: 0,
+        local_sources_n: 1,
     }
+    let fks_copy: Vec<ForeignKey> = []
     if catalog.tables[ti].fks.len() > 0 {
-        let fks_copy: Vec<ForeignKey> = []
         let fki: u64 = 0
         while fki < catalog.tables[ti].fks.len() {
             let fk = catalog.tables[ti].fks[fki]
-            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone(), on_delete: fk.on_delete })
             fki += 1
         }
-        check_child_fks(e, mut tx, catalog, fks_copy, cols, prepared)?
     }
-    let no_old: Set<u64> = Set.new()
-    check_unique_rows(e, mut tx, catalog, root, table_name, cols, prepared, no_old)?
-    let affected = prepared.len()
-    let last_inserted: i64 = if prepared.len() > 0 { btree_rowid_of_key(prepared[prepared.len() - 1].key) } else { last_rowid }
-    let roots_changed = false
-    let cur_root = root
-    for p in move prepared {
-        let cell = encode_row(p.row)
-        let nr = btree_insert(e, mut tx, cur_root, p.key, cell.view_of())?
-        if nr != cur_root {
-            cur_root = nr
-            catalog.tables[ti].root = nr
-            roots_changed = true
+    if !(or_action is .Ignore) {
+        check_not_null_rows(table_name, cols, prepared)?
+        if catalog.tables[ti].parsed_checks.len() > 0 {
+            validate_table_checks(check_scope, catalog.tables[ti].parsed_checks)?
+            check_rows_checks(check_scope, catalog.tables[ti].parsed_checks, prepared)?
         }
-        if add_row_indexes(e, mut tx, mut catalog, table_name, cols, p.key, p.row)? {
-            roots_changed = true
+        if fks_copy.len() > 0 {
+            check_child_fks(e, mut tx, catalog, fks_copy, cols, prepared)?
+        }
+        if !(or_action is .Replace) {
+            let no_old: Set<u64> = Set.new()
+            check_unique_rows(e, mut tx, catalog, root, table_name, cols, prepared, no_old)?
+        }
+    }
+    let affected: u64 = if or_action is .Ignore { 0 } else { prepared.len() }
+    let last_inserted: i64 = if or_action is .Ignore { last_rowid } else if prepared.len() > 0 { btree_rowid_of_key(prepared[prepared.len() - 1].key) } else { last_rowid }
+    let roots_changed = false
+    if or_action is .Replace {
+        for p in move prepared {
+            let conflicts = collect_replace_conflicts(e, mut tx, catalog, ti, table_name, cols, p.key, p.row)?
+            let ci: u64 = 0
+            while ci < conflicts.len() {
+                if remove_replace_conflict(e, mut tx, mut catalog, ti, table_name, cols, conflicts[ci])? {
+                    roots_changed = true
+                }
+                ci += 1
+            }
+            if returning.is_some() { returned.push(p.row.clone()) }
+            let cell = encode_row(p.row)
+            let old_root = catalog.tables[ti].root
+            let nr = btree_insert(e, mut tx, old_root, p.key, cell.view_of())?
+            if nr != old_root {
+                catalog.tables[ti].root = nr
+                roots_changed = true
+            }
+            if add_row_indexes(e, mut tx, mut catalog, table_name, cols, p.key, p.row)? {
+                roots_changed = true
+            }
+        }
+    } else if or_action is .Ignore {
+        for p in move prepared {
+            let one: Vec<PreparedInsert> = [PreparedInsert { key: p.key, row: p.row.clone() }]
+            let valid: Result<(), Error> = try {
+                check_not_null_rows(table_name, cols, one)?
+                if catalog.tables[ti].parsed_checks.len() > 0 {
+                    check_rows_checks(check_scope, catalog.tables[ti].parsed_checks, one)?
+                }
+                if fks_copy.len() > 0 {
+                    check_child_fks(e, mut tx, catalog, fks_copy, cols, one)?
+                }
+                let no_old_i: Set<u64> = Set.new()
+                check_unique_rows(e, mut tx, catalog, catalog.tables[ti].root, table_name, cols, one, no_old_i)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            match valid {
+                .Err(Error.Sql { .. }) => {},
+                .Err(err) => fail err,
+                .Ok(_) => {
+                    if returning.is_some() { returned.push(p.row.clone()) }
+                    let cell = encode_row(p.row)
+                    let old_root = catalog.tables[ti].root
+                    let nr = btree_insert(e, mut tx, old_root, p.key, cell.view_of())?
+                    if nr != old_root {
+                        catalog.tables[ti].root = nr
+                        roots_changed = true
+                    }
+                    if add_row_indexes(e, mut tx, mut catalog, table_name, cols, p.key, p.row)? {
+                        roots_changed = true
+                    }
+                    affected += 1
+                    last_inserted = btree_rowid_of_key(p.key)
+                },
+            }
+        }
+    } else {
+        for p in move prepared {
+            if returning.is_some() { returned.push(p.row.clone()) }
+            let cell = encode_row(p.row)
+            let old_root = catalog.tables[ti].root
+            let nr = btree_insert(e, mut tx, old_root, p.key, cell.view_of())?
+            if nr != old_root {
+                catalog.tables[ti].root = nr
+                roots_changed = true
+            }
+            if add_row_indexes(e, mut tx, mut catalog, table_name, cols, p.key, p.row)? {
+                roots_changed = true
+            }
         }
     }
     let auto_changed = false
@@ -3594,7 +4335,10 @@ priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: 
         write_catalog_roots(e, mut tx, catalog)?
     }
     last_rowid = last_inserted
-    .Changed { affected }
+    match returning.clone() {
+        .Some(ret) => exec_returning(table_name, cols, move ret, returned, params)?,
+        .None => .Changed { affected },
+    }
 }
 
 priv fn cmp_int(a: i64, op: CmpOp, b: i64) -> bool {
@@ -4014,7 +4758,7 @@ priv fn resolve_where_cols(cols: Vec<Column>, cond: Where) -> Vec<ResolvedCols> 
             .Pred { col, op: _, value: _ } => col_map.push(resolve_col_ref(cols, col, 0)?),
             .ColCmp { left, op: _, right } => col_map.push(resolve_col_ref(cols, left, column_index(cols, right)?)?),
             .AggCmp { call, op: _, value: _ } => {
-                if call.star {
+                if call.star || call.expr.is_some() {
                     col_map.push(ResolvedCols { left: 0, right: 0 })
                 } else {
                     col_map.push(resolve_col_ref(cols, call.col, 0)?)
@@ -4312,10 +5056,28 @@ priv fn agg_call_label(call: AggCall) -> str {
         s.push("*")
     } else {
         if call.distinct { s.push("DISTINCT ") }
-        s.push(call.col)
+        match call.expr.clone() {
+            .Some(e) => match agg_expr_label(e) { .Some(l) => s.push(l), .None => s.push(call.col) },
+            .None => s.push(call.col),
+        }
     }
     s.push(")")
     s
+}
+
+priv fn agg_expr_label(expr: ScalarExpr) -> Option<str> {
+    try {
+        .Some(scalar_label(expr, [])?)
+    } catch {
+        Error.Sql { .. } => .None,
+        Error.Corrupt => .None,
+        Error.Io => .None,
+        Error.NotFound => .None,
+        Error.StaleSnapshot => .None,
+        Error.BadPageSize => .None,
+        Error.Conflict => .None,
+        Error.Busy => .None,
+    }
 }
 
 priv fn agg_calls_equal(a: AggCall, b: AggCall) -> bool {
@@ -4323,7 +5085,16 @@ priv fn agg_calls_equal(a: AggCall, b: AggCall) -> bool {
     if !(a.star == b.star) { return false }
     if !(a.distinct == b.distinct) { return false }
     if a.star { return true }
-    a.col == b.col
+    match (a.expr, b.expr) {
+        (.Some(ea), .Some(eb)) => {
+            match (agg_expr_label(ea), agg_expr_label(eb)) {
+                (.Some(la), .Some(lb)) => la == lb,
+                _ => false,
+            }
+        },
+        (.None, .None) => a.col == b.col,
+        _ => false,
+    }
 }
 
 priv fn eval_aggregate(matched: Vec<Vec<Value>>, group: Vec<u64>, func: AggFunc, star: bool, distinct: bool, ci: u64) -> Value fails { Error } {
@@ -4416,6 +5187,103 @@ priv fn eval_aggregate(matched: Vec<Vec<Value>>, group: Vec<u64>, func: AggFunc,
     }
 }
 
+/// Aggregate evaluation over an optional scalar expression (SUM(expr),
+/// COUNT(CASE ...), MIN/MAX/AVG(expr)); falls back to direct column lookup.
+priv fn eval_aggregate_call(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64>, call: AggCall, ci: u64, params: Vec<Value>) -> Value needs { ShmLockSys } fails { Error } {
+    if call.star {
+        if call.func is .Count {
+            return Value.Int(group.len().to_i64())
+        }
+        fail Error.Sql { msg: "invalid aggregate *" }
+    }
+    let vals: Vec<Value> = []
+    let expr_opt: Option<ScalarExpr> = call.expr.clone()
+    let i: u64 = 0
+    while i < group.len() {
+        let row = matched[group[i]].clone()
+        let v = match expr_opt {
+            .Some(e) => eval_scalar_plain(scope, e, row, [], params)?,
+            .None => row[ci].clone(),
+        }
+        if !value_is_null(v) { vals.push(v) }
+        i += 1
+    }
+    let vals2: Vec<Value> = if call.distinct { dedupe_values(move vals) } else { vals }
+    match call.func {
+        .Count => Value.Int(vals2.len().to_i64()),
+        .Sum => {
+            if vals2.len() == 0 { return Value.Null }
+            let total_i: i64 = 0
+            let total_f: f64 = 0.0
+            let has_real = false
+            let j: u64 = 0
+            while j < vals2.len() {
+                match vals2[j] {
+                    .Int(n) => {
+                        total_i = total_i.wrapping_add(n)
+                        total_f = total_f + n.to_f64()
+                    },
+                    .Real(x) => {
+                        has_real = true
+                        total_f = total_f + x
+                    },
+                    _ => fail Error.Sql { msg: "SUM requires numeric values" },
+                }
+                j += 1
+            }
+            if has_real { Value.Real(total_f) } else { Value.Int(total_i) }
+        },
+        .Avg => {
+            if vals2.len() == 0 { return Value.Null }
+            let total_i: i64 = 0
+            let total_f: f64 = 0.0
+            let has_real = false
+            let j: u64 = 0
+            while j < vals2.len() {
+                match vals2[j] {
+                    .Int(n) => {
+                        total_i = total_i.wrapping_add(n)
+                        total_f = total_f + n.to_f64()
+                    },
+                    .Real(x) => {
+                        has_real = true
+                        total_f = total_f + x
+                    },
+                    _ => fail Error.Sql { msg: "AVG requires numeric values" },
+                }
+                j += 1
+            }
+            if has_real { Value.Real(total_f / vals2.len().to_f64()) } else { Value.Int(total_i / vals2.len().to_i64()) }
+        },
+        .Min => {
+            if vals2.len() == 0 { return Value.Null }
+            let best = vals2[0].clone()
+            let j: u64 = 1
+            while j < vals2.len() {
+                match cmp_value_sql(vals2[j], best) {
+                    .Less => { best = vals2[j].clone() },
+                    _ => {},
+                }
+                j += 1
+            }
+            best
+        },
+        .Max => {
+            if vals2.len() == 0 { return Value.Null }
+            let best = vals2[0].clone()
+            let j: u64 = 1
+            while j < vals2.len() {
+                match cmp_value_sql(vals2[j], best) {
+                    .Greater => { best = vals2[j].clone() },
+                    _ => {},
+                }
+                j += 1
+            }
+            best
+        },
+    }
+}
+
 priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64>, cond: Where, col_map: Vec<ResolvedCols>, subs: Vec<SubEval>, id: u64, params: Vec<Value>) -> Tri needs { ShmLockSys } fails { Error } {
     match cond.nodes[id] {
         .And { left, right } => tri_and(eval_having(scope, matched, group, cond, col_map, subs, left, params)?, eval_having(scope, matched, group, cond, col_map, subs, right, params)?),
@@ -4424,7 +5292,7 @@ priv fn eval_having(scope: ColumnScope, matched: Vec<Vec<Value>>, group: Vec<u64
         .AggCmp { call, op, value } => {
             let ci: u64 = 0
             if !call.star { ci = col_map[id].left }
-            let v = eval_aggregate(matched, group, call.func, call.star, call.distinct, ci)?
+            let v = eval_aggregate_call(scope, matched, group, call, ci, params)?
             let lit = normalize_literal(resolve_value(value, params)?, col_map[id].kind, col_map[id].scale, col_map[id].precision)?
             pred_tri(v, op, lit)
         },
@@ -4593,7 +5461,8 @@ priv fn where_covered_by_ipk_range(cond: Where, preds: Vec<Pred>, pred_idx: Vec<
     true
 }
 
-priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let returned: Vec<Vec<Value>> = []
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let pk_col = catalog.tables[ti].pk_col
@@ -4644,7 +5513,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         }
         pfi += 1
     }
-    if all_const && where_covered_by_ipk_range(cond, preds, pred_idx, pk_col) && pk_col != NO_PK && set_idx.len() > 0 {
+    if returning.is_none() && all_const && where_covered_by_ipk_range(cond, preds, pred_idx, pk_col) && pk_col != NO_PK && set_idx.len() > 0 {
         let rk = key_range(pk_col, preds, pred_idx)
         if rk.narrowed && !rk.empty {
             let eligible = true
@@ -4728,6 +5597,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
             }
         }
         if new_key != old_rows[i].key { keys_changed = true }
+        if returning.is_some() { returned.push(nr.clone()) }
         new_rows.push(PreparedInsert { key: new_key, row: nr })
         i += 1
     }
@@ -4740,7 +5610,7 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         let fki: u64 = 0
         while fki < catalog.tables[ti].fks.len() {
             let fk = catalog.tables[ti].fks[fki]
-            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone(), on_delete: fk.on_delete })
             fki += 1
         }
         check_child_fks(e, mut tx, catalog, fks_copy, cols, new_rows)?
@@ -4867,7 +5737,10 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     if roots_changed {
         write_catalog_roots(e, mut tx, catalog)?
     }
-    .Changed { affected }
+    match returning.clone() {
+        .Some(ret) => exec_returning(table_name, cols, move ret, returned, params)?,
+        .None => .Changed { affected },
+    }
 }
 
 /// Inclusive key range derived from predicates on an integer column: either
@@ -5082,7 +5955,8 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
     btree_collect(e, mut tx, table_root)?
 }
 
-priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let returned: Vec<Vec<Value>> = []
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
     let cols: Vec<Column> = catalog.tables[ti].cols.clone()
@@ -5126,7 +6000,10 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
         eval_row.push(Value.Int(btree_rowid_of_key(key)))
         let row_subs = prepare_subs(e, mut tx, catalog, cond, scope, eval_row, params)?
         if row_matches_where(scope, eval_row, cond, col_map, row_subs, params)? {
-            check_parent_refs(e, mut tx, catalog, table_name, row, [], false)?
+            if returning.is_some() { returned.push(row.clone()) }
+            if apply_fk_on_delete(e, mut tx, mut catalog, table_name, row)? {
+                roots_changed = true
+            }
             if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, key, row)? {
                 roots_changed = true
             }
@@ -5143,7 +6020,10 @@ priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, mu
     if roots_changed {
         write_catalog_roots(e, mut tx, catalog)?
     }
-    .Changed { affected }
+    match returning.clone() {
+        .Some(ret) => exec_returning(table_name, cols, move ret, returned, params)?,
+        .None => .Changed { affected },
+    }
 }
 
 priv struct IndexVacEntry {
@@ -5286,7 +6166,7 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
         let fki: u64 = 0
         while fki < info.fks.len() {
             let fk = info.fks[fki]
-            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone() })
+            fks_copy.push(ForeignKey { cols: fk.cols.clone(), ref_table: fk.ref_table.clone(), ref_cols: fk.ref_cols.clone(), on_delete: fk.on_delete })
             fki += 1
         }
         new_tables.push(TableInfo {
@@ -6073,7 +6953,11 @@ priv fn validate_scalar_scope(scope: ColumnScope, expr: ScalarExpr) -> () fails 
         match expr.nodes[i] {
             .Column { name } => { let _ = scope_col_index(scope, name)? },
             .Agg { call } => {
-                if !call.star {
+                match call.expr {
+                    .Some(e) => validate_scalar_scope(scope, e)?,
+                    .None => {},
+                }
+                if !call.star && call.expr.is_none() {
                     let ci = scope_col_index(scope, call.col)?
                     match call.func {
                         .Sum => {
@@ -6289,8 +7173,8 @@ priv fn eval_scalar_ctx(scope: ColumnScope, expr: ScalarExpr, row: Vec<Value>, m
         .Agg { call } => {
             if !allow_agg { fail Error.Sql { msg: "aggregate functions are not allowed here" } }
             let ci: u64 = 0
-            if !call.star { ci = scope_col_index(scope, call.col)? }
-            eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?
+            if !call.star && call.expr.is_none() { ci = scope_col_index(scope, call.col)? }
+            eval_aggregate_call(scope, matched, grp, call, ci, params)?
         },
         .Neg { child } => {
             let v = eval_scalar_ctx(scope, expr, row, matched, grp, allow_agg, subs, child, params)?
@@ -6805,7 +7689,7 @@ priv fn resolve_where_cols_scope(scope: ColumnScope, cond: Where) -> Vec<Resolve
             .Pred { col, op: _, value: _ } => col_map.push(resolve_scope_col_ref(scope, col, 0)?),
             .ColCmp { left, op: _, right } => col_map.push(resolve_scope_col_ref(scope, left, scope_col_index(scope, right)?)?),
             .AggCmp { call, op: _, value: _ } => {
-                if call.star {
+                if call.star || call.expr.is_some() {
                     col_map.push(ResolvedCols { left: 0, right: 0 })
                 } else {
                     col_map.push(resolve_scope_col_ref(scope, call.col, 0)?)
@@ -6865,6 +7749,10 @@ priv fn scalar_simple_column(expr: ScalarExpr) -> Option<str> {
 
 priv fn validate_agg_call_scope(scope: ColumnScope, call: AggCall) -> () fails { Error } {
     if call.star { return }
+    match call.expr.clone() {
+        .Some(e) => { validate_scalar_scope(scope, e)?; return },
+        .None => {},
+    }
     let ci = scope_col_index(scope, call.col)?
     match call.func {
         .Sum => {
@@ -7026,8 +7914,8 @@ priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: V
                 pi += 1
             }
             let ci: u64 = 0
-            if !call.star { ci = scope_col_index(scope, call.col)? }
-            eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?
+            if !call.star && call.expr.is_none() { ci = scope_col_index(scope, call.col)? }
+            eval_aggregate_call(scope, matched, grp, call, ci, params)?
         },
         .Expr { expr } => {
             if grp.len() == 0 && scalar_has_column(expr) { return Value.Null }
@@ -7644,6 +8532,10 @@ priv fn explain_stmt_details(catalog: Catalog, stmt: Stmt, params: Vec<Value>) -
         .Vacuum => ["VACUUM"],
         .Begin => ["BEGIN"],
         .Commit => ["COMMIT"],
+        .AlterDropColumn { .. } => ["ALTER TABLE DROP COLUMN"],
+        .Savepoint { .. } => ["SAVEPOINT"],
+        .Release { .. } => ["RELEASE"],
+        .RollbackTo { .. } => ["ROLLBACK TO"],
         .Rollback => ["ROLLBACK"],
     }
 }
@@ -7982,20 +8874,25 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
             .Aggregate { call, alias } => {
                 let ci: u64 = 0
                 if !call.star {
-                    let c = scope_col_index(scope, call.col)?
-                    ci = c
-                    match call.func {
-                        .Sum => {
-                            if !col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real) {
-                                fail Error.Sql { msg: "SUM requires a numeric column" }
+                    match call.expr.clone() {
+                        .Some(ae) => validate_scalar_scope(scope, ae)?,
+                        .None => {
+                            let c = scope_col_index(scope, call.col)?
+                            ci = c
+                            match call.func {
+                                .Sum => {
+                                    if !col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real) {
+                                        fail Error.Sql { msg: "SUM requires a numeric column" }
+                                    }
+                                },
+                                .Avg => {
+                                    if all_cols[c].kind is .Decimal || (!col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real)) {
+                                        fail Error.Sql { msg: "AVG requires a non-DECIMAL numeric column" }
+                                    }
+                                },
+                                _ => {},
                             }
                         },
-                        .Avg => {
-                            if all_cols[c].kind is .Decimal || (!col_kind_is_int(all_cols[c].kind) && !(all_cols[c].kind is .Real)) {
-                                fail Error.Sql { msg: "AVG requires a non-DECIMAL numeric column" }
-                            }
-                        },
-                        _ => {},
                     }
                 }
                 let oname: str = match alias {
@@ -8565,8 +9462,8 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
                             }
                         },
                         .Agg { call, ci } => {
-                            let v = eval_aggregate(matched, grp, call.func, call.star, call.distinct, ci)?
-                            if !call.star && scope.cols[ci].kind is .Decimal && !(call.func is .Avg) {
+                            let v = eval_aggregate_call(scope, matched, grp, call, ci, params)?
+                            if !call.star && call.expr.is_none() && scope.cols[ci].kind is .Decimal && !(call.func is .Avg) {
                                 out_row.push(decimal_project(move v, .Decimal, scope.cols[ci].scale))
                             } else {
                                 out_row.push(v)

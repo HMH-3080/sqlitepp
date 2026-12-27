@@ -1628,3 +1628,14 @@ examples, `examples/soak_test.py` on tmpfs and on NVMe, and the benchmark
 matrix as median of 5 runs on tmpfs and 3 on NVMe. A metric counts as a
 regression only when it moves by more than max(5%, baseline spread) on tmpfs
 or 15% on NVMe.
+
+### Pass 4 phase F (2026-12-27): SQL completion (feature step)
+
+No engine hot-path change was targeted in F; the work adds SQL features
+(RETURNING, INSERT OR IGNORE/REPLACE/SELECT, FK ON DELETE actions, aggregate
+expressions, SAVEPOINT, DROP COLUMN) with correctness gates only. Verification
+L0–L4 green: 146 Blood tests (+2 F suites), lint 0, header identical, drivers
+23 Python + 10 Node + 11 Go, differential **85 statements x 4 seeds** matching
+SQLite3 (added aggregate-expression, OR IGNORE/REPLACE, INSERT SELECT
+RETURNING, UPDATE RETURNING and DROP COLUMN cases), soak tmpfs balance,
+`perf_gate` PASS.

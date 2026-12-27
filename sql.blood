@@ -24,6 +24,7 @@ pub struct ColSpec {
     pub unique: bool
     pub default_value: Option<Value> = .None
     pub default_dynamic: u8 = 0
+    pub ref_action: FkAction = .Restrict
     pub autoinc: bool = false
     pub checks: Vec<str> = []
     pub ref_table: str = ""
@@ -49,6 +50,7 @@ pub struct AggCall {
     pub func: AggFunc
     pub star: bool
     pub col: str
+    pub expr: Option<ScalarExpr> = .None
     pub distinct: bool
 }
 
@@ -188,6 +190,13 @@ pub struct JoinClause {
     pub using_cols: Vec<str>
 }
 
+@derive(Copy, Eq)
+pub enum InsertOr {
+    Abort
+    Ignore
+    Replace
+}
+
 pub enum Stmt {
     Create { table: str, cols: Vec<ColSpec>, if_not_exists: bool, checks: Vec<str>, fks: Vec<ForeignKey> }
     CreateIndex { name: str, table: str, cols: Vec<str>, unique: bool, if_not_exists: bool }
@@ -198,11 +207,15 @@ pub enum Stmt {
     AlterRename { table: str, new_name: str }
     AlterRenameColumn { table: str, old_name: str, new_name: str }
     AlterAddColumn { table: str, col: str, kind: ColKind, scale: u8, precision: u8 }
-    Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, on_conflict: Option<OnConflict> }
-    Update { table: str, sets: Vec<Assignment>, cond: Where }
-    Delete { table: str, cond: Where }
+    AlterDropColumn { table: str, col: str }
+    Insert { table: str, cols: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, select: Vec<Stmt>, on_conflict: Option<OnConflict>, or_action: InsertOr, returning: Option<SelectList> }
+    Update { table: str, sets: Vec<Assignment>, cond: Where, returning: Option<SelectList> }
+    Delete { table: str, cond: Where, returning: Option<SelectList> }
     Select { table: TableRef, joins: Vec<JoinClause>, cols: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value> }
     SetOp { op: SetOp, all: bool, left: Vec<Stmt>, right: Vec<Stmt>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value> }
+    Savepoint { name: str }
+    Release { name: str }
+    RollbackTo { name: str }
     Vacuum
     Begin
     Commit
@@ -1070,6 +1083,30 @@ priv fn bind_table_ref(move table: TableRef, params: Vec<Value>) -> TableRef fai
     TableRef { name, alias, subs: new_subs }
 }
 
+priv fn bind_returning(move ret: Option<SelectList>, params: Vec<Value>) -> Option<SelectList> fails { Error } {
+    match move ret {
+        .None => .None,
+        .Some(.All) => .Some(SelectList.All),
+        .Some(.Items(items)) => {
+            let out: Vec<SelectItem> = []
+            for it in move items {
+                match it {
+                    .Column { name, alias } => out.push(SelectItem.Column { name, alias }),
+                    .Aggregate { call, alias } => {
+                        let new_expr: Option<ScalarExpr> = match call.expr.clone() {
+                            .Some(e) => .Some(bind_scalar(e, params)?),
+                            .None => .None,
+                        }
+                        out.push(SelectItem.Aggregate { call: AggCall { func: call.func, star: call.star, col: call.col.clone(), expr: new_expr, distinct: call.distinct }, alias })
+                    },
+                    .Expr { expr, alias } => out.push(SelectItem.Expr { expr: bind_scalar(expr, params)?, alias }),
+                }
+            }
+            .Some(SelectList.Items(out))
+        },
+    }
+}
+
 priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
     match stmt {
         .Create { table, cols, if_not_exists, checks, fks } => Stmt.Create { table, cols, if_not_exists, checks, fks },
@@ -1081,7 +1118,8 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
         .AlterRename { table, new_name } => Stmt.AlterRename { table, new_name },
         .AlterRenameColumn { table, old_name, new_name } => Stmt.AlterRenameColumn { table, old_name, new_name },
         .AlterAddColumn { table, col, kind, scale, precision } => Stmt.AlterAddColumn { table, col, kind, scale, precision },
-        .Insert { table, cols, rows, on_conflict } => {
+        .AlterDropColumn { table, col } => Stmt.AlterDropColumn { table, col },
+        .Insert { table, cols, rows, select, on_conflict, or_action, returning } => {
             let new_rows: Vec<Vec<Option<Value>>> = []
             for row in rows {
                 let nr: Vec<Option<Value>> = []
@@ -1093,6 +1131,8 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
                 }
                 new_rows.push(nr)
             }
+            let new_sel: Vec<Stmt> = []
+            for s in select { new_sel.push(bind_stmt(s.clone(), params)?) }
             let new_oc: Option<OnConflict> = match on_conflict {
                 .Some(oc) => {
                     let target: Vec<str> = []
@@ -1115,16 +1155,21 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
                 },
                 .None => .None,
             }
-            Stmt.Insert { table, cols, rows: new_rows, on_conflict: new_oc }
+            let new_ret = bind_returning(move returning, params)?
+            Stmt.Insert { table, cols, rows: new_rows, select: new_sel, on_conflict: new_oc, or_action, returning: new_ret }
         },
-        .Update { table, sets, cond } => {
+        .Update { table, sets, cond, returning } => {
             let new_sets: Vec<Assignment> = []
             for a in sets {
                 new_sets.push(Assignment { col: a.col.clone(), expr: bind_scalar(a.expr, params)? })
             }
-            Stmt.Update { table, sets: new_sets, cond: bind_where(cond, params)? }
+            let new_ret = bind_returning(move returning, params)?
+            Stmt.Update { table, sets: new_sets, cond: bind_where(cond, params)?, returning: new_ret }
         },
-        .Delete { table, cond } => Stmt.Delete { table, cond: bind_where(cond, params)? },
+        .Delete { table, cond, returning } => {
+            let new_ret = bind_returning(move returning, params)?
+            Stmt.Delete { table, cond: bind_where(cond, params)?, returning: new_ret }
+        },
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } => {
             let new_table = bind_table_ref(table, params)?
             let new_joins: Vec<JoinClause> = []
@@ -1139,6 +1184,13 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
                     for it in move items {
                         match it {
                             .Expr { expr, alias } => out_items.push(SelectItem.Expr { expr: bind_scalar(expr, params)?, alias }),
+                            .Aggregate { call, alias } => {
+                                let new_expr: Option<ScalarExpr> = match call.expr.clone() {
+                                    .Some(e) => .Some(bind_scalar(e, params)?),
+                                    .None => .None,
+                                }
+                                out_items.push(SelectItem.Aggregate { call: AggCall { func: call.func, star: call.star, col: call.col.clone(), expr: new_expr, distinct: call.distinct }, alias })
+                            },
                             other => out_items.push(other),
                         }
                     }
@@ -1185,6 +1237,9 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
             Stmt.SetOp { op, all, left: new_left, right: new_right, order_by: new_order, limit: new_limit, offset: new_offset }
         },
         .Vacuum => Stmt.Vacuum,
+        .Savepoint { name } => Stmt.Savepoint { name },
+        .Release { name } => Stmt.Release { name },
+        .RollbackTo { name } => Stmt.RollbackTo { name },
         .Begin => Stmt.Begin,
         .Commit => Stmt.Commit,
         .Rollback => Stmt.Rollback,
@@ -1328,14 +1383,19 @@ priv fn subst_stmt(move stmt: Stmt, ctes: Vec<CteDef>) -> Stmt fails { Error } {
                 order_by: new_order, limit, offset,
             }
         },
-        .Update { table, sets, cond } => {
+        .Update { table, sets, cond, returning } => {
             let new_sets: Vec<Assignment> = []
             for a in sets {
                 new_sets.push(Assignment { col: a.col.clone(), expr: subst_scalar_for_cte(a.expr, ctes)? })
             }
-            Stmt.Update { table, sets: new_sets, cond: subst_where(cond, ctes)? }
+            Stmt.Update { table, sets: new_sets, cond: subst_where(cond, ctes)?, returning }
         },
-        .Delete { table, cond } => Stmt.Delete { table, cond: subst_where(cond, ctes)? },
+        .Delete { table, cond, returning } => Stmt.Delete { table, cond: subst_where(cond, ctes)?, returning },
+        .Insert { table, cols, rows, select, on_conflict, or_action, returning } => {
+            let new_sel: Vec<Stmt> = []
+            for s in select { new_sel.push(subst_stmt(s.clone(), ctes)?) }
+            Stmt.Insert { table, cols, rows, select: new_sel, on_conflict, or_action, returning }
+        },
         .SetOp { op, all, left, right, order_by, limit, offset } => {
             let new_left: Vec<Stmt> = []
             let new_right: Vec<Stmt> = []
@@ -1422,9 +1482,26 @@ priv fn parse_stmt(mut p: Parser) -> Stmt fails { Error } {
         if tok_is_word(p, "TRANSACTION") { p.pos += 1 }
         return Stmt.Commit
     }
+    if tok_is_word(p, "SAVEPOINT") {
+        p.pos += 1
+        let name = take_name(mut p)?
+        return Stmt.Savepoint { name }
+    }
+    if tok_is_word(p, "RELEASE") {
+        p.pos += 1
+        if tok_is_word(p, "SAVEPOINT") { p.pos += 1 }
+        let name = take_name(mut p)?
+        return Stmt.Release { name }
+    }
     if tok_is_word(p, "ROLLBACK") {
         p.pos += 1
         if tok_is_word(p, "TRANSACTION") { p.pos += 1 }
+        if tok_is_word(p, "TO") {
+            p.pos += 1
+            if tok_is_word(p, "SAVEPOINT") { p.pos += 1 }
+            let name = take_name(mut p)?
+            return Stmt.RollbackTo { name }
+        }
         return Stmt.Rollback
     }
     fail Error.Sql { msg: "unsupported statement" }
@@ -1526,7 +1603,39 @@ priv fn parse_check_sql(mut p: Parser) -> str fails { Error } {
     source_slice(p, start_tok, end_tok)?
 }
 
-priv fn parse_ref_clause(mut p: Parser) -> (str, str) fails { Error } {
+priv fn parse_fk_action(mut p: Parser) -> FkAction fails { Error } {
+    if tok_is_word(p, "ON") {
+        p.pos += 1
+        if tok_is_word(p, "DELETE") {
+            p.pos += 1
+        } else if tok_is_word(p, "UPDATE") {
+            fail Error.Sql { msg: "ON UPDATE foreign key actions are not supported" }
+        } else {
+            fail Error.Sql { msg: "expected DELETE after ON" }
+        }
+        if tok_is_word(p, "CASCADE") {
+            p.pos += 1
+            .Cascade
+        } else if tok_is_word(p, "SET") {
+            p.pos += 1
+            expect_word(mut p, "NULL")?
+            .SetNull
+        } else if tok_is_word(p, "RESTRICT") {
+            p.pos += 1
+            .Restrict
+        } else if tok_is_word(p, "NO") {
+            p.pos += 1
+            expect_word(mut p, "ACTION")?
+            .Restrict
+        } else {
+            fail Error.Sql { msg: "expected CASCADE, SET NULL or RESTRICT" }
+        }
+    } else {
+        .Restrict
+    }
+}
+
+priv fn parse_ref_clause(mut p: Parser) -> (str, str, FkAction) fails { Error } {
     expect_word(mut p, "REFERENCES")?
     let rtable = take_name(mut p)?
     let rcol: str = ""
@@ -1535,7 +1644,8 @@ priv fn parse_ref_clause(mut p: Parser) -> (str, str) fails { Error } {
         rcol = take_name(mut p)?
         expect_sym(mut p, ")")?
     }
-    (rtable, rcol)
+    let act = parse_fk_action(mut p)?
+    (rtable, rcol, act)
 }
 
 priv fn parse_table_fk(mut p: Parser) -> ForeignKey fails { Error } {
@@ -1569,7 +1679,8 @@ priv fn parse_table_fk(mut p: Parser) -> ForeignKey fails { Error } {
         }
         expect_sym(mut p, ")")?
     }
-    ForeignKey { cols, ref_table: rtable, ref_cols: rcols }
+    let on_delete = parse_fk_action(mut p)?
+    ForeignKey { cols, ref_table: rtable, ref_cols: rcols, on_delete }
 }
 
 priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
@@ -1642,6 +1753,7 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
             let checks: Vec<str> = []
             let ref_table: str = ""
             let ref_col: str = ""
+            let ref_action: FkAction = .Restrict
             let more_constraints = true
             while more_constraints {
                 if tok_is_word(p, "CONSTRAINT") {
@@ -1690,13 +1802,14 @@ priv fn parse_create(mut p: Parser) -> Stmt fails { Error } {
                     let rr = parse_ref_clause(mut p)?
                     ref_table = rr.0
                     ref_col = rr.1
+                    ref_action = rr.2
                 } else {
                     more_constraints = false
                 }
             }
             cols.push(ColSpec {
                 name: cname, kind, scale: col_scale, precision: col_precision, primary, not_null, unique,
-                default_value, default_dynamic, autoinc, checks, ref_table, ref_col,
+                default_value, default_dynamic, ref_action, autoinc, checks, ref_table, ref_col,
             })
         }
         if tok_is_sym(p, ",") {
@@ -1756,11 +1869,54 @@ priv fn parse_alter(mut p: Parser) -> Stmt fails { Error } {
         let (kind, scale, precision) = parse_col_type(mut p)?
         return Stmt.AlterAddColumn { table, col, kind, scale, precision }
     }
+    if tok_is_word(p, "DROP") {
+        p.pos += 1
+        if tok_is_word(p, "COLUMN") { p.pos += 1 }
+        let col = take_name(mut p)?
+        return Stmt.AlterDropColumn { table, col }
+    }
     fail Error.Sql { msg: "unsupported ALTER TABLE action" }
+}
+
+priv fn parse_returning(mut p: Parser) -> Option<SelectList> fails { Error } {
+    if !tok_is_word(p, "RETURNING") { return .None }
+    p.pos += 1
+    if tok_is_sym(p, "*") {
+        p.pos += 1
+        return .Some(SelectList.All)
+    }
+    let items: Vec<SelectItem> = []
+    let more = true
+    while more {
+        items.push(parse_select_item(mut p)?)
+        if tok_is_sym(p, ",") {
+            p.pos += 1
+        } else {
+            more = false
+        }
+    }
+    .Some(SelectList.Items(items))
 }
 
 priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "INSERT")?
+    let or_action: InsertOr = if tok_is_word(p, "OR") {
+        p.pos += 1
+        if tok_is_word(p, "IGNORE") {
+            p.pos += 1
+            .Ignore
+        } else if tok_is_word(p, "REPLACE") {
+            p.pos += 1
+            .Replace
+        } else if tok_is_word(p, "ABORT") {
+            p.pos += 1
+            .Abort
+        } else {
+            fail Error.Sql { msg: "expected IGNORE, REPLACE or ABORT after INSERT OR" }
+        }
+    } else {
+        .Abort
+    }
     expect_word(mut p, "INTO")?
     let table = take_name(mut p)?
     let cols: Option<Vec<str>> = .None
@@ -1779,32 +1935,37 @@ priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {
         expect_sym(mut p, ")")?
         cols = .Some(names)
     }
-    expect_word(mut p, "VALUES")?
     let rows: Vec<Vec<Option<Value>>> = []
-    let more_rows = true
-    while more_rows {
-        expect_sym(mut p, "(")?
-        let values: Vec<Option<Value>> = []
-        let more = true
-        while more {
-            if tok_is_word(p, "DEFAULT") {
-                p.pos += 1
-                values.push(.None)
-            } else {
-                values.push(.Some(parse_literal(mut p)?))
+    let select: Vec<Stmt> = []
+    if tok_is_word(p, "SELECT") || tok_is_word(p, "WITH") {
+        select.push(parse_select(mut p)?)
+    } else {
+        expect_word(mut p, "VALUES")?
+        let more_rows = true
+        while more_rows {
+            expect_sym(mut p, "(")?
+            let values: Vec<Option<Value>> = []
+            let more = true
+            while more {
+                if tok_is_word(p, "DEFAULT") {
+                    p.pos += 1
+                    values.push(.None)
+                } else {
+                    values.push(.Some(parse_literal(mut p)?))
+                }
+                if tok_is_sym(p, ",") {
+                    p.pos += 1
+                } else {
+                    more = false
+                }
             }
+            expect_sym(mut p, ")")?
+            rows.push(values)
             if tok_is_sym(p, ",") {
                 p.pos += 1
             } else {
-                more = false
+                more_rows = false
             }
-        }
-        expect_sym(mut p, ")")?
-        rows.push(values)
-        if tok_is_sym(p, ",") {
-            p.pos += 1
-        } else {
-            more_rows = false
         }
     }
     let on_conflict: Option<OnConflict> = .None
@@ -1852,7 +2013,8 @@ priv fn parse_insert(mut p: Parser) -> Stmt fails { Error } {
         }
         on_conflict = .Some(OnConflict { target, action })
     }
-    Stmt.Insert { table, cols, rows, on_conflict }
+    let returning = parse_returning(mut p)?
+    Stmt.Insert { table, cols, rows, select, on_conflict, or_action, returning }
 }
 
 priv fn is_agg_start(p: Parser) -> bool {
@@ -1892,16 +2054,25 @@ priv fn parse_agg_call(mut p: Parser) -> AggCall fails { Error } {
     }
     let star = false
     let col: str = ""
+    let expr: Option<ScalarExpr> = .None
     if tok_is_sym(p, "*") {
         p.pos += 1
         star = true
     } else {
-        col = take_col_ref(mut p)?
+        let inner = parse_scalar_expr(mut p)?
+        if scalar_has_agg(inner) { fail Error.Sql { msg: "nested aggregate functions are not allowed" } }
+        match scalar_simple_col(inner) {
+            .Some(name) => { col = name },
+            .None => {
+                let inner_copy = inner.clone()
+                expr = .Some(inner_copy)
+            },
+        }
     }
     expect_sym(mut p, ")")?
     if star && !(func is .Count) { fail Error.Sql { msg: "only COUNT accepts *" } }
     if star && distinct { fail Error.Sql { msg: "COUNT(DISTINCT *) is not supported" } }
-    AggCall { func, star, col, distinct }
+    AggCall { func, star, col, expr, distinct }
 }
 
 priv fn parse_cmp_op(mut p: Parser) -> CmpOp fails { Error } {
@@ -2052,7 +2223,8 @@ priv fn parse_update(mut p: Parser) -> Stmt fails { Error } {
         }
     }
     let cond = parse_where(mut p)?
-    Stmt.Update { table, sets, cond }
+    let returning = parse_returning(mut p)?
+    Stmt.Update { table, sets, cond, returning }
 }
 
 priv fn parse_delete(mut p: Parser) -> Stmt fails { Error } {
@@ -2060,7 +2232,8 @@ priv fn parse_delete(mut p: Parser) -> Stmt fails { Error } {
     expect_word(mut p, "FROM")?
     let table = take_name(mut p)?
     let cond = parse_where(mut p)?
-    Stmt.Delete { table, cond }
+    let returning = parse_returning(mut p)?
+    Stmt.Delete { table, cond, returning }
 }
 
 priv fn parse_select_item(mut p: Parser) -> SelectItem fails { Error } {
@@ -2080,7 +2253,7 @@ priv fn parse_select_item(mut p: Parser) -> SelectItem fails { Error } {
 }
 
 priv fn table_clause_word(word: str) -> bool {
-    ci_eq(word, "JOIN") || ci_eq(word, "INNER") || ci_eq(word, "LEFT") || ci_eq(word, "RIGHT") || ci_eq(word, "FULL") || ci_eq(word, "CROSS") || ci_eq(word, "OUTER") || ci_eq(word, "WHERE") || ci_eq(word, "GROUP") || ci_eq(word, "HAVING") || ci_eq(word, "ORDER") || ci_eq(word, "LIMIT") || ci_eq(word, "OFFSET") || ci_eq(word, "ON") || ci_eq(word, "USING") || ci_eq(word, "UNION") || ci_eq(word, "INTERSECT") || ci_eq(word, "EXCEPT")
+    ci_eq(word, "JOIN") || ci_eq(word, "INNER") || ci_eq(word, "LEFT") || ci_eq(word, "RIGHT") || ci_eq(word, "FULL") || ci_eq(word, "CROSS") || ci_eq(word, "OUTER") || ci_eq(word, "WHERE") || ci_eq(word, "GROUP") || ci_eq(word, "HAVING") || ci_eq(word, "ORDER") || ci_eq(word, "LIMIT") || ci_eq(word, "OFFSET") || ci_eq(word, "ON") || ci_eq(word, "USING") || ci_eq(word, "UNION") || ci_eq(word, "INTERSECT") || ci_eq(word, "EXCEPT") || ci_eq(word, "RETURNING")
 }
 
 priv fn parse_table_ref(mut p: Parser) -> TableRef fails { Error } {

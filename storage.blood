@@ -12,8 +12,8 @@ pub const NO_PK: u64 = 0xffff_ffff_ffff_ffff
 
 const PAGE_HEADER: u64 = 16
 const SLOT_SIZE: u64 = 4
-/// Little-endian u32 for the ASCII bytes `CAT8`.
-priv const CATALOG_MAGIC: u32 = 0x3854_4143
+/// Little-endian u32 for the ASCII bytes `CAT9`.
+priv const CATALOG_MAGIC: u32 = 0x3954_4143
 /// Little-endian u32 for the ASCII bytes `FREE` that starts a free page.
 priv const FREE_MAGIC: u32 = 0x4545_5246
 /// Free-page header: u32 magic, u32 reserved, u64 next free page id.
@@ -187,10 +187,18 @@ pub struct Column {
     pub default_dynamic: u8 = 0
 }
 
+@derive(Copy, Eq)
+pub enum FkAction {
+    Restrict
+    Cascade
+    SetNull
+}
+
 pub struct ForeignKey {
     pub cols: Vec<str>
     pub ref_table: str
     pub ref_cols: Vec<str>
+    pub on_delete: FkAction = .Restrict
 }
 
 pub struct ViewInfo {
@@ -454,7 +462,7 @@ priv fn kind_byte(kind: ColKind) -> u8 {
     }
 }
 
-/// Serializes the catalog (CAT8: magic, table count, freelist head, tables with defaults/checks/FKs, views and
+/// Serializes the catalog (CAT9: magic, table count, freelist head, tables with defaults/checks/FKs including ON DELETE actions, views and
 /// column constraint flags, index count, indexes with column tuples and
 /// unique/auto flags); fails `Error.Sql` when it cannot fit page 0.
 pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
@@ -525,6 +533,12 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
                 out.push_u16_le(rc.len().to_u16())
                 out.push_str(rc)
             }
+            let act: u8 = match fk.on_delete {
+                .Restrict => 0,
+                .Cascade => 1,
+                .SetNull => 2,
+            }
+            out.push_byte(act)
         }
         out.push_u64_le(t.autoinc_next)
         out.push_byte(if t.autoinc { 1 } else { 0 })
@@ -736,7 +750,19 @@ pub fn decode_catalog(page: std.bytes.Bytes) -> Catalog fails { Error } {
                 ref_cols.push(take_str(page, mut pos, rl)?)
                 rci += 1
             }
-            fks.push(ForeignKey { cols: fk_cols, ref_table, ref_cols })
+            if pos >= page.len() { fail Error.Corrupt }
+            let act_b = page.byte(pos)
+            pos += 1
+            let on_delete: FkAction = if act_b == 1 {
+                .Cascade
+            } else if act_b == 2 {
+                .SetNull
+            } else if act_b == 0 {
+                .Restrict
+            } else {
+                fail Error.Corrupt
+            }
+            fks.push(ForeignKey { cols: fk_cols, ref_table, ref_cols, on_delete })
             fki += 1
         }
         let autoinc_next = take_u64(page, mut pos)?

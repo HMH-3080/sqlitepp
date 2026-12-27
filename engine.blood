@@ -3087,6 +3087,16 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
     publish_tx(mut e, move tx)?
 }
 
+/// Returns shared freelist claims rolled back by a SQL savepoint to the ret
+/// stack (dropped if the generation changed). Acquires the main lock briefly.
+pub fn Engine.return_free_claims(e: view Engine, ids: Vec<u64>, gen: u64) needs { std.sys.Fs, ShmLockSys } {
+    if !e.shared || e.shm_ptr == 0 || ids.len() == 0 { return }
+    if shared_lock_quiet(e) {
+        return_shared_free_claims(e, ids, gen)
+        shared_unlock(e)
+    }
+}
+
 /// Discards a write transaction: nothing is published and its snapshot pin is
 /// released.
 pub fn Engine.rollback(mut e: Engine, move tx: WriteTx) needs { std.sys.Fs, ShmLockSys } {
