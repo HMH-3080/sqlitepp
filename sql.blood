@@ -1128,7 +1128,7 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
                 let nr: Vec<Option<Value>> = []
                 for ov in row {
                     match ov {
-                        .Some(v) => nr.push(.Some(bind_value(v.clone(), params))),
+                        .Some(v) => nr.push(.Some(bind_value(v, params))),
                         .None => nr.push(.None),
                     }
                 }

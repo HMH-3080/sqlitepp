@@ -13,5 +13,5 @@ Package {
             ld_flags: ["-pthread"]
         }
     }
-    toolchain: "0.0.20"
+    toolchain: "0.0.26"
 }

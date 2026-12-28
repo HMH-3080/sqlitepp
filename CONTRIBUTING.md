@@ -74,7 +74,7 @@ maintainer changes should normally use the same review path.
 Prerequisites:
 
 - Linux x86-64 or arm64 (locking and liveness are currently Linux-only).
-- [Blood](https://github.com/anomalyco/blood) toolchain **0.0.20** (pinned in
+- [Blood](https://github.com/anomalyco/blood) toolchain **0.0.26** (pinned in
   `package.blood`), Clang 16+, and Python 3 for the differential harness.
 - Optional for driver work: Python 3, Node.js 22+, Go 1.21+.
 
@@ -82,7 +82,7 @@ Install Blood on Linux/macOS:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.20
+sh install.sh --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
