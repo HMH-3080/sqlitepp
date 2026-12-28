@@ -77,7 +77,7 @@ body:
     attributes:
       label: Environment
       description: OS/arch, filesystem (tmpfs/ext4/btrfs), Blood version, and driver runtime if applicable.
-      placeholder: Ubuntu 24.04 x86_64, btrfs NVMe, Blood 0.0.20, Python 3.12
+      placeholder: Ubuntu 24.04 x86_64, btrfs NVMe, Blood 0.0.26, Python 3.12
     validations:
       required: true
   - type: input

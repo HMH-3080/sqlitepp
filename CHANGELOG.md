@@ -106,6 +106,11 @@ releases.
 
 ### Changed
 
+- Blood toolchain upgraded **0.0.20 → 0.0.26**: `package.blood` pins `0.0.26`,
+  `package.lock` pins `refs/tags/v0.0.26` (commit `5e39bf1d`, `pkg/verify`
+  blake3 `d25cf4bb…`), and CI `BLOOD_VERSION`, `CONTRIBUTING.md`, the bug
+  template and the site quickstart follow. No source migration was needed
+  (`blood rewrite --to 0.0.26` reported zero changes).
 - 60-second app panel refresh (2026-12-28): Python mixed OLTP NVMe **1,074 vs
   276 req/s (3.89×)**, Go direct stress **857 vs 322 req/s (2.67×, 4.42× lower
   p95)**, FastAPI strong stress **1,580 vs 280 req/s (5.64×, paired Phase 1
