@@ -27,9 +27,21 @@ static int run_query(const char *db, const char *sql, char *buf, size_t cap) {
     return 1;
 }
 
-int main(void) {
-    const char *db = "/tmp/sqlpp-c-api-example.db";
-    remove(db);
+int main(int argc, char **argv) {
+#if defined(_WIN32)
+    const char *db = argc > 1 ? argv[1] : "sqlpp_c_api_example.db";
+#else
+    const char *db = argc > 1 ? argv[1] : "/tmp/sqlpp-c-api-example.db";
+#endif
+    static const char *suffixes[] = {
+        "", "-wal", "-lock", "-snaps", "-sum", "-idx", "-alloc", "-lanes", "-shm", "-meta",
+        "-lane-1", "-lane-2", "-lane-3", "-lane-4", "-lane-5", "-lane-6", "-lane-7", "-lane-8",
+    };
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char stale[1024];
+        snprintf(stale, sizeof(stale), "%s%s", db, suffixes[i]);
+        remove(stale);
+    }
     char out[128];
     int rc = run_query(db,
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); "

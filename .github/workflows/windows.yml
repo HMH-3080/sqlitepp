@@ -1,0 +1,101 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 (Blood 0.0.28)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_TEST_TIMEOUT_MS: "120000"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.28 (experimental Windows x64)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:BLOOD_VERSION
+          $zip = Join-Path $env:RUNNER_TEMP "blood-$ver-windows-x86_64.zip"
+          curl.exe -fsSL -o $zip "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-windows-x86_64.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "blood-$ver"
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Get-ChildItem -Recurse -Depth 2 $dir | Select-Object FullName
+          $bin = Join-Path $dir "bin"
+          if (!(Test-Path (Join-Path $bin "blood.exe"))) {
+            throw "blood.exe not found under $bin"
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $bin "blood.exe") --version
+          clang --version
+          clang-cl --version
+
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
+
+      - name: Type check
+        run: blood check
+
+      - name: Blood test suite
+        run: blood test
+
+      - name: Build shared library and CLI
+        run: |
+          blood build sqlpp --emit cdylib -o "$env:RUNNER_TEMP\libsqlpp.dll"
+          blood build sqlpp.main -o "$env:RUNNER_TEMP\sqlpp.exe"
+          Get-ChildItem $env:RUNNER_TEMP | Format-Table Name,Length
+
+      - name: Python driver tests
+        env:
+          PYTHONPATH: python
+        run: |
+          $env:SQLPP_LIBRARY = Join-Path $env:RUNNER_TEMP "libsqlpp.dll"
+          python -m unittest discover -s python/tests -v
+
+      - name: Differential SQL smoke
+        run: |
+          python examples/differential_test.py --sqlpp "$env:RUNNER_TEMP\sqlpp.exe" --seed 42
+
+      - name: Cross-process queue probe
+        env:
+          PYTHONPATH: python
+        run: |
+          $env:SQLPP_LIBRARY = Join-Path $env:RUNNER_TEMP "libsqlpp.dll"
+          python examples/mw_probe.py --workload queue --workers 4 --txns 40 --per-tx 4 --repeat 1 --dir "$env:RUNNER_TEMP"
+
+      - name: C ABI examples
+        run: |
+          $env:PATH = "$env:RUNNER_TEMP;$env:PATH"
+          $lib = Get-ChildItem $env:RUNNER_TEMP -File | Where-Object { $_.Name -like "*sqlpp*.lib" -or $_.Name -like "*sqlpp*.a" } | Select-Object -First 1
+          if (!$lib) { throw "no import library found in $env:RUNNER_TEMP" }
+          Write-Host "import library: $($lib.FullName)"
+          clang -std=c11 -Iinclude examples/c_api_example.c $lib.FullName -o "$env:RUNNER_TEMP\c_api_example.exe"
+          if ($LASTEXITCODE -ne 0) { throw "c_api_example build failed" }
+          & "$env:RUNNER_TEMP\c_api_example.exe" "$env:RUNNER_TEMP\c_api_example.db"
+          if ($LASTEXITCODE -ne 0) { throw "c_api_example failed" }
+          clang -std=c11 -Iinclude examples/c_api_state_example.c $lib.FullName -o "$env:RUNNER_TEMP\c_api_state_example.exe"
+          if ($LASTEXITCODE -ne 0) { throw "c_api_state_example build failed" }
+          & "$env:RUNNER_TEMP\c_api_state_example.exe" "$env:RUNNER_TEMP\state_example.db"
+          if ($LASTEXITCODE -ne 0) { throw "c_api_state_example failed" }

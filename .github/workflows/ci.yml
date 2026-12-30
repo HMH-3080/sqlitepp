@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.26"
+  BLOOD_VERSION: "0.0.28"
 
 jobs:
   engine:

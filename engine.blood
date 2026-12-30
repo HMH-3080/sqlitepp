@@ -23,6 +23,7 @@ namespace sqlpp
 /// section avoids the flock thundering-herd handoff cost.
 pub shareable extern service ShmLockSys {
     fn map(fd: i32, len: u64) -> u64 = "sqlpp_shm_map";
+    fn map_path(path: [u8], len: u64) -> u64 = "sqlpp_shm_map_path";
     fn unmap(ptr: u64, len: u64) -> i32 = "sqlpp_shm_unmap";
     fn init(ptr: u64) -> i32 = "sqlpp_shm_init";
     fn lock(ptr: u64) -> i32 = "sqlpp_shm_lock";
@@ -82,6 +83,14 @@ pub shareable extern service ShmLockSys {
     fn random_u64() -> u64 = "sqlpp_random_u64";
     fn uuid_v7_hi() -> u64 = "sqlpp_uuid_v7_hi";
     fn uuid_v7_lo() -> u64 = "sqlpp_uuid_v7_lo";
+}
+
+/// Maps the shared-memory sidecar by path (portable across POSIX and Windows: on Windows the
+/// Blood raw i32 descriptor is an internal WinFd index, not a Win32 HANDLE, so the C shim maps
+/// the path directly).
+pub fn shm_map_path(path: str, len: u64) -> u64 needs { ShmLockSys } {
+    let bytes = std.bytes.of_str(path)
+    ShmLockSys.map_path(bytes.view_of(), len)
 }
 
 /// File-backed snapshot registry geometry (slots of 24 bytes: active u32,
@@ -2111,7 +2120,7 @@ priv fn init_shared(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Erro
     defer { let _ = unlock_quiet_raw(e.lock_raw) }
     let shm_sz = file_size_raw(e.shm_raw)?
     if shm_sz < SHM_FILE_SIZE { truncate_raw(e.shm_raw, SHM_FILE_SIZE)? }
-    e.shm_ptr = ShmLockSys.map(e.shm_raw, SHM_FILE_SIZE)
+    e.shm_ptr = shm_map_path("${e.path}-shm", SHM_FILE_SIZE)
     let shm_taken = false
     defer {
         if e.shm_ptr != 0 && shm_taken { let _ = ShmLockSys.unlock(e.shm_ptr) }

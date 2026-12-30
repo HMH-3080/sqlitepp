@@ -854,10 +854,7 @@ test "shm lock recovers from a dead owner pid" {
         let path = std.r#test.TempDir.join(tmp, "lock.shm")?
         let initb = std.bytes.Bytes.zeroed(SHM_FILE_SIZE)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
-        let fd = std.sys.Fs.open(path, .ReadWrite)?
-        let raw = std.os.into_raw(move fd)
-        defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, SHM_FILE_SIZE)
+        let ptr = shm_map_path(path, SHM_FILE_SIZE)
         assert ptr != 0
         defer { let _ = ShmLockSys.unmap(ptr, SHM_FILE_SIZE) }
         let _ = ShmLockSys.init(ptr)
@@ -869,8 +866,8 @@ test "shm lock recovers from a dead owner pid" {
         let fake = std.bytes.Bytes.zeroed(8)
         fake.put_u32_le(0, 1)
         fake.put_u32_le(4, 999999u32)
-        let wfd = std.os.from_raw(raw)
-        defer { let _ = std.os.into_raw(move wfd) }
+        let wfd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move wfd)
         let _ = std.sys.Fs.write_at(wfd, 8, fake.view_of())?
         assert ShmLockSys.lock(ptr) == 0
         assert ShmLockSys.unlock(ptr) == 0
@@ -1007,10 +1004,7 @@ test "shm snapshot registry: lock-free claim/release, epoch and checkpoint guard
         let path = std.r#test.TempDir.join(tmp, "snap.shm")?
         let initb = std.bytes.Bytes.zeroed(SHM_FILE_SIZE)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
-        let fd = std.sys.Fs.open(path, .ReadWrite)?
-        let raw = std.os.into_raw(move fd)
-        defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, SHM_FILE_SIZE)
+        let ptr = shm_map_path(path, SHM_FILE_SIZE)
         assert ptr != 0
         defer { let _ = ShmLockSys.unmap(ptr, SHM_FILE_SIZE) }
         let _ = ShmLockSys.init(ptr)
@@ -1116,10 +1110,7 @@ test "shared engines: lock-free read fast path stays epoch-safe across checkpoin
         }
 
         // Map the shm file independently to inspect shared state.
-        let shm_fd = std.sys.Fs.open("$path-shm", .ReadWrite)?
-        let shm_raw = std.os.into_raw(move shm_fd)
-        defer std.sys.close_quiet(std.os.from_raw(shm_raw))
-        let shm_ptr = ShmLockSys.map(shm_raw, SHM_FILE_SIZE)
+        let shm_ptr = shm_map_path("$path-shm", SHM_FILE_SIZE)
         assert shm_ptr != 0
         defer { let _ = ShmLockSys.unmap(shm_ptr, SHM_FILE_SIZE) }
 
@@ -1935,10 +1926,7 @@ test "snapshot registry exhaustion returns Error.TooManySnapshots" {
         let path = std.r#test.TempDir.join(tmp, "main.db")?
         let e = Engine.open_shared(path)?
         defer Engine.close(move e)
-        let shm_fd = std.sys.Fs.open("$path-shm", .ReadWrite)?
-        let shm_raw = std.os.into_raw(move shm_fd)
-        defer std.sys.close_quiet(std.os.from_raw(shm_raw))
-        let ptr = ShmLockSys.map(shm_raw, SHM_FILE_SIZE)
+        let ptr = shm_map_path("$path-shm", SHM_FILE_SIZE)
         assert ptr != 0
         defer { let _ = ShmLockSys.unmap(ptr, SHM_FILE_SIZE) }
         let ep = ShmLockSys.epoch(ptr)

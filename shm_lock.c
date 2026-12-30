@@ -1,3 +1,17 @@
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <errno.h>
+#else
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <sys/mman.h>
@@ -13,6 +27,7 @@
 #include <fcntl.h>
 #include <sys/random.h>
 #include <sys/vfs.h>
+#endif
 typedef struct {
     uint32_t active;
     uint32_t owner;
@@ -142,8 +157,66 @@ int32_t sqlpp_page_decode(const uint8_t *src, size_t src_len, uint8_t *dst, size
     }
     return at == 4096 ? 0 : -1;
 }
+#if defined(_WIN32)
+uint64_t sqlpp_shm_map(int32_t fd, uint64_t len) { (void)fd; (void)len; return 0; }
+#else
 uint64_t sqlpp_shm_map(int32_t fd, uint64_t len) { if (fd < 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; void *p = mmap(NULL, (size_t)len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0); if (p == MAP_FAILED) return 0; return (uint64_t)(uintptr_t)p; }
-int32_t sqlpp_shm_unmap(uint64_t ptr, uint64_t len) { if (ptr == 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; munmap((void *)(uintptr_t)ptr, (size_t)len); return 0; }
+#endif
+int32_t sqlpp_shm_unmap(uint64_t ptr, uint64_t len) {
+    if (ptr == 0) return 0;
+#if defined(_WIN32)
+    (void)len;
+    return UnmapViewOfFile((LPCVOID)(uintptr_t)ptr) ? 0 : -1;
+#else
+    if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN;
+    munmap((void *)(uintptr_t)ptr, (size_t)len);
+    return 0;
+#endif
+}
+#if defined(_WIN32)
+uint64_t sqlpp_shm_map_path(const uint8_t *path, size_t path_len, uint64_t len) {
+    if (path == NULL || path_len == 0) return 0;
+    if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, (int)path_len, NULL, 0);
+    if (wlen <= 0) return 0;
+    wchar_t *wpath = (wchar_t *)malloc(((size_t)wlen + 1) * sizeof(wchar_t));
+    if (wpath == NULL) return 0;
+    if (MultiByteToWideChar(CP_UTF8, 0, (const char *)path, (int)path_len, wpath, wlen) != wlen) {
+        free(wpath);
+        return 0;
+    }
+    wpath[wlen] = 0;
+    HANDLE hf = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    HANDLE hm = CreateFileMappingW(hf, NULL, PAGE_READWRITE,
+        (DWORD)(len >> 32), (DWORD)(len & 0xffffffffULL), NULL);
+    CloseHandle(hf);
+    if (hm == NULL) return 0;
+    void *view = MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)len);
+    CloseHandle(hm);
+    if (view == NULL) return 0;
+    return (uint64_t)(uintptr_t)view;
+}
+#else
+uint64_t sqlpp_shm_map_path(const uint8_t *path, size_t path_len, uint64_t len) {
+    if (path == NULL || path_len == 0) return 0;
+    if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN;
+    char *p = (char *)malloc(path_len + 1);
+    if (p == NULL) return 0;
+    memcpy(p, path, path_len);
+    p[path_len] = 0;
+    int fd = open(p, O_RDWR);
+    free(p);
+    if (fd < 0) return 0;
+    void *view = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (view == MAP_FAILED) return 0;
+    return (uint64_t)(uintptr_t)view;
+}
+#endif
 int32_t sqlpp_shm_init(uint64_t ptr) {
     if (ptr == 0) return -1;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
@@ -196,6 +269,13 @@ static inline int32_t futex_wait_ms(uint32_t *p, uint32_t val, int ms);
 static inline void futex_wake_all(uint32_t *p);
 static inline void cpu_relax(void);
 uint64_t sqlpp_now_ns(void);
+static inline uint32_t sqlpp_self_pid(void) {
+#if defined(_WIN32)
+    return (uint32_t)GetCurrentProcessId();
+#else
+    return (uint32_t)getpid();
+#endif
+}
 static inline uint64_t *snap_epoch_ptr(SqlppShmLock *s, uint64_t slot) {
     return slot < 256 ? &s->snap_epochs[slot] : &s->snap_epochs_hi[slot - 256];
 }
@@ -218,7 +298,7 @@ static inline uint32_t snap_ctrl_gen(uint64_t c) { return (uint32_t)((c >> 34) &
 static inline uint32_t snap_next_gen(uint64_t c) { return (snap_ctrl_gen(c) + 1U) & SQLPP_SNAP_GEN_MASK; }
 static int snap_pid_dead_owner(uint32_t owner) {
     if (owner == 0) return 1;
-    if (owner == (uint32_t)getpid()) return 0;
+    if (owner == (uint32_t)sqlpp_self_pid()) return 0;
     return sqlpp_pid_dead(owner);
 }
 static void snap_clear_payload(SqlppShmLock *s, uint64_t slot) {
@@ -231,7 +311,7 @@ static void snap_clear_payload(SqlppShmLock *s, uint64_t slot) {
 }
 /* Take a dead owner's active/transition slot to free. Returns 1 if claimed. */
 static int snap_reclaim_dead(SqlppShmLock *s, uint64_t slot, uint64_t ctrl) {
-    uint32_t mypid = (uint32_t)getpid();
+    uint32_t mypid = (uint32_t)sqlpp_self_pid();
     uint32_t gen = snap_next_gen(ctrl);
     uint64_t busy = snap_ctrl_pack(gen, mypid, SQLPP_SNAP_STATE_BUSY);
     uint64_t expected = ctrl;
@@ -435,7 +515,7 @@ static int snap_release_internal(SqlppShmLock *s, uint64_t slot, uint64_t token,
 int32_t sqlpp_shm_snap_release(uint64_t ptr, uint64_t slot, uint64_t token) {
     if (ptr == 0 || slot >= SQLPP_SNAP_SLOTS) return -1;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
-    return snap_release_internal(s, slot, token, (uint32_t)getpid());
+    return snap_release_internal(s, slot, token, (uint32_t)sqlpp_self_pid());
 }
 uint64_t sqlpp_shm_snap_min_active(uint64_t ptr) {
     if (ptr == 0) return 0;
@@ -508,7 +588,7 @@ uint64_t sqlpp_shm_snap_claim_safe(uint64_t ptr, uint64_t hint, uint64_t epoch, 
 int32_t sqlpp_shm_ckpt_begin(uint64_t ptr) {
     if (ptr == 0) return -1;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
-    uint64_t state = (((uint64_t)(uint32_t)getpid()) << 32) | 1ULL;
+    uint64_t state = (((uint64_t)(uint32_t)sqlpp_self_pid()) << 32) | 1ULL;
     __atomic_store_n(&s->ckpt_state, state, __ATOMIC_SEQ_CST);
     return 0;
 }
@@ -620,7 +700,9 @@ int64_t sqlpp_shm_ring_get_entry(uint64_t ptr, uint64_t txid, uint8_t *out, size
     return 1;
 }
 static inline void cpu_relax(void) {
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(_WIN32)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
 #elif defined(__aarch64__)
     __asm__ __volatile__("yield" ::: "memory");
@@ -628,6 +710,34 @@ static inline void cpu_relax(void) {
     __sync_synchronize();
 #endif
 }
+#if defined(_WIN32)
+static int sqlpp_pid_dead2(uint32_t pid, uint64_t starttime) {
+    (void)starttime;
+    if (pid == 0) return 1;
+    if (pid == sqlpp_self_pid()) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (h == NULL) {
+        DWORD err = GetLastError();
+        if (err == ERROR_INVALID_PARAMETER) return 1;
+        return 0;
+    }
+    DWORD code = 0;
+    BOOL ok = GetExitCodeProcess(h, &code);
+    CloseHandle(h);
+    if (!ok) return 1;
+    return code == STILL_ACTIVE ? 0 : 1;
+}
+static int sqlpp_pid_dead(uint32_t pid) { return sqlpp_pid_dead2(pid, 0); }
+int32_t sqlpp_pid_alive(uint32_t pid) { return sqlpp_pid_dead(pid) ? 0 : 1; }
+static inline int32_t futex_wait_ms(uint32_t *p, uint32_t val, int ms) {
+    (void)p; (void)val;
+    if (ms > 0) Sleep((DWORD)ms);
+    errno = ETIMEDOUT;
+    return -1;
+}
+static inline void futex_wake_one(uint32_t *p) { (void)p; }
+static inline void futex_wake_all(uint32_t *p) { (void)p; }
+#else
 /* Parse state (field 3) and starttime (field 22) from a /proc/<pid>/stat
    buffer: tokens after the parenthesised comm start at field 3, so the
    starttime is token 19 in that tail. */
@@ -673,11 +783,12 @@ int32_t sqlpp_pid_alive(uint32_t pid) { return sqlpp_pid_dead(pid) ? 0 : 1; }
 static inline int32_t futex_wait_ms(uint32_t *p, uint32_t val, int ms) { struct timespec ts; ts.tv_sec = ms/1000; ts.tv_nsec = (long)(ms%1000)*1000000L; return (int32_t)syscall(SYS_futex, p, FUTEX_WAIT, val, &ts, NULL, 0); }
 static inline void futex_wake_one(uint32_t *p) { syscall(SYS_futex, p, FUTEX_WAKE, 1, NULL, NULL, 0); }
 static inline void futex_wake_all(uint32_t *p) { syscall(SYS_futex, p, FUTEX_WAKE, 0x7fffffff, NULL, NULL, 0); }
+#endif
 static int32_t try_lock(SqlppShmLock *s, uint32_t pid) { uint32_t expected=0; if (__atomic_compare_exchange_n(&s->locked, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { __atomic_store_n(&s->owner, pid, __ATOMIC_RELEASE); return 1; } return 0; }
 int32_t sqlpp_shm_lock(uint64_t ptr) {
     if (ptr == 0) return -1;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
-    uint32_t pid = (uint32_t)getpid();
+    uint32_t pid = (uint32_t)sqlpp_self_pid();
     for (int i = 0; i < 2048; ++i) {
         if (try_lock(s, pid)) return 0;
         cpu_relax();
@@ -751,7 +862,7 @@ int32_t sqlpp_shm_sync_status(uint64_t ptr, uint64_t epoch, uint64_t end) {
 int32_t sqlpp_shm_sync_claim(uint64_t ptr) {
     if (ptr == 0) return 0;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
-    uint32_t pid = (uint32_t)getpid();
+    uint32_t pid = (uint32_t)sqlpp_self_pid();
     for (;;) {
         uint32_t old = __atomic_load_n(&s->sync_leader, __ATOMIC_ACQUIRE);
         if (old == 0u) {
@@ -782,7 +893,7 @@ int32_t sqlpp_shm_sync_done(uint64_t ptr, uint64_t epoch, uint64_t end) {
     uint64_t pend = __atomic_load_n(&s->sync_pending_end, __ATOMIC_ACQUIRE);
     uint64_t done = __atomic_load_n(&s->sync_synced_end, __ATOMIC_ACQUIRE);
     if (pend <= done) {
-        uint32_t pid = (uint32_t)getpid();
+        uint32_t pid = (uint32_t)sqlpp_self_pid();
         uint32_t exp = pid;
         __atomic_compare_exchange_n(&s->sync_leader, &exp, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         __atomic_add_fetch(&s->sync_seq, 1u, __ATOMIC_RELEASE);
@@ -798,7 +909,7 @@ int32_t sqlpp_shm_sync_fail(uint64_t ptr, uint64_t epoch) {
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
     if (__atomic_load_n(&s->sync_epoch, __ATOMIC_ACQUIRE) == epoch) {
         __atomic_store_n(&s->sync_failed, 1u, __ATOMIC_RELEASE);
-        uint32_t pid = (uint32_t)getpid();
+        uint32_t pid = (uint32_t)sqlpp_self_pid();
         uint32_t exp = pid;
         __atomic_compare_exchange_n(&s->sync_leader, &exp, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         __atomic_add_fetch(&s->sync_seq, 1u, __ATOMIC_RELEASE);
@@ -822,18 +933,43 @@ int32_t sqlpp_shm_sync_complete_all(uint64_t ptr, uint64_t epoch, uint64_t end) 
 int32_t sqlpp_shm_sync_wait(uint64_t ptr, uint32_t seq, int ms) {
     if (ptr == 0) return 0;
     SqlppShmLock *s = (SqlppShmLock *)(uintptr_t)ptr;
+#if defined(_WIN32)
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        if (__atomic_load_n(&s->sync_seq, __ATOMIC_ACQUIRE) != seq) return 0;
+        if (ms <= 0) return 0;
+        if (GetTickCount64() - start >= (ULONGLONG)ms) return 0;
+        Sleep(1);
+    }
+#else
     int32_t rc = futex_wait_ms(&s->sync_seq, seq, ms);
     if (rc == -1 && (errno == ETIMEDOUT || errno == EAGAIN)) return 0;
     return rc == 0 ? 0 : -1;
+#endif
 }
 
 uint64_t sqlpp_unix_ms(void) {
+#if defined(_WIN32)
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    if (u.QuadPart < 116444736000000000ULL) return 0;
+    return (u.QuadPart - 116444736000000000ULL) / 10000ULL;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+#endif
 }
 uint64_t sqlpp_random_u64(void) {
     uint64_t v = 0;
+#if defined(_WIN32)
+    if (BCryptGenRandom(NULL, (PUCHAR)&v, (ULONG)sizeof(v), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) return v;
+    v = (sqlpp_unix_ms() << 16) ^ (uint64_t)sqlpp_self_pid();
+    return v;
+#else
     unsigned char *p = (unsigned char *)&v;
     size_t got = 0;
     while (got < sizeof(v)) {
@@ -847,10 +983,11 @@ uint64_t sqlpp_random_u64(void) {
         }
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
-        v ^= ((uint64_t)ts.tv_nsec << 32) ^ (uint64_t)ts.tv_sec ^ ((uint64_t)getpid() << 16) ^ (uint64_t)got;
+        v ^= ((uint64_t)ts.tv_nsec << 32) ^ (uint64_t)ts.tv_sec ^ ((uint64_t)sqlpp_self_pid() << 16) ^ (uint64_t)got;
         got = sizeof(v);
     }
     return v;
+#endif
 }
 static uint64_t uuid_v7_last_ms = 0;
 static uint32_t uuid_v7_seq = 0;
@@ -879,22 +1016,43 @@ uint64_t sqlpp_uuid_v7_lo(void) {
     return (r & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
 }
 uint64_t sqlpp_now_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER freq, ctr;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
+    if (!QueryPerformanceCounter(&ctr)) return 0;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t c = (uint64_t)ctr.QuadPart;
+    return (c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
 }
 int32_t sqlpp_sleep_us(uint64_t us) {
     if (us == 0) return 0;
+#if defined(_WIN32)
+    uint64_t ms = (us + 999ULL) / 1000ULL;
+    if (ms > 0x7fffffffULL) ms = 0x7fffffffULL;
+    Sleep((DWORD)ms);
+    return 0;
+#else
     struct timespec req, rem;
     req.tv_sec = (time_t)(us / 1000000ULL);
     req.tv_nsec = (long)((us % 1000000ULL) * 1000ULL);
     while (nanosleep(&req, &rem) == -1 && errno == EINTR) req = rem;
     return 0;
+#endif
 }
 int32_t sqlpp_fd_is_memory(int32_t fd) {
+#if defined(_WIN32)
+    (void)fd;
+    return 0;
+#else
     struct statfs st;
     if (fd < 0) return 0;
     if (fstatfs(fd, &st) != 0) return 0;
     if (st.f_type == 0x01021994 || st.f_type == 0x858458f6) return 1; /* tmpfs, ramfs */
     return 0;
+#endif
 }
