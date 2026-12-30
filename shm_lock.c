@@ -87,6 +87,61 @@ _Static_assert(sizeof(SqlppShmLock) <= SQLPP_SHM_LEN, "SqlppShmLock exceeds SQLP
 #define SQLPP_SNAP_SLOTS 1024
 #define SQLPP_FREE_CAP 65536ULL
 #define SQLPP_FREE_RET_CAP 4096ULL
+/* PackBits-style RLE codec for 4096-byte page payloads (memory only; no I/O).
+   Returns encoded length (>=0) or -1 when output does not fit. */
+int64_t sqlpp_page_encode(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len) {
+    if (src_len != 4096 || dst_len < 4160) return -1;
+    size_t i = 0, o = 0;
+    while (i < src_len) {
+        size_t run = 1;
+        while (i + run < src_len && run < 128 && src[i + run] == src[i]) ++run;
+        if (run >= 3) {
+            if (o + 2 > dst_len) return -1;
+            dst[o++] = (uint8_t)(127 + run); /* 0x80 | (run - 1) */
+            dst[o++] = src[i];
+            i += run;
+        } else {
+            size_t start = i;
+            size_t lit = 0;
+            while (i < src_len && lit < 128) {
+                if (i + 2 < src_len && src[i] == src[i + 1] && src[i] == src[i + 2]) break;
+                ++i;
+                ++lit;
+            }
+            if (lit == 0) {
+                if (o + 2 > dst_len) return -1;
+                dst[o++] = 0;
+                dst[o++] = src[i++];
+            } else {
+                if (o + 1 + lit > dst_len) return -1;
+                dst[o++] = (uint8_t)(lit - 1);
+                memcpy(dst + o, src + start, lit);
+                o += lit;
+            }
+        }
+    }
+    return (int64_t)o;
+}
+int32_t sqlpp_page_decode(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len) {
+    if (dst_len < 4096) return -1;
+    size_t pos = 0, at = 0;
+    while (pos < src_len) {
+        uint8_t ctrl = src[pos++];
+        size_t len = (size_t)(ctrl & 0x7fu) + 1;
+        if (at + len > 4096) return -1;
+        if ((ctrl & 0x80u) != 0) {
+            if (pos >= src_len) return -1;
+            uint8_t v = src[pos++];
+            memset(dst + at, v, len);
+        } else {
+            if (pos + len > src_len) return -1;
+            memcpy(dst + at, src + pos, len);
+            pos += len;
+        }
+        at += len;
+    }
+    return at == 4096 ? 0 : -1;
+}
 uint64_t sqlpp_shm_map(int32_t fd, uint64_t len) { if (fd < 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; void *p = mmap(NULL, (size_t)len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0); if (p == MAP_FAILED) return 0; return (uint64_t)(uintptr_t)p; }
 int32_t sqlpp_shm_unmap(uint64_t ptr, uint64_t len) { if (ptr == 0) return 0; if (len < SQLPP_SHM_LEN) len = SQLPP_SHM_LEN; munmap((void *)(uintptr_t)ptr, (size_t)len); return 0; }
 int32_t sqlpp_shm_init(uint64_t ptr) {

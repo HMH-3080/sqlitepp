@@ -11,6 +11,16 @@ releases.
 
 ### Added
 
+- Pass 7 phase 2 (framed page compression for lane + WAL-direct payloads):
+  PackBits-style RLE page codec (`sqlpp_page_encode`/`sqlpp_page_decode`) with
+  8-byte frame header and raw fallback; `LANE_VERSION` 3 stores compressed/raw
+  frames in lane files (offsets/records unchanged; logical lane quota/API bytes
+  preserved separately from physical cursor; checkpoint compaction re-encodes
+  retained versions); `WAL_FORMAT_VERSION` 2 stores framed `KIND_PAGE` payloads
+  for shared WAL-direct and non-shared `publish_tx` while legacy format 0/1 raw
+  WALs still replay. 10 s tmpfs lane bytes **49→12.8 MB**, run dir **69–77→41–42
+  MB**, ~3% short-run CPU trade-off; paired 60 s mixed **2,604 vs 2,266 req/s =
+  1.15× SQLite3 WAL**, max latency **29.4 vs 66.3 ms**; 157 Blood tests.
 - Pass 7 phase 1 (checkpoint latency, allocator space amplification, lane GC):
   connection-local reuse of unused shared page-id batch ids across transactions;
   global lane-byte footprint in shm v7 (layout size unchanged, reusing unused

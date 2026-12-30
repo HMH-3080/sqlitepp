@@ -1,9 +1,11 @@
 /// On-disk WAL v2 layout for Sqlite++.
 ///
 /// A WAL file is a 64-byte header followed by fixed 32-byte record headers, each
-/// followed by its payload. Page records (`KIND_PAGE`) carry one full 4096-byte
-/// page; commit records (`KIND_COMMIT`) carry no payload and seal every page
-/// record appended for the same transaction id. Transactions append only at
+/// followed by its payload. Format >= 2 page records (`KIND_PAGE`) carry a
+/// framed RLE-compressed or raw page payload (8-byte frame header + payload);
+/// legacy format 0/1 carries one raw 4096-byte page. Commit records
+/// (`KIND_COMMIT`) carry no payload and seal every page record appended for the
+/// same transaction id. Transactions append only at
 /// commit time under a short commit lock, so recovery replays a transaction only
 /// when its commit record is intact and cuts anything after the last commit.
 namespace sqlpp
@@ -20,7 +22,7 @@ priv const WAL_VERSION: u32 = 2
 /// reader refuses a readable header stamped above its own version instead of
 /// discarding a log whose records it may not interpret; zero means a legacy
 /// header written before the stamp existed.
-pub const WAL_FORMAT_VERSION: u64 = 1
+pub const WAL_FORMAT_VERSION: u64 = 2
 /// Little-endian u32 for the ASCII bytes `REC1`.
 priv const RECORD_MAGIC: u32 = 0x3143_4552
 const KIND_PAGE: u8 = 1
@@ -64,6 +66,7 @@ pub struct WalHeader {
     pub salt: u64
     pub base_txid: u64
     pub base_pages: u64
+    pub format: u64 = WAL_FORMAT_VERSION
 }
 
 @derive(Copy)
@@ -137,6 +140,7 @@ priv fn decode_wal_header(b: [u8]) -> Option<WalHeader> {
         salt: get_u64_le(b, 16),
         base_txid: get_u64_le(b, 24),
         base_pages: get_u64_le(b, 32),
+        format: get_u64_le(b, 44),
     })
 }
 

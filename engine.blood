@@ -48,6 +48,8 @@ pub shareable extern service ShmLockSys {
     fn ring_publish(ptr: u64, txid: u64, new_pages: u64, count: u64, p0: u64, o0: u64, l0: u64, c0: u64, p1: u64, o1: u64, l1: u64, c1: u64, p2: u64, o2: u64, l2: u64, c2: u64, p3: u64, o3: u64, l3: u64, c3: u64) -> i32 = "sqlpp_shm_ring_publish";
     fn ring_get_entry(ptr: u64, txid: u64, mut out: [u8]) -> i64 = "sqlpp_shm_ring_get_entry";
     fn fd_is_memory(fd: i32) -> i32 = "sqlpp_fd_is_memory";
+    fn page_encode(src: [u8], mut dst: [u8]) -> i64 = "sqlpp_page_encode";
+    fn page_decode(src: [u8], mut dst: [u8]) -> i32 = "sqlpp_page_decode";
     fn snap_claim(ptr: u64, hint: u64, epoch: u64, txid: u64, token: u64, pid: u64) -> u64 = "sqlpp_shm_snap_claim";
     fn snap_claim_safe(ptr: u64, hint: u64, epoch: u64, txid: u64, token: u64, pid: u64) -> u64 = "sqlpp_shm_snap_claim_safe";
     fn snap_release(ptr: u64, slot: u64, token: u64) -> i32 = "sqlpp_shm_snap_release";
@@ -106,8 +108,15 @@ priv const WAL_IDX_KIND_LANE: u64 = 3
 /// next slot id) followed by fixed sparse slots. Each open shared Engine owns
 /// one slot and stages dirty page payloads there without the global lock.
 priv const LANE_MAGIC: u64 = 0x314e_4c50_5051_4c53
-priv const LANE_VERSION: u64 = 2
+priv const LANE_VERSION: u64 = 3
 priv const LANE_HEADER_SIZE: u64 = 64
+/// Per-page lane frame header: magic + payload length. A compressed frame
+/// stores a PackBits-style RLE payload that expands to one PAGE_SIZE page; a
+/// raw frame stores the untrimmed PAGE_SIZE bytes (fallback for incompressible
+/// pages). Frame offsets are stored in lane records/versions unchanged.
+priv const PAGE_FRAME_HEADER: u64 = 8
+priv const PAGE_FRAME_MAGIC_RAW: u32 = 0x3157_4150
+priv const PAGE_FRAME_MAGIC_CMP: u32 = 0x3150_4d43
 priv const SHM_FILE_SIZE: u64 = 641032
 priv const SHM_META_MAGIC: u64 = 0x3154_454d_5050_5153
 priv const SHM_META_VERSION: u64 = 2
@@ -269,6 +278,9 @@ pub struct Engine {
     priv lanes_raw: i32
     priv lane_id: u64
     priv lane_cursor: u64
+    /// Logical (uncompressed) page bytes staged into this engine's lane since
+    /// the last checkpoint; used for quota accounting / Engine.lane_bytes().
+    priv lane_logical: u64
     priv lane_quota: u64
     priv epoch: u64
     /// Remaining page ids reserved from `<path>-alloc` by this connection's
@@ -309,6 +321,9 @@ pub struct Engine {
     priv prof_idx_write_ns: u64
     priv sync_mode: SyncMode
     priv wal_direct: bool
+    /// WAL record format generation active in memory (format >= 2 stores
+    /// framed/compressed page payloads; legacy 0/1 stores raw pages).
+    priv wal_format: u64
     /// Cached snapshot-registry slot to try first (avoids scanning 6 KiB per tx).
     priv snap_hint: u64
     /// Per-engine random seed so snapshot tokens stay unique across engines in
@@ -325,6 +340,7 @@ pub struct Engine {
     /// Main shared-lock time spent inside the most recent checkpoint (ns),
     /// excluding the unlocked main-materialization phase.
     priv ckpt_lock_ns: u64
+    priv frame_scratch: std.bytes.Bytes
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +382,12 @@ priv fn read_exact_raw(raw: i32, at: u64, len: u64) -> Vec<u8> needs { std.sys.F
     let b = std.bytes.Bytes.with_capacity(len)
     let got = read_into_raw(raw, at, len, mut b)?
     if got != len { fail Error.Corrupt }
+    b.into_vec()
+}
+
+priv fn read_at_most_raw(raw: i32, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    let _ = read_into_raw(raw, at, len, mut b)?
     b.into_vec()
 }
 
@@ -971,23 +993,81 @@ priv fn read_wal_page(e: view Engine, offset: u64) -> Vec<u8> needs { std.sys.Fs
     read_exact_raw(e.wal_raw, offset, PAGE_SIZE)?
 }
 
+/// Encodes one page frame into `out`: compressed when the RLE payload is
+/// smaller than the raw page, raw fallback otherwise.
+priv fn append_page_frame(src: [u8], mut out: std.bytes.Bytes, mut scratch: std.bytes.Bytes) needs { ShmLockSys } {
+    if src.len() != PAGE_SIZE { out.push_bytes(src); return }
+    let n = ShmLockSys.page_encode(src, mut scratch.slice_mut(0, scratch.len()))
+    if n >= 0 && n.to_u64() < PAGE_SIZE {
+        out.push_u32_le(PAGE_FRAME_MAGIC_CMP)
+        out.push_u32_le(n.to_u32())
+        out.push_bytes(scratch.view_range(0, n.to_u64()))
+    } else {
+        out.push_u32_le(PAGE_FRAME_MAGIC_RAW)
+        out.push_u32_le(PAGE_SIZE.to_u32())
+        out.push_bytes(src)
+    }
+}
+
+/// Expands a compressed frame payload back to a full PAGE_SIZE page.
+priv fn decode_page_frame(payload: [u8]) -> Vec<u8> needs { ShmLockSys } fails { Error } {
+    let b = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    let rc = ShmLockSys.page_decode(payload, mut b.slice_mut(0, b.len()))
+    if rc != 0 { fail Error.Corrupt }
+    b.into_vec()
+}
+
+priv fn read_frame_page(fd: i32, offset: u64) -> Vec<u8> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let max_len = PAGE_FRAME_HEADER + PAGE_SIZE
+    let raw = read_at_most_raw(fd, offset, max_len)?
+    if raw.len() < PAGE_FRAME_HEADER { fail Error.Corrupt }
+    let hv = raw.view_of()
+    let magic: u32 = chk_u32(hv, 0)
+    let plen: u64 = chk_u32(hv, 4).to_u64()
+    if plen > PAGE_SIZE || PAGE_FRAME_HEADER + plen > raw.len() { fail Error.Corrupt }
+    if magic == PAGE_FRAME_MAGIC_RAW {
+        if plen != PAGE_SIZE { fail Error.Corrupt }
+        let out: Vec<u8> = []
+        let j: u64 = 0
+        while j < PAGE_SIZE {
+            out.push(raw[PAGE_FRAME_HEADER + j])
+            j += 1
+        }
+        out
+    } else if magic == PAGE_FRAME_MAGIC_CMP {
+        let payload_slice = raw.view_of()[PAGE_FRAME_HEADER..PAGE_FRAME_HEADER + plen]
+        decode_page_frame(payload_slice)?
+    } else {
+        fail Error.Corrupt
+    }
+}
+
+priv fn read_lane_page(e: view Engine, v: Version) -> Vec<u8> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let fd: i32 = if v.lane_id == e.lane_id {
+        e.lanes_raw
+    } else {
+        match e.lane_fds.get_view(v.lane_id) {
+            .Some(f) => f,
+            .None => fail Error.Corrupt,
+        }
+    }
+    read_frame_page(fd, v.offset)?
+}
+
 priv fn read_version_page(e: view Engine, v: Version) -> Vec<u8> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if v.lane_id != 0 {
-        let data: Vec<u8> = if v.lane_id == e.lane_id {
-            read_exact_raw(e.lanes_raw, v.offset, PAGE_SIZE)?
-        } else {
-            match e.lane_fds.get_view(v.lane_id) {
-                .Some(fd) => read_exact_raw(fd, v.offset, PAGE_SIZE)?,
-                .None => fail Error.Corrupt,
-            }
-        }
+        let data = read_lane_page(e, v)?
         if v.crc != 0 {
             let got: u32 = std.hash.crc32(data)
             if got != v.crc { fail Error.Corrupt }
         }
         return data
     }
-    let data = read_wal_page(e, v.offset)?
+    let data: Vec<u8> = if e.wal_format >= 2 {
+        read_frame_page(e.wal_raw, v.offset)?
+    } else {
+        read_wal_page(e, v.offset)?
+    }
     if v.crc != 0 {
         let got: u32 = std.hash.crc32(data)
         if got != v.crc { fail Error.Corrupt }
@@ -1369,12 +1449,17 @@ priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64, verify_pages
         }
         if head.kind == KIND_PAGE || head.kind == KIND_LANE {
             let is_lane = head.kind == KIND_LANE
-            let payload_len: u64 = if is_lane { 24 } else { PAGE_SIZE }
-            if head.len != payload_len.to_u32() { break }
+            let framed = !is_lane && e.wal_format >= 2
+            if is_lane {
+                if head.len != 24 { break }
+            } else if framed {
+                if head.len < PAGE_FRAME_HEADER.to_u32() || head.len > (PAGE_FRAME_HEADER + PAGE_SIZE).to_u32() { break }
+            } else if head.len != PAGE_SIZE.to_u32() {
+                break
+            }
+            let payload_len: u64 = if is_lane { 24 } else { head.len.to_u64() }
             let payload_at: u64 = pos + RECORD_HEADER_SIZE
             if payload_at + payload_len > wal_size { break }
-            // txid <= last_txid is a stale record left after a checkpoint
-            // header rewrite (crash before WAL truncation): treat as torn tail.
             if head.txid <= e.last_txid { break }
             if pending.len() > 0 && pending_txid != head.txid { break }
             if is_lane {
@@ -1387,14 +1472,14 @@ priv fn scan_wal_from(mut e: Engine, start_pos: u64, wal_size: u64, verify_pages
                 pos = payload_at + 24
             } else {
                 if verify_pages {
-                    let payload = std.bytes.Bytes.with_capacity(PAGE_SIZE)
-                    let got_p = read_into_raw(e.wal_raw, payload_at, PAGE_SIZE, mut payload)?
-                    if got_p != PAGE_SIZE { break }
+                    let payload = std.bytes.Bytes.with_capacity(payload_len)
+                    let got_p = read_into_raw(e.wal_raw, payload_at, payload_len, mut payload)?
+                    if got_p != payload_len { break }
                     if !record_crc_ok(hdr.view_of(), head, payload.view_of()) { break }
                 }
                 pending_txid = head.txid
                 pending.push(PendingPage { page: head.page_no, offset: payload_at, lane_id: 0, crc: 0 })
-                pos = payload_at + PAGE_SIZE
+                pos = payload_at + payload_len
             }
         } else if head.kind == KIND_COMMIT {
             if head.len != 0 { break }
@@ -1456,9 +1541,16 @@ priv fn scan_wal_headers_buffered(mut e: Engine, start_pos: u64, wal_size: u64, 
             }
             if head.kind == KIND_PAGE || head.kind == KIND_LANE {
                 let is_lane = head.kind == KIND_LANE
-                let rec_size: u64 = if is_lane { RECORD_HEADER_SIZE + 24 } else { RECORD_HEADER_SIZE + PAGE_SIZE }
-                let need_len: u64 = if is_lane { 24 } else { PAGE_SIZE }
-                if head.len != need_len.to_u32() { stop = true; break }
+                let framed = !is_lane && e.wal_format >= 2
+                if is_lane {
+                    if head.len != 24 { stop = true; break }
+                } else if framed {
+                    if head.len < PAGE_FRAME_HEADER.to_u32() || head.len > (PAGE_FRAME_HEADER + PAGE_SIZE).to_u32() { stop = true; break }
+                } else if head.len != PAGE_SIZE.to_u32() {
+                    stop = true; break
+                }
+                let need_len: u64 = if is_lane { 24 } else { head.len.to_u64() }
+                let rec_size: u64 = RECORD_HEADER_SIZE + need_len
                 if local + rec_size > got { stop = true; break }
                 if head.txid <= e.last_txid { stop = true; break }
                 if pending.len() > 0 && pending_txid != head.txid { stop = true; break }
@@ -1530,6 +1622,7 @@ priv fn reset_wal_to_main(mut e: Engine, db_pages: u64) needs { std.sys.Fs, ShmL
     write_at_raw(e.wal_raw, 0, header.view_of())?
     truncate_raw(e.wal_raw, WAL_HEADER_SIZE)?
     sync_raw(e.wal_raw)?
+    e.wal_format = WAL_FORMAT_VERSION
 }
 
 priv fn init_engine(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error } {
@@ -1574,6 +1667,7 @@ priv fn init_engine(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Erro
     e.salt = header.salt
     e.base_txid = header.base_txid
     e.base_pages = header.base_pages
+    e.wal_format = header.format
     e.last_txid = header.base_txid
     e.page_count = header.base_pages
     e.wal_end = WAL_HEADER_SIZE
@@ -1796,16 +1890,18 @@ priv fn refresh_locked(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { E
         .Some(h) => h,
         .None => fail Error.Corrupt,
     }
-    if header.salt != e.salt || header.base_txid != e.base_txid || header.base_pages != e.base_pages {
+    if header.salt != e.salt || header.base_txid != e.base_txid || header.base_pages != e.base_pages || header.format != e.wal_format {
         e.salt = header.salt
         e.base_txid = header.base_txid
         e.base_pages = header.base_pages
+        e.wal_format = header.format
         e.last_txid = header.base_txid
         e.page_count = header.base_pages
         e.versions.clear()
         e.sizes.clear()
         e.wal_end = WAL_HEADER_SIZE
         e.lane_cursor = 0
+        e.lane_logical = 0
         close_lane_fds(mut e)
         if e.shared { e.epoch = shm_epoch(e)? }
         let _ = scan_wal_headers_buffered(mut e, WAL_HEADER_SIZE, wal_size, true)?
@@ -1886,6 +1982,7 @@ priv fn init_lanes(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { Error
     e.lanes_raw = own
     e.lane_id = lid
     e.lane_cursor = 0
+    e.lane_logical = 0
 }
 
 /// Allocates the next monotonic lane id from `<path>-lanes` (caller holds the
@@ -1930,6 +2027,7 @@ priv fn rotate_own_lane(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails { 
     e.lanes_raw = fd
     e.lane_id = lid
     e.lane_cursor = 0
+    e.lane_logical = 0
     if old >= 0 { std.sys.close_quiet(std.os.from_raw(old)) }
 }
 
@@ -2154,6 +2252,7 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         lanes_raw,
         lane_id: 0,
         lane_cursor: 0,
+        lane_logical: 0,
         lane_quota: DEFAULT_LANE_QUOTA,
         epoch: 0,
         alloc_spare_next: 0,
@@ -2189,6 +2288,7 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         prof_idx_write_ns: 0,
         sync_mode: SyncMode.Full,
         wal_direct: auto_wal_direct,
+        wal_format: WAL_FORMAT_VERSION,
         snap_hint: SNAP_SLOTS,
         snap_seed: ShmLockSys.random_u64() | 1u64,
         deferred_idx_off: 0,
@@ -2198,6 +2298,7 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         stat_conflict_commits: 0,
         last_tx_cache: .None,
         ckpt_lock_ns: 0,
+        frame_scratch: std.bytes.Bytes.zeroed(4160),
     }
     let setup: Result<(), Error> = try {
         if shared {
@@ -2333,7 +2434,7 @@ pub fn Engine.base_txid(e: view Engine) -> u64 { e.base_txid }
 pub fn Engine.committed_pages(e: view Engine) -> u64 { e.page_count }
 
 /// Bytes staged in this engine's own lane file since its last checkpoint.
-pub fn Engine.lane_bytes(e: view Engine) -> u64 { e.lane_cursor }
+pub fn Engine.lane_bytes(e: view Engine) -> u64 { e.lane_logical }
 
 /// Current global WAL auto-checkpoint quota in bytes (0 disables it).
 pub fn Engine.lane_quota(e: view Engine) -> u64 { e.lane_quota }
@@ -3086,7 +3187,7 @@ priv fn patch_prebuilt_record_crc(mut b: std.bytes.Bytes, rec_at: u64, payload_l
     b.put_u32_le(rec_at + 28, crc)
 }
 
-priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, crcs: Vec<u32>, new_pages: u64, force_wal_pages: bool, has_prebuilt: bool, move prebuilt_data: Vec<u8>, prebuilt_recs: Vec<u64>, prebuilt_crcs: Vec<u32>) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, lane_end_off: u64, crcs: Vec<u32>, new_pages: u64, force_wal_pages: bool, has_prebuilt: bool, move prebuilt_data: Vec<u8>, prebuilt_recs: Vec<u64>, prebuilt_crcs: Vec<u32>) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let resolved = resolve_conflicts(e, mut tx)?
     let cache_out = std.mem.replace(mut tx.cache, PageCache.new())
     e.last_tx_cache = .Some(move cache_out)
@@ -3117,7 +3218,8 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         for i in 0..pub_pages.len() {
             let rec_at = prebuilt_recs[i]
             batch.put_u64_le(rec_at + 8, txid)
-            patch_prebuilt_record_crc(mut batch, rec_at, PAGE_SIZE)
+            let payload_len = chk_u32(batch.view_range(rec_at + 24, rec_at + 28), 0).to_u64()
+            patch_prebuilt_record_crc(mut batch, rec_at, payload_len)
         }
         let commit_at = batch.len() - RECORD_HEADER_SIZE
         batch.put_u64_le(commit_at + 8, txid)
@@ -3148,14 +3250,24 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
                 if i < crcs.len() { final_crcs.push(crcs[i]) } else { final_crcs.push(0u32) }
             }
         }
-        let per_page: u64 = if use_wal_pages { RECORD_HEADER_SIZE + PAGE_SIZE } else { RECORD_HEADER_SIZE + 24 }
+        let wal_framed = e.wal_format >= 2
+        let per_page: u64 = if use_wal_pages {
+            if wal_framed { RECORD_HEADER_SIZE + PAGE_FRAME_HEADER + PAGE_SIZE } else { RECORD_HEADER_SIZE + PAGE_SIZE }
+        } else { RECORD_HEADER_SIZE + 24 }
         batch = std.bytes.Bytes.with_capacity(pub_pages.len() * per_page + RECORD_HEADER_SIZE)
         if use_wal_pages {
+            let frame = std.bytes.Bytes.with_capacity(PAGE_FRAME_HEADER + PAGE_SIZE)
             for i in 0..pub_pages.len() {
                 let payload_at: u64 = start + batch.len() + RECORD_HEADER_SIZE
                 used_offsets.push(payload_at)
                 match tx.dirty.get_view(pub_pages[i]) {
-                    .Some(data) => append_page_record(mut batch, txid, pub_pages[i], data.view_of()),
+                    .Some(data) => if wal_framed {
+                        frame.clear()
+                        append_page_frame(data.view_of(), mut frame, mut e.frame_scratch)
+                        append_page_record(mut batch, txid, pub_pages[i], frame.view_of())
+                    } else {
+                        append_page_record(mut batch, txid, pub_pages[i], data.view_of())
+                    },
                     .None => {},
                 }
             }
@@ -3232,9 +3344,11 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
     }
     shm_publish(e)
     if !use_wal_pages && pub_pages.len() > 0 {
-        e.lane_cursor = offsets[0] + pub_pages.len() * PAGE_SIZE
+        e.lane_cursor = lane_end_off
+        let logical = pub_pages.len() * PAGE_SIZE
+        e.lane_logical += logical
         if e.shm_ptr != 0 {
-            let _ = ShmLockSys.lane_add(e.shm_ptr, pub_pages.len() * PAGE_SIZE)
+            let _ = ShmLockSys.lane_add(e.shm_ptr, logical)
         }
     }
     .Committed { txid }
@@ -3260,15 +3374,23 @@ priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std
         .None => if tx.max_page > e.page_count { tx.max_page } else { e.page_count },
     }
     let start: u64 = e.wal_end
-    let per_page: u64 = RECORD_HEADER_SIZE + PAGE_SIZE
+    let wal_framed = e.wal_format >= 2
+    let per_page: u64 = if wal_framed { RECORD_HEADER_SIZE + PAGE_FRAME_HEADER + PAGE_SIZE } else { RECORD_HEADER_SIZE + PAGE_SIZE }
     let batch = std.bytes.Bytes.with_capacity(dirty_pages.len() * per_page + RECORD_HEADER_SIZE)
+    let frame = std.bytes.Bytes.with_capacity(PAGE_FRAME_HEADER + PAGE_SIZE)
     let offsets: Vec<u64> = []
     for i in 0..dirty_pages.len() {
         let p = dirty_pages[i]
         let record_at: u64 = start + batch.len()
         offsets.push(record_at + RECORD_HEADER_SIZE)
         match tx.dirty.get_view(p) {
-            .Some(data) => append_page_record(mut batch, txid, p, data.view_of()),
+            .Some(data) => if wal_framed {
+                frame.clear()
+                append_page_frame(data.view_of(), mut frame, mut e.frame_scratch)
+                append_page_record(mut batch, txid, p, frame.view_of())
+            } else {
+                append_page_record(mut batch, txid, p, data.view_of())
+            },
             .None => {},
         }
     }
@@ -3351,6 +3473,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let dirty_pages: Vec<u64> = tx.dirty.keys()
         let page_bytes: u64 = dirty_pages.len() * PAGE_SIZE
         let lane_start = e.lane_cursor
+        let lane_end_off: u64 = lane_start
         let crcs: Vec<u32> = []
         let offsets: Vec<u64> = []
         let mut_t_after_write = t_stage0
@@ -3359,7 +3482,10 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let prebuilt_crcs: Vec<u32> = []
         let has_prebuilt = false
         if e.wal_direct && dirty_pages.len() > 0 {
-            let pb = std.bytes.Bytes.with_capacity(dirty_pages.len() * (RECORD_HEADER_SIZE + PAGE_SIZE) + RECORD_HEADER_SIZE)
+            let wal_framed = e.wal_format >= 2
+            let pb_cap_per: u64 = if wal_framed { RECORD_HEADER_SIZE + PAGE_FRAME_HEADER + PAGE_SIZE } else { RECORD_HEADER_SIZE + PAGE_SIZE }
+            let pb = std.bytes.Bytes.with_capacity(dirty_pages.len() * pb_cap_per + RECORD_HEADER_SIZE)
+            let frame = std.bytes.Bytes.with_capacity(PAGE_FRAME_HEADER + PAGE_SIZE)
             let recs: Vec<u64> = []
             let pcrcs: Vec<u32> = []
             let ok = true
@@ -3368,7 +3494,13 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
                     .Some(data) => {
                         recs.push(pb.len())
                         pcrcs.push(std.hash.crc32(data.view_of()))
-                        append_page_record(mut pb, 0u64, dirty_pages[i], data.view_of())
+                        if wal_framed {
+                            frame.clear()
+                            append_page_frame(data.view_of(), mut frame, mut e.frame_scratch)
+                            append_page_record(mut pb, 0u64, dirty_pages[i], frame.view_of())
+                        } else {
+                            append_page_record(mut pb, 0u64, dirty_pages[i], data.view_of())
+                        }
                     },
                     .None => { ok = false },
                 }
@@ -3387,12 +3519,14 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
             for i in 0..dirty_pages.len() {
                 match tx.dirty.get_view(dirty_pages[i]) {
                     .Some(data) => {
-                        stage.push_bytes(data.view_of())
+                        offsets.push(lane_start + stage.len())
                         crcs.push(std.hash.crc32(data.view_of()))
+                        append_page_frame(data.view_of(), mut stage, mut e.frame_scratch)
                     },
-                    .None => {},
+                    .None => { offsets.push(lane_start + stage.len()) },
                 }
             }
+            lane_end_off = lane_start + stage.len()
             let staged: Option<Error> = try {
                 write_at_raw(e.lanes_raw, lane_start, stage.view_of())?
                 .None
@@ -3429,9 +3563,6 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
                 e.prof_lane_sync_ns += ShmLockSys.now_ns() - mut_t_after_write
             }
         }
-        for i in 0..dirty_pages.len() {
-            offsets.push(lane_start + i * PAGE_SIZE)
-        }
         }
         let t_lock0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
         shared_lock(e)?
@@ -3461,7 +3592,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let prev_end = e.wal_end
         let t_pub0 = if e.prof_enabled { ShmLockSys.now_ns() } else { 0u64 }
         let outcome_res: Result<CommitOutcome, Error> = try {
-            .Ok(publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, crcs, new_pages, force_wal_pages, has_prebuilt, prebuilt_data, prebuilt_recs, prebuilt_crcs)?)
+            .Ok(publish_lane_tx(mut e, move tx, dirty_pages, offsets, e.lane_id, lane_end_off, crcs, new_pages, force_wal_pages, has_prebuilt, prebuilt_data, prebuilt_recs, prebuilt_crcs)?)
         } catch { err => {
             let _ = snap_release(e, slot, token)
             shared_unlock(e)
@@ -3471,7 +3602,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let commit_epoch = e.epoch
         let commit_end = e.wal_end
         if outcome is .Committed {
-            if e.wal_direct { e.lane_cursor += page_bytes }
+            if e.wal_direct { e.lane_logical += page_bytes }
             if e.sync_mode is .Full { let _ = ShmLockSys.sync_register(e.shm_ptr, commit_epoch, prev_end, commit_end) }
         }
         if e.prof_enabled { e.prof_publish_ns += ShmLockSys.now_ns() - t_pub0 }
@@ -3583,6 +3714,7 @@ priv fn finish_full_checkpoint(mut e: Engine, target: u64, target_pages: u64) ->
     e.base_txid = target
     e.base_pages = target_pages
     e.page_count = target_pages
+    e.wal_format = WAL_FORMAT_VERSION
     e.wal_end = WAL_HEADER_SIZE
     e.versions.clear()
     e.sizes.clear()
@@ -3654,6 +3786,7 @@ priv fn finish_incremental_checkpoint(mut e: Engine, horizon: u64, horizon_pages
     let new_lane_fd = open_file_raw(new_lane_path, .ReadWriteCreate)?
     truncate_raw(new_lane_fd, 0)?
     let lane_buf = std.bytes.Bytes.with_capacity(0)
+    let frame_scratch = std.bytes.Bytes.zeroed(4160)
     let tx_pages: Map<u64, Vec<u64>> = Map.new()
     let retained: u64 = 0
     let pages_vec: Vec<u64> = e.versions.keys()
@@ -3669,7 +3802,7 @@ priv fn finish_incremental_checkpoint(mut e: Engine, horizon: u64, horizon_pages
             if v.txid > horizon {
                 let data = read_version_page(e, v)?
                 let newoff = lane_buf.len()
-                lane_buf.push_bytes(data.view_of())
+                append_page_frame(data.view_of(), mut lane_buf, mut frame_scratch)
                 keep.push(Version { txid: v.txid, offset: newoff, lane_id: new_lane_id, crc: v.crc })
                 add_tx_page(mut tx_pages, v.txid, pg)
                 retained += 1
@@ -3745,6 +3878,7 @@ priv fn finish_incremental_checkpoint(mut e: Engine, horizon: u64, horizon_pages
     e.salt = new_salt
     e.base_txid = horizon
     e.base_pages = horizon_pages
+    e.wal_format = WAL_FORMAT_VERSION
     e.sizes = new_sizes
     e.wal_end = batch.len()
     e.lane_cursor = 0
@@ -3796,7 +3930,7 @@ priv fn finish_incremental_checkpoint(mut e: Engine, horizon: u64, horizon_pages
         let nep = shm_epoch(e)? + 1
         shm_set_checkpoint(e, horizon, horizon_pages, nep, new_lane_id)?
         e.epoch = nep
-        if e.shm_ptr != 0 { let _ = ShmLockSys.lane_set(e.shm_ptr, lane_buf.len()) }
+        if e.shm_ptr != 0 { let _ = ShmLockSys.lane_set(e.shm_ptr, retained * PAGE_SIZE) }
     }
     .Done { txid: horizon, pages: horizon_pages }
 }
