@@ -255,7 +255,7 @@ python3 examples/web/loadtest.py --app express --workers 16 --vus 3000 --duratio
 
 Recorded NVMe runs:
 - Express: Sqlite++ **13,199 requests / 2,028 req/s**, 0 failed checks, avg 1.15 s, p95 5.16 s, 2,637 orders, PASS; SQLite3 5,225 requests / 601 req/s, 12 failed checks (0.22%), avg 3.33 s, p95 5.97 s, 1,042 orders, PASS.
-- FastAPI (latest 2026-12-28 60 s run, 10,000 accounts): Sqlite++ **99,050 requests / 1,580 req/s**, 0 failed, avg 1.82 s, p95 3.21 s, max 6.57 s, 20,452 orders, PASS; SQLite3 20,678 requests / 280 req/s, 0 failed, avg 9.55 s, p95 23.19 s, max 35.90 s, 5,016 orders, PASS. A paired Phase 1-library control measured 1,502 req/s on the same host/time, confirming the lower absolute rate vs P1c's 2,012/285 is host drift. Express above is the earlier 5 s recorded run.
+- FastAPI (latest 2026-12-30 60 s run, 10,000 accounts): Sqlite++ **145,045 requests / 2,351 req/s**, 0 failed, avg 1.24 s, p95 2.26 s, max 4.74 s, 29,382 orders, PASS; SQLite3 21,545 requests / 291 req/s, 0 failed, avg 9.32 s, p95 24.18 s, max 48.37 s, 4,814 orders, PASS. Previous 2026-12-28 run: 99,050 / 1,580 vs 20,678 / 280 (5.64×). Express above is the earlier 5 s recorded run.
 Both exceed k6's p95<1.5s threshold because 3,000 VUs saturate the 12-core host
 (stress/contention example, not latency SLO).
 
@@ -275,12 +275,13 @@ CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
   --seed 42 --dir /path/on/NVMe
 ```
 
-Latest NVMe run (2026-12-28), 60 s window with enlarged dataset (5,000
-accounts / 1,000 products / 5,000 seed orders): Sqlite++ **857 req/s**
-(54,854 requests), p50 3.24 s, p95 **5.78 s**, max 10.46 s, retries 2,166 vs
-SQLite3 Go 322 req/s (22,304 requests), p50 6.28 s, p95 25.53 s, max 66.53 s
-(2.67× throughput / 4.42× lower p95); all invariants OK, 0 failures, temp
-files cleaned up. Previous 2026-12-27 run recorded 975 vs 325 (3.00×). Earlier shorter refreshes recorded 1,914–2,364 vs 410–452 req/s
+Latest NVMe run (2026-12-30, post-Pass-7/8), 60 s window with enlarged dataset (5,000
+accounts / 1,000 products / 5,000 seed orders): Sqlite++ **1,706 req/s**
+(106,123 requests), p50 1.69 s, p95 **2.40 s**, p99 3.72 s, max 5.18 s,
+retries 4,231 vs SQLite3 Go 291 req/s (20,255 requests), p50 7.13 s, p95
+27.88 s, p99 40.56 s, max 67.97 s (5.86× throughput / 11.62× lower p95 /
+13.11× lower max); all invariants OK, 0 failures, temp files cleaned up.
+Previous 2026-12-28 run recorded 857 vs 322 (2.67×); 2026-12-27 975 vs 325 (3.00×). Earlier shorter refreshes recorded 1,914–2,364 vs 410–452 req/s
 (4.28–5.77×); variance is host noise.
 Before pass 1 the same harness gave 911 req/s / p95 4.86 s. Composite prefix
 join micro read 151 µs → 17.7 µs; the read-path pass (`perf/read-gap`) later cut

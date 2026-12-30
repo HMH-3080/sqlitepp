@@ -11,6 +11,14 @@ releases.
 
 ### Added
 
+- 60-second NVMe app panel refresh (2026-12-30, post-Pass-7/8, seed 42):
+  Python mixed OLTP **1,552 vs 343 req/s = 4.52×** (previous 1,074/276 =
+  3.89×; p95 16.72 vs 95.46 ms, 0 failures); Go direct stress **1,706 vs
+  291 req/s = 5.86×** (previous 857/322 = 2.67×; p95 2.40 vs 27.88 s, max
+  5.18 vs 67.97 s); FastAPI strong stress **145,045 vs 21,545 requests =
+  2,351 vs 291 req/s = 8.07×** (previous 1,580/280 = 5.64×; avg/p95/max
+  1.24/2.26/4.74 s vs 9.32/24.18/48.37 s; 0 failed, balance/checkpoint/
+  backup PASS). README/examples/web/go-stress/site benchmark tabs updated.
 - Pass 8 phase 2 (resource limits / backpressure / snapshot capacity):
   expanded lock-free snapshot registry capacity to **16,384** slots in shm
   (fallback file registry expanded to 1,024 slots; shm magic/layout bumped and

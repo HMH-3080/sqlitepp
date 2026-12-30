@@ -18,21 +18,21 @@ CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go run . --engine both \
   --seed 42 --dir /path/on/NVMe
 ```
 
-## Local NVMe results (latest refresh 2026-12-28)
+## Local NVMe results (latest refresh 2026-12-30, post-Pass-7/8)
 
-Encrypted btrfs, zstd:3, ~88% full; 12 logical cores. 16 writers × **3,000**
-client goroutines, **60 s** requested window; all invariants OK, 0 failures,
-temp files removed (0 leftover; ~28 GiB free):
+Encrypted btrfs, 12 logical cores. 16 writers × **3,000** client goroutines,
+**60 s** requested window; all invariants OK, 0 failures, temp files removed:
 
 | engine | req/s | requests | reads/writes | retries | p50 | p95 | p99 | max | invariant |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Sqlite++ | **857** | 54,854 | 30,157 / 24,697 | 2,166 | 3.24 s | **5.78 s** | 7.41 s | **10.46 s** | OK |
-| SQLite3 Go | 322 | 22,304 | 12,338 / 9,966 | 5 | 6.28 s | 25.53 s | 38.01 s | 66.53 s | OK |
-| ratio | **2.67×** | | | | | **4.42× lower** | | **6.36× lower** | |
+| Sqlite++ | **1,706** | 106,123 | 58,143 / 47,980 | 4,231 | 1.69 s | **2.40 s** | 3.72 s | **5.18 s** | OK |
+| SQLite3 Go | 291 | 20,255 | 11,153 / 9,102 | 6 | 7.13 s | 27.88 s | 40.56 s | 67.97 s | OK |
+| ratio | **5.86×** | | | | | **11.62× lower** | 10.91× lower | **13.11× lower** | |
 
-Previous 2026-12-27 refresh recorded 975 vs 325 req/s (3.00×, p95 4.73 vs
-25.68 s). Earlier shorter refreshes recorded 1,914–2,364 vs 410–452 req/s
-(4.28–5.77×); host variance on this noisy encrypted btrfs volume is ~±7–15%.
+Previous 2026-12-28 refresh recorded 857 vs 322 req/s (2.67×, p95 5.78 vs
+25.53 s); 2026-12-27 recorded 975 vs 325 (3.00×). Earlier shorter refreshes
+recorded 1,914–2,364 vs 410–452 req/s; host variance on this noisy encrypted
+btrfs volume is ~±7–15%.
 
 History: before pass 1 the same harness gave Sqlite++ **911 req/s**, p95 4.86 s,
 retries 953 (2.12× vs SQLite3 Go 429 req/s). Pass 1 (catalog/session caches,
