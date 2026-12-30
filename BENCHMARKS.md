@@ -2206,3 +2206,25 @@ Blood tests**, differential 85 statements × 4 seeds, 23 Python + 10 Node + 11 G
 driver tests, C ABI examples and header identical, tmpfs soak (8 workers × 2 s:
 29,373 commits, balance conserved), `perf_gate` PASS (**7,701 req/s** vs min
 600), site build unchanged.
+
+
+#### Pass 7 phase 2 NVMe validation (2026-12-30)
+
+Quick paired rerun on the local encrypted-btrfs NVMe workspace
+(`/home/hmh/sqlpp-nvme-bench`, 12-core host; NVMe spread/noise is high, VM/fsync
+stalls produce multi-second max outliers in both engines):
+
+- **WAL-direct write amplification (`SQLPP_QUOTA=0`, 12 workers × 10 s, seed
+  42):** pre-phase-2 binary (raw 4 KiB page records) wrote **214.9 MB** WAL for
+  9,227 writes = **23.3 KB/write**; current framed/compressed binary wrote
+  **76.0 MB** for 8,404 writes = **9.0 KB/write** (**~2.6× fewer WAL bytes per
+  write**). Host throughput on these short runs varied (~1,850–2,050 req/s), so
+  the per-write ratio is the meaningful number.
+- **Paired mixed OLTP vs SQLite3 WAL (12 workers × 30 s, seed 42, startup
+  excluded):** Sqlite++ **1,468 req/s** vs SQLite3 **306 req/s = 4.80×**;
+  combined p50/p95 5.71/19.17 ms vs 2.65/26.77 ms; max latency 4,107 ms vs
+  10,754 ms; read p50/p95 0.36/6.78 ms vs 0.04/2.81 ms; write p50/p95
+  12.68/23.64 ms vs 4.81/236.51 ms; retries/conflicts 57 vs 8 busy retries;
+  0 failures, invariants OK. This confirms no real-disk regression from framed
+  WAL-direct compression; absolute rates remain noisy on this host (documented
+  ±15% NVMe spread).
