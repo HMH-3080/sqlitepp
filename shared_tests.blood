@@ -852,14 +852,14 @@ test "shm lock recovers from a dead owner pid" {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-dead")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "lock.shm")?
-        let initb = std.bytes.Bytes.zeroed(641032)
+        let initb = std.bytes.Bytes.zeroed(SHM_FILE_SIZE)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         let raw = std.os.into_raw(move fd)
         defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, 641032)
+        let ptr = ShmLockSys.map(raw, SHM_FILE_SIZE)
         assert ptr != 0
-        defer { let _ = ShmLockSys.unmap(ptr, 641032) }
+        defer { let _ = ShmLockSys.unmap(ptr, SHM_FILE_SIZE) }
         let _ = ShmLockSys.init(ptr)
         assert ShmLockSys.lock(ptr) == 0
         assert ShmLockSys.unlock(ptr) == 0
@@ -1005,14 +1005,14 @@ test "shm snapshot registry: lock-free claim/release, epoch and checkpoint guard
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-snap-lf")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "snap.shm")?
-        let initb = std.bytes.Bytes.zeroed(641032)
+        let initb = std.bytes.Bytes.zeroed(SHM_FILE_SIZE)
         let _ = std.sys.Fs.write(path, initb.into_vec())?
         let fd = std.sys.Fs.open(path, .ReadWrite)?
         let raw = std.os.into_raw(move fd)
         defer std.sys.close_quiet(std.os.from_raw(raw))
-        let ptr = ShmLockSys.map(raw, 641032)
+        let ptr = ShmLockSys.map(raw, SHM_FILE_SIZE)
         assert ptr != 0
-        defer { let _ = ShmLockSys.unmap(ptr, 641032) }
+        defer { let _ = ShmLockSys.unmap(ptr, SHM_FILE_SIZE) }
         let _ = ShmLockSys.init(ptr)
         let pid = std.os.current_pid().to_u64()
 
@@ -1062,7 +1062,7 @@ test "shm snapshot registry: lock-free claim/release, epoch and checkpoint guard
         // release in two halves, reclaim, then release everything cleanly.
         let slots: Vec<u64> = []
         let k: u64 = 0
-        while k < 1024 {
+        while k < SNAP_SHM_SLOTS {
             let sl = ShmLockSys.snap_claim_safe(ptr, k, 1, 1000 + k, 10000 + k, pid)
             assert sl != std.u64.MAX && sl != std.u64.MAX - 1
             slots.push(sl)
@@ -1072,22 +1072,23 @@ test "shm snapshot registry: lock-free claim/release, epoch and checkpoint guard
         assert full == std.u64.MAX
         assert ShmLockSys.snap_min_active(ptr) == 1000
         assert ShmLockSys.snap_any_active(ptr) == 1
+        let half: u64 = SNAP_SHM_SLOTS / 2
         let j: u64 = 0
-        while j < 512 {
+        while j < half {
             assert ShmLockSys.snap_release(ptr, slots[j], 10000 + j) == 0
             j += 1
         }
-        assert ShmLockSys.snap_min_active(ptr) == 1512
+        assert ShmLockSys.snap_min_active(ptr) == 1000 + half
         let k2: u64 = 0
-        while k2 < 512 {
+        while k2 < half {
             let sl2 = ShmLockSys.snap_claim_safe(ptr, 0, 1, 2000 + k2, 20000 + k2, pid)
             assert sl2 != std.u64.MAX && sl2 != std.u64.MAX - 1
             slots[k2] = sl2
             k2 += 1
         }
         let j2: u64 = 0
-        while j2 < 1024 {
-            let tok = if j2 < 512 { 20000 + j2 } else { 10000 + j2 }
+        while j2 < SNAP_SHM_SLOTS {
+            let tok = if j2 < half { 20000 + j2 } else { 10000 + j2 }
             assert ShmLockSys.snap_release(ptr, slots[j2], tok) == 0
             j2 += 1
         }
@@ -1118,9 +1119,9 @@ test "shared engines: lock-free read fast path stays epoch-safe across checkpoin
         let shm_fd = std.sys.Fs.open("$path-shm", .ReadWrite)?
         let shm_raw = std.os.into_raw(move shm_fd)
         defer std.sys.close_quiet(std.os.from_raw(shm_raw))
-        let shm_ptr = ShmLockSys.map(shm_raw, 641032)
+        let shm_ptr = ShmLockSys.map(shm_raw, SHM_FILE_SIZE)
         assert shm_ptr != 0
-        defer { let _ = ShmLockSys.unmap(shm_ptr, 641032) }
+        defer { let _ = ShmLockSys.unmap(shm_ptr, SHM_FILE_SIZE) }
 
         // e2 is current: this read takes the lock-free pin fast path.
         let old_reader = e2.begin_read()?
@@ -1870,6 +1871,97 @@ test "online backup snapshots latest committed state while another connection ho
             Db.close(move db2)
             Db.close(move db1)
             round += 1
+        }
+    }
+}
+
+
+test "resource quotas reject oversized transactions and page growth with Error.Quota" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-quota")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+        // Dirty-page quota: a 2-page transaction is rejected and releases its
+        // snapshot/free claims so the connection remains usable.
+        Engine.set_tx_quota_pages(mut e, 1)
+        let tx = e.begin_write(.Snapshot)?
+        tx.write(1, t_page(71).view_of())?
+        tx.write(2, t_page(72).view_of())?
+        let tx_res: Result<CommitOutcome, Error> = try { .Ok(e.commit(move tx)?) } catch { err => .Err(err) }
+        match tx_res {
+            .Err(Error.Quota) => {},
+            _ => assert false,
+        }
+        assert e.latest_txid() == 0 && e.committed_pages() == 0
+        // Snapshot was released: a read and a one-page commit still work.
+        let r0 = e.begin_read()?
+        e.end_read(move r0)
+        let ok = e.begin_write(.Snapshot)?
+        ok.write(1, t_page(73).view_of())?
+        assert e.commit(move ok)? is .Committed
+        assert e.latest_txid() == 1 && e.committed_pages() == 2
+        // Logical page-count quota: growing past the limit fails, updates within
+        // the limit still succeed.
+        Engine.set_tx_quota_pages(mut e, 0)
+        Engine.set_page_quota_pages(mut e, 4)
+        let grow = e.begin_write(.Snapshot)?
+        grow.write(4, t_page(74).view_of())?
+        let grow_res: Result<CommitOutcome, Error> = try { .Ok(e.commit(move grow)?) } catch { err => .Err(err) }
+        match grow_res {
+            .Err(Error.Quota) => {},
+            _ => assert false,
+        }
+        assert e.latest_txid() == 1 && e.committed_pages() == 2
+        let upd = e.begin_write(.Snapshot)?
+        upd.write(1, t_page(75).view_of())?
+        assert e.commit(move upd)? is .Committed
+        let r = e.begin_read()?
+        assert r.read(e, 1)? == t_page(75)
+        e.end_read(move r)
+        Engine.set_page_quota_pages(mut e, 0)
+        let grow2 = e.begin_write(.Snapshot)?
+        grow2.write(4, t_page(76).view_of())?
+        assert e.commit(move grow2)? is .Committed
+        assert e.committed_pages() == 5
+    }
+}
+
+test "snapshot registry exhaustion returns Error.TooManySnapshots" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-snap-full")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+        let shm_fd = std.sys.Fs.open("$path-shm", .ReadWrite)?
+        let shm_raw = std.os.into_raw(move shm_fd)
+        defer std.sys.close_quiet(std.os.from_raw(shm_raw))
+        let ptr = ShmLockSys.map(shm_raw, SHM_FILE_SIZE)
+        assert ptr != 0
+        defer { let _ = ShmLockSys.unmap(ptr, SHM_FILE_SIZE) }
+        let ep = ShmLockSys.epoch(ptr)
+        let pid = std.os.current_pid().to_u64()
+        let k: u64 = 0
+        while k < SNAP_SHM_SLOTS {
+            let sl = ShmLockSys.snap_claim_safe(ptr, k, ep, 100 + k, 50000 + k, pid)
+            assert sl != std.u64.MAX && sl != std.u64.MAX - 1
+            k += 1
+        }
+        let full_res: Result<ReadTx, Error> = try { .Ok(e.begin_read()?) } catch { err => .Err(err) }
+        match full_res {
+            .Err(Error.TooManySnapshots) => {},
+            _ => assert false,
+        }
+        // Releasing one slot lets a new reader succeed.
+        assert ShmLockSys.snap_release(ptr, 0, 50000) == 0
+        let nr = e.begin_read()?
+        e.end_read(move nr)
+        let k2: u64 = 1
+        while k2 < SNAP_SHM_SLOTS {
+            let _ = ShmLockSys.snap_release(ptr, k2, 50000 + k2)
+            k2 += 1
         }
     }
 }

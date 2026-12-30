@@ -15,6 +15,8 @@ const SQLPP_STALE = -13;
 const SQLPP_BADPAGE = -14;
 const SQLPP_MISUSE = -21;
 const SQLPP_RANGE = -25;
+const SQLPP_QUOTA = -26;
+const SQLPP_TOO_MANY_SNAPSHOTS = -27;
 const SQLPP_UNSUPPORTED = -1001;
 const SQLPP_INTEGER = 1;
 const SQLPP_REAL = 2;
@@ -56,7 +58,7 @@ function mapError(code, message) {
     if (['no such', 'syntax', 'unexpected', 'expected ', 'unknown', 'trailing'].some(k => low.includes(k))) return new SqlppProgrammingError(code, msg);
     return new SqlppDatabaseError(code, msg);
   }
-  if ([SQLPP_BUSY, SQLPP_CONFLICT, SQLPP_IO, SQLPP_NOTFOUND, SQLPP_STALE].includes(code)) return new SqlppOperationalError(code, msg);
+  if ([SQLPP_BUSY, SQLPP_CONFLICT, SQLPP_IO, SQLPP_NOTFOUND, SQLPP_STALE, SQLPP_TOO_MANY_SNAPSHOTS].includes(code)) return new SqlppOperationalError(code, msg);
   if ([SQLPP_CORRUPT, SQLPP_BADPAGE].includes(code)) return new SqlppDatabaseError(code, msg);
   if ([SQLPP_MISUSE, SQLPP_RANGE].includes(code)) return new SqlppInterfaceError(code, msg);
   if (code === SQLPP_UNSUPPORTED) return new SqlppNotSupportedError(code, msg);
@@ -367,7 +369,7 @@ class Database {
       } catch (err) {
         try { this.rollback(); } catch (_) {}
         const code = err && err.code;
-        const retryable = code === SQLPP_CONFLICT || code === SQLPP_BUSY || code === SQLPP_STALE;
+        const retryable = code === SQLPP_CONFLICT || code === SQLPP_BUSY || code === SQLPP_STALE || code === SQLPP_TOO_MANY_SNAPSHOTS;
         if (!retryable || attempt >= maxAttempts) throw err;
         const backoff = Math.min(baseDelayMs * 2 ** (attempt - 1), maxDelayMs);
         sleepSyncMs(backoff * (1 + Math.random() * 0.5));
@@ -384,6 +386,18 @@ class Database {
   setLaneQuota(bytes) {
     this._checkOpen();
     const rc = this._api.setLaneQuota(this._handle, BigInt(bytes));
+    if (rc !== SQLPP_OK) this._throw(rc);
+    return this;
+  }
+  setTxQuotaPages(pages) {
+    this._checkOpen();
+    const rc = this._api.setTxQuotaPages(this._handle, BigInt(pages));
+    if (rc !== SQLPP_OK) this._throw(rc);
+    return this;
+  }
+  setPageQuotaPages(pages) {
+    this._checkOpen();
+    const rc = this._api.setPageQuotaPages(this._handle, BigInt(pages));
     if (rc !== SQLPP_OK) this._throw(rc);
     return this;
   }
@@ -421,7 +435,7 @@ module.exports = {
   SqlppIntegrityError, SqlppProgrammingError, SqlppNotSupportedError,
   constants: { SQLPP_OK, SQLPP_ROW, SQLPP_DONE, SQLPP_SQL, SQLPP_BUSY, SQLPP_CONFLICT,
     SQLPP_IO, SQLPP_CORRUPT, SQLPP_NOTFOUND, SQLPP_STALE, SQLPP_BADPAGE,
-    SQLPP_MISUSE, SQLPP_RANGE, SQLPP_UNSUPPORTED, SQLPP_INTEGER, SQLPP_REAL,
+    SQLPP_MISUSE, SQLPP_RANGE, SQLPP_QUOTA, SQLPP_TOO_MANY_SNAPSHOTS, SQLPP_UNSUPPORTED, SQLPP_INTEGER, SQLPP_REAL,
     SQLPP_TEXT, SQLPP_BLOB, SQLPP_NULL, OPEN_EXCLUSIVE, OPEN_SHARED },
   abiVersion: () => loadAddon().abiVersion(),
 };

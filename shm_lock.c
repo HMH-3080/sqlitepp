@@ -54,8 +54,8 @@ typedef struct {
        (layout size unchanged): global bytes staged into lane files since the
        last checkpoint, reset on checkpoint. */
     uint64_t lane_bytes_total;
-    uint64_t snap_epochs_hi[768];
-    SqlppSnapSlot snap_slots[1024];
+    uint64_t snap_epochs_hi[16128];
+    SqlppSnapSlot snap_slots[16384];
     /* --- v3 additions (append-only; offsets above unchanged) ---
        Explicit shared freelist stacks (caller holds the main shm lock):
        `free_ids` is the chain-ordered free-page stack (top = array end);
@@ -71,7 +71,7 @@ typedef struct {
        the checkpoint transition marker checked by lock-free read fast paths.
        The old 24-byte SqlppSnapSlot records remain the payload arrays. */
     uint64_t ckpt_state;
-    uint64_t snap_ctrl[1024];
+    uint64_t snap_ctrl[16384];
     /* --- v5 additions (append-only; offsets above unchanged) ---
        Fixed-size ring mirroring recent committed WAL-index entries so a
        committing engine can refresh its in-memory version index from shm
@@ -81,10 +81,10 @@ typedef struct {
     /* --- v6: seqlock around the published (last_txid, wal_end) frontier --- */
     uint64_t pub_seq;
 } SqlppShmLock;
-#define SQLPP_SHM_MAGIC 0x33504c505053484dULL
-#define SQLPP_SHM_LEN 641032ULL
+#define SQLPP_SHM_MAGIC 0x38504c505053484dULL
+#define SQLPP_SHM_LEN 1260000ULL
 _Static_assert(sizeof(SqlppShmLock) <= SQLPP_SHM_LEN, "SqlppShmLock exceeds SQLPP_SHM_LEN");
-#define SQLPP_SNAP_SLOTS 1024
+#define SQLPP_SNAP_SLOTS 16384
 #define SQLPP_FREE_CAP 65536ULL
 #define SQLPP_FREE_RET_CAP 4096ULL
 /* PackBits-style RLE codec for 4096-byte page payloads (memory only; no I/O).

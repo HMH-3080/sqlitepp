@@ -11,6 +11,20 @@ releases.
 
 ### Added
 
+- Pass 8 phase 2 (resource limits / backpressure / snapshot capacity):
+  expanded lock-free snapshot registry capacity to **16,384** slots in shm
+  (fallback file registry expanded to 1,024 slots; shm magic/layout bumped and
+  file size 1,260,000 bytes) and added typed **`Error.Quota`** /
+  **`Error.TooManySnapshots`** mapped to C ABI **`SQLPP_QUOTA` (-26)** and
+  **`SQLPP_TOO_MANY_SNAPSHOTS` (-27)** (updated header; Python/Node/Go error
+  classification; TooManySnapshots retryable). Added configurable per-transaction
+  dirty-page quota and logical database page-count quota via
+  `Engine/Db.set_tx_quota_pages` / `set_page_quota_pages` (0 disables; C ABI
+  `sqlpp_set_tx_quota` / `sqlpp_set_page_quota`; Python/Node/Go wrappers);
+  rejected commits release their snapshot/free claims and leave the connection
+ /database intact. `.stats` prints quota fields and `snapshot_capacity`. 160
+  Blood + 24 Python tests (quota rollback + full snapshot registry →
+  TooManySnapshots).
 - Pass 8 phase 1 (online consistent binary backup): `Db.backup_to` /
   C ABI `sqlpp_backup` / Python/Node/Go `backup()` now pin a read snapshot and
   stream the latest committed pages plus a matching `<dest>-sum` checksum

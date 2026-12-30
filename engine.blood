@@ -86,7 +86,7 @@ pub shareable extern service ShmLockSys {
 
 /// File-backed snapshot registry geometry (slots of 24 bytes: active u32,
 /// reserved u32, txid u64, token u64).
-priv const SNAP_SLOTS: u64 = 256
+priv const SNAP_SLOTS: u64 = 1024
 priv const SNAP_SLOT_SIZE: u64 = 24
 priv const SNAP_FILE_SIZE: u64 = SNAP_SLOTS * SNAP_SLOT_SIZE
 /// Persistent per-connection page cache capacity (snapshot pages validated by
@@ -117,7 +117,7 @@ priv const LANE_HEADER_SIZE: u64 = 64
 priv const PAGE_FRAME_HEADER: u64 = 8
 priv const PAGE_FRAME_MAGIC_RAW: u32 = 0x3157_4150
 priv const PAGE_FRAME_MAGIC_CMP: u32 = 0x3150_4d43
-priv const SHM_FILE_SIZE: u64 = 641032
+priv const SHM_FILE_SIZE: u64 = 1260000
 priv const SHM_META_MAGIC: u64 = 0x3154_454d_5050_5153
 priv const SHM_META_VERSION: u64 = 2
 priv const SHM_META_FILE_SIZE: u64 = 2096
@@ -282,6 +282,10 @@ pub struct Engine {
     /// the last checkpoint; used for quota accounting / Engine.lane_bytes().
     priv lane_logical: u64
     priv lane_quota: u64
+    /// Maximum dirty pages a single transaction may commit (0 = unlimited).
+    priv tx_quota_pages: u64
+    /// Maximum logical database page count (0 = unlimited).
+    priv page_quota_pages: u64
     priv epoch: u64
     /// Remaining page ids reserved from `<path>-alloc` by this connection's
     /// previous transaction; reused by the next transaction so sparse
@@ -530,7 +534,7 @@ priv fn meta_get_u64(e: view Engine, off: u64) -> u64 needs { std.sys.Fs, ShmLoc
 }
 
 /// Snapshot slots in the shm v2 registry (file fallback keeps 256).
-priv const SNAP_SHM_SLOTS: u64 = 1024
+priv const SNAP_SHM_SLOTS: u64 = 16384
 
 priv fn shm_base_txid(e: view Engine) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.shm_ptr != 0 { return ShmLockSys.base_txid(e.shm_ptr) }
@@ -856,6 +860,8 @@ priv fn shm_snap_epoch_clear_quiet(e: view Engine, slot: u64) needs { std.sys.Fs
             Error.Sql { .. } => {},
             Error.Conflict => {},
             Error.Busy => {},
+            Error.Quota => {},
+            Error.TooManySnapshots => {},
         },
     }
 }
@@ -902,6 +908,8 @@ priv fn lock_quiet_raw(raw: i32) -> bool needs { std.sys.Fs, ShmLockSys } {
         Error.Sql { .. } => false,
         Error.Conflict => false,
         Error.Busy => false,
+        Error.Quota => false,
+        Error.TooManySnapshots => false,
     }
 }
 
@@ -1279,7 +1287,7 @@ priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs
     if e.shm_ptr != 0 {
         let token = next_snap_token(mut e)
         let claimed = ShmLockSys.snap_claim(e.shm_ptr, e.snap_hint, e.epoch, txid, token, pid.to_u64())
-        if claimed == std.u64.MAX { fail Error.Busy }
+        if claimed == std.u64.MAX { fail Error.TooManySnapshots }
         e.snap_hint = claimed
         return (claimed, token)
     }
@@ -1322,7 +1330,7 @@ priv fn snap_register(mut e: Engine, txid: u64) -> (u64, u64) needs { std.sys.Fs
             i += 1
         }
     }
-    if !found { fail Error.Busy }
+    if !found { fail Error.TooManySnapshots }
     e.snap_hint = slot
     let token = next_snap_token(mut e)
     let slot_bytes = std.bytes.Bytes.zeroed(SNAP_SLOT_SIZE)
@@ -1688,11 +1696,11 @@ priv fn write_idx_header(e: view Engine, salt: u64, base_txid: u64, base_pages: 
 priv fn idx_header_matches(e: view Engine) -> bool needs { std.sys.Fs, ShmLockSys } {
     let sz: u64 = try {
         file_size_raw(e.idx_raw)?
-    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false, Error.Conflict => return false, Error.Busy => return false }
+    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false, Error.Conflict => return false, Error.Busy => return false, Error.Quota => return false, Error.TooManySnapshots => return false }
     if sz < WAL_IDX_HEADER { return false }
     let raw: Vec<u8> = try {
         read_exact_raw(e.idx_raw, 0, WAL_IDX_HEADER)?
-    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false, Error.Conflict => return false, Error.Busy => return false }
+    } catch { Error.Io => return false, Error.Corrupt => return false, Error.NotFound => return false, Error.StaleSnapshot => return false, Error.BadPageSize => return false, Error.Sql { .. } => return false, Error.Conflict => return false, Error.Busy => return false, Error.Quota => return false, Error.TooManySnapshots => return false }
     let hb = std.bytes.Bytes.from_vec(move raw)
     let v = hb.view_of()
     get_u64_le(v, 0) == WAL_IDX_MAGIC && get_u64_le(v, 8) == WAL_IDX_VERSION
@@ -2077,6 +2085,8 @@ priv fn maybe_gc_lanes(e: view Engine) needs { std.sys.Fs, ShmLockSys } {
             Error.Sql { .. } => {},
             Error.Conflict => {},
             Error.Busy => {},
+            Error.Quota => {},
+            Error.TooManySnapshots => {},
         },
     }
 }
@@ -2254,6 +2264,8 @@ priv fn open_engine(path: str, shared: bool) -> Engine needs { std.sys.Fs, ShmLo
         lane_cursor: 0,
         lane_logical: 0,
         lane_quota: DEFAULT_LANE_QUOTA,
+        tx_quota_pages: 0,
+        page_quota_pages: 0,
         epoch: 0,
         alloc_spare_next: 0,
         alloc_spare_end: 0,
@@ -2442,6 +2454,14 @@ pub fn Engine.lane_quota(e: view Engine) -> u64 { e.lane_quota }
 /// Changes the global WAL quota; shared commits above it try to elect a
 /// checkpoint elector after the commit (never inside begin_write).
 pub fn Engine.set_lane_quota(mut e: Engine, bytes: u64) { e.lane_quota = bytes }
+
+pub fn Engine.tx_quota_pages(e: view Engine) -> u64 { e.tx_quota_pages }
+pub fn Engine.set_tx_quota_pages(mut e: Engine, pages: u64) { e.tx_quota_pages = pages }
+pub fn Engine.page_quota_pages(e: view Engine) -> u64 { e.page_quota_pages }
+pub fn Engine.set_page_quota_pages(mut e: Engine, pages: u64) { e.page_quota_pages = pages }
+pub fn Engine.snap_capacity(e: view Engine) -> u64 {
+    if e.shm_ptr != 0 { SNAP_SHM_SLOTS } else { SNAP_SLOTS }
+}
 
 pub fn Engine.sync_mode(e: view Engine) -> SyncMode {
     e.sync_mode
@@ -2989,6 +3009,8 @@ priv fn page_had_free_version(e: view Engine, page: u64, after_txid: u64, up_to_
                         Error.Sql { .. } => false,
                         Error.Conflict => false,
                         Error.Busy => false,
+                        Error.Quota => false,
+                        Error.TooManySnapshots => false,
                     }
                     if is_free { return true }
                 }
@@ -3458,6 +3480,21 @@ priv fn flush_deferred_idx(mut e: Engine) needs { std.sys.Fs, ShmLockSys } fails
 
 pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     if e.poisoned { fail Error.Io }
+    if e.tx_quota_pages > 0 && tx.dirty.len() > e.tx_quota_pages {
+        let cache = Engine.rollback_return_cache(mut e, tx)
+        e.last_tx_cache = .Some(cache)
+        fail Error.Quota
+    }
+    let quota_base = pages_at(e, tx.snapshot)
+    let quota_pages: u64 = match tx.trim_pages {
+        .Some(n) => n,
+        .None => if tx.max_page > quota_base { tx.max_page } else { quota_base },
+    }
+    if e.page_quota_pages > 0 && quota_pages > e.page_quota_pages {
+        let cache = Engine.rollback_return_cache(mut e, tx)
+        e.last_tx_cache = .Some(cache)
+        fail Error.Quota
+    }
     save_alloc_spare(mut e, tx)
     // Flush deferred freelist frees into this transaction's write set
     // before lane staging/WAL append snapshots the dirty pages (shared mode
@@ -3587,6 +3624,12 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let new_pages: u64 = match tx.trim_pages {
             .Some(n) => n,
             .None => if tx.max_page > e.page_count { tx.max_page } else { e.page_count },
+        }
+        if e.page_quota_pages > 0 && new_pages > e.page_quota_pages {
+            shared_unlock(e)
+            let cache = Engine.rollback_return_cache(mut e, tx)
+            e.last_tx_cache = .Some(cache)
+            fail Error.Quota
         }
         let force_wal_pages = e.wal_direct || e.epoch != epoch_before
         let prev_end = e.wal_end
@@ -4102,6 +4145,8 @@ priv fn maybe_auto_checkpoint(mut e: Engine) needs { std.sys.Fs, ShmLockSys } {
                 Error.Sql { .. } => {},
                 Error.Conflict => {},
                 Error.Busy => {},
+                Error.Quota => {},
+                Error.TooManySnapshots => {},
             }
         },
     }

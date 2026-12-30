@@ -68,6 +68,8 @@ const (
 	CodeBadPage     int32 = -14
 	CodeMisuse      int32 = -21
 	CodeRange       int32 = -25
+	CodeQuota       int32 = -26
+	CodeTooManySnapshots int32 = -27
 	CodeUnsupported int32 = -1001
 
 	TypeInteger int32 = 1
@@ -103,7 +105,7 @@ func ErrorCode(err error) int32 {
 // code that is safe to retry from scratch.
 func IsRetryable(err error) bool {
 	switch ErrorCode(err) {
-	case CodeConflict, CodeBusy, CodeStale:
+	case CodeConflict, CodeBusy, CodeStale, CodeTooManySnapshots:
 		return true
 	}
 	return false
@@ -409,6 +411,34 @@ func (c *Conn) Checkpoint() (bool, error) {
 		return false, nil
 	}
 	return false, c.connErrLocked(rc, "checkpoint failed")
+}
+
+// SetTxQuotaPages configures the per-transaction dirty-page quota (0 disables).
+func (c *Conn) SetTxQuotaPages(pages uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
+	rc := int32(C.sqlpp_set_tx_quota(C.uint64_t(c.handle), C.uint64_t(pages)))
+	if rc != CodeOK {
+		return c.connErrLocked(rc, "set tx quota failed")
+	}
+	return nil
+}
+
+// SetPageQuotaPages configures the logical database page-count quota (0 disables).
+func (c *Conn) SetPageQuotaPages(pages uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkOpenLocked(); err != nil {
+		return err
+	}
+	rc := int32(C.sqlpp_set_page_quota(C.uint64_t(c.handle), C.uint64_t(pages)))
+	if rc != CodeOK {
+		return c.connErrLocked(rc, "set page quota failed")
+	}
+	return nil
 }
 
 // SetLaneQuota configures the per-engine lane quota (0 disables auto checkpoints).

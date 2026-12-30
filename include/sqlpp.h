@@ -32,6 +32,7 @@
 #define SQLPP_NOTFOUND (-12)
 #define SQLPP_NULL 5
 #define SQLPP_OK 0
+#define SQLPP_QUOTA (-26)
 #define SQLPP_RANGE (-25)
 #define SQLPP_REAL 2
 #define SQLPP_ROW 100
@@ -41,6 +42,7 @@
 #define SQLPP_SYNC_NORMAL 1
 #define SQLPP_SYNC_OFF 2
 #define SQLPP_TEXT 3
+#define SQLPP_TOO_MANY_SNAPSHOTS (-27)
 #define SQLPP_UNSUPPORTED (-1001)
 
 #ifdef __cplusplus
@@ -81,7 +83,9 @@ extern int32_t sqlpp_reset(uint64_t stmt);
 extern int32_t sqlpp_rollback(uint64_t conn);
 extern uint64_t sqlpp_schema_version(uint64_t conn);
 extern int32_t sqlpp_set_lane_quota(uint64_t conn, uint64_t bytes);
+extern int32_t sqlpp_set_page_quota(uint64_t conn, uint64_t pages);
 extern int32_t sqlpp_set_sync_mode(uint64_t conn, int32_t mode);
+extern int32_t sqlpp_set_tx_quota(uint64_t conn, uint64_t pages);
 extern int32_t sqlpp_step(uint64_t stmt);
 extern int32_t sqlpp_stmt_close(uint64_t stmt);
 extern int64_t sqlpp_stmt_errmsg(uint64_t stmt, uint8_t *out_ptr, size_t out_len);

@@ -194,7 +194,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
             <li><strong>hot keys.</strong> Same row conflicts retry. One hot transaction can stretch tail latency even when disjoint work commits in parallel.</li>
             <li><strong>planner.</strong> No cost model; general joins materialize and nested loop (only ordered PK joins with LIMIT use an early-stop path), and index ordered reads are limited to integer columns in one direction.</li>
             <li><strong>SQL.</strong> Recursive CTEs, CREATE VIEW column lists, deferred FKs and ON UPDATE actions, table-level composite UNIQUE/PRIMARY KEY declarations, alias.*, joins in UPDATE/DELETE, LIKE ESCAPE and DROP COLUMN on indexed/checked/FK columns are not in yet.</li>
-            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT9 has no migration from older formats. Binary backup now streams a pinned snapshot so other connections may remain active; snapshot capacity is fixed at 1024 in shm (256-file fallback).</li>
+            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT9 has no migration from older formats. Binary backup now streams a pinned snapshot so other connections may remain active; snapshot capacity is 16,384 shm slots (1,024-file fallback) with typed TooManySnapshots/Quota backpressure errors and configurable transaction/database page quotas.</li>
             <li><strong>release.</strong> CI covers checks, lint, driver tests, differential SQL, C examples, the perf gate and the site build; automated release publishing, metrics and tracing are still future work.</li>
           </ul>
           <div class="limits-actions">
