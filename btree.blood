@@ -730,10 +730,71 @@ priv fn row_delta_entry(key: u64, be: StoredEntry, de: StoredEntry, le: StoredEn
     .Some(StoredEntry { key, raw_len: enc.len().to_u32(), bytes: enc.into_vec() })
 }
 
-/// Three-way merges a B+tree leaf page: disjoint inline value updates,
-/// concurrent additions of new keys, and dirty-side deletes of a base key that
-/// is unchanged in latest (tracked via `tx.leaf_deletes`, so split-moved keys
-/// still conflict) are combined. On the same base key it allows only two
+/// Validates split-aware merged leaf keys against the latest parent separator
+/// range when the parent changed after the transaction snapshot. A latest-side
+/// split can move base keys out of the left page; those are dropped only when
+/// the page is non-root and the remaining additions stay inside the latest
+/// bound. Content read is skipped when the parent is unchanged.
+priv fn merged_keys_in_parent_range(e: view Engine, tx: WriteTx, page_id: u64, baseline: u64, entries: Vec<StoredEntry>, used_split_drop: bool) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let parent_opt = tx.leaf_parents.get_cloned(page_id)
+    let parent: u64 = match parent_opt { .Some(p) => p, .None => return !used_split_drop }
+    if parent == 0 { return !used_split_drop }
+    if tx.dirty.contains(parent) { return false }
+    let parent_tx = {
+        match e.versions.get_view(parent) {
+            .Some(vs) => if vs.len() == 0 { 0u64 } else { vs[vs.len() - 1].txid },
+            .None => 0u64,
+        }
+    }
+    if parent_tx <= baseline { return true }
+    let p_opt: Option<Vec<u8>> = try {
+        .Some(Engine.read_page(e, e.last_txid, parent)?)
+    } catch {
+        Error.NotFound => .None,
+        err => fail err,
+    }
+    let pv = match p_opt { .Some(v) => v, .None => return false }
+    let pb = std.bytes.Bytes.from_vec(move pv)
+    if btree_page_kind(pb) != NODE_INTERNAL { return false }
+    let node = decode_internal(pb)?
+    let idx: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < node.entries.len() {
+        if node.entries[i].child == page_id { idx = i; found = true; break }
+        i += 1
+    }
+    let has_lower = false
+    let lower: u64 = 0
+    let has_upper = false
+    let upper: u64 = 0
+    if found {
+        has_upper = true
+        upper = node.entries[idx].sep
+        if idx > 0 { has_lower = true; lower = node.entries[idx - 1].sep }
+    } else if node.rightmost == page_id {
+        if node.entries.len() > 0 {
+            has_lower = true
+            lower = node.entries[node.entries.len() - 1].sep
+        }
+    } else {
+        return false
+    }
+    let j: u64 = 0
+    while j < entries.len() {
+        let k = entries[j].key
+        if has_lower && k < lower { return false }
+        if has_upper && k >= upper { return false }
+        j += 1
+    }
+    true
+}
+
+/// Three-way merges a B+tree leaf page:/// Three-way merges a B+tree leaf page: disjoint inline value updates,
+/// concurrent additions of new keys, dirty-side deletes of a base key that is
+/// unchanged in latest (tracked via `tx.leaf_deletes`), and split-aware drops
+/// of latest-moved base keys when the dirty side left them unchanged and the
+/// non-root parent range still covers every merged key, are combined. On the same base key it allows only two
 /// commutative cases: sorted rowid-list additions on secondary-index leaves
 /// (`allow_rowid_list_union`) and recorded additive integer deltas on table rows
 /// checked against extracted CHECK bounds (`row_deltas`). Overlapping/malformed
@@ -748,7 +809,7 @@ priv fn has_leaf_delete(tx: WriteTx, page: u64, key: u64) -> bool {
     false
 }
 
-pub fn btree_merge_leaf_values(tx: WriteTx, page_id: u64, move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>, allow_rowid_list_union: bool, row_deltas: Vec<RowDelta>) -> Option<Vec<u8>> fails { Error } {
+pub fn btree_merge_leaf_values(e: view Engine, tx: WriteTx, page_id: u64, baseline: u64, move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>, allow_rowid_list_union: bool, row_deltas: Vec<RowDelta>) -> Option<Vec<u8>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let bp = std.bytes.Bytes.from_vec(move base)
     let dp = std.bytes.Bytes.from_vec(move dirty)
     let lp = std.bytes.Bytes.from_vec(move latest)
@@ -762,6 +823,7 @@ pub fn btree_merge_leaf_values(tx: WriteTx, page_id: u64, move base: Vec<u8>, mo
     let ib: u64 = 0
     let id: u64 = 0
     let il: u64 = 0
+    let used_split_drop = false
     while ib < bentries.len() || id < dentries.len() || il < lentries.len() {
         let have_b = ib < bentries.len()
         let have_d = id < dentries.len()
@@ -794,9 +856,19 @@ pub fn btree_merge_leaf_values(tx: WriteTx, page_id: u64, move base: Vec<u8>, mo
                 if !stored_entry_same(be, le) { return .None }
                 // Apply dirty deletion (skip key).
             } else if at_d && !at_l {
-                // Latest removed/moved this base key; dirty cannot rebase the
-                // removal onto a sibling page here, so conflict.
-                return .None
+                // Latest split/moved/removed this base key. Accept only when
+                // dirty left it unchanged and the page has a non-root parent
+                // whose latest separator range can validate the merged keys
+                // (a root leaf split changes the catalog root, so conflict).
+                if has_leaf_delete(tx, page_id, key) { return .None }
+                let de = dentries[id].clone()
+                if !stored_entry_same(be, de) { return .None }
+                let parent_nonzero = match tx.leaf_parents.get_cloned(page_id) {
+                    .Some(pp) => pp != 0,
+                    .None => false,
+                }
+                if !parent_nonzero { return .None }
+                used_split_drop = true
             } else {
                 let de = dentries[id].clone()
                 let le = lentries[il].clone()
@@ -857,6 +929,7 @@ pub fn btree_merge_leaf_values(tx: WriteTx, page_id: u64, move base: Vec<u8>, mo
         }
     }
     if stored_leaf_size(merged) > PAGE_SIZE { return .None }
+    if !merged_keys_in_parent_range(e, tx, page_id, baseline, merged, used_split_drop)? { return .None }
     let out = encode_leaf_stored(merged)?
     .Some(out.into_vec())
 }
@@ -1031,7 +1104,7 @@ priv fn replace_batch_rec(e: view Engine, mut tx: WriteTx, page_id: u64, keys: V
 }
 
 priv fn insert_or_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, value: [u8], allow_replace: bool) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let split = insert_rec(e, mut tx, root, key, value, allow_replace)?
+    let split = insert_rec(e, mut tx, root, key, value, allow_replace, 0)?
     match split {
         .None => root,
         .Some(sp) => {
@@ -1044,7 +1117,8 @@ priv fn insert_or_put(e: view Engine, mut tx: WriteTx, root: u64, key: u64, valu
     }
 }
 
-priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, value: [u8], allow_replace: bool) -> Option<SplitInfo> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, value: [u8], allow_replace: bool, parent_id: u64) -> Option<SplitInfo> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let _ = tx.leaf_parents.insert(page_id, parent_id)
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
@@ -1185,7 +1259,7 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
     if kind == NODE_INTERNAL {
         let node = decode_internal(page)?
         let child_id = child_for(node, key)
-        let child_split = insert_rec(e, mut tx, child_id, key, value, allow_replace)?
+        let child_split = insert_rec(e, mut tx, child_id, key, value, allow_replace, page_id)?
         match child_split {
             .None => return .None,
             .Some(sp) => {

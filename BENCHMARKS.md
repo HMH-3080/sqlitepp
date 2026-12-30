@@ -2474,3 +2474,52 @@ soak (32-account kill/respawn + 2-account hot transfers), site build green.
 side deletes (a delete committed by the competing transaction while the dirty
 side adds/updates other keys) still conflict, as do delete-vs-update on the
 same key, split/rebalance-moved keys, and structural split/root conflicts.
+
+
+### Pass 12 (2026-12-30): split-aware leaf merge within latest parent bounds
+
+**Target:** `la_missing` conflicts where a competing commit split a leaf,
+moving some base keys to the new right sibling, while the dirty transaction
+updated/added lower-range keys on the left leaf. The old merge rejected the
+whole page as soon as any base key was absent in latest, even if all dirty
+changes belonged safely to the left leaf's new range.
+
+**Changes:**
+
+- **Parent hints:** `insert_rec` records each visited page's immediate parent
+  page id (0 for root) in `WriteTx.leaf_parents` (savepoint snapshots
+  clone/restore).
+- **Split-aware three-way merge:** a base key present unchanged in `dirty` and
+  absent from `latest` is now dropped (accepted latest split/move) only when
+  the leaf has a non-root parent, the dirty side did not record a delete intent
+  for that key, and every merged key fits the latest parent's separator bounds.
+  Parent bounds are read from the latest version only when the parent changed
+  after the snapshot; root-leaf splits still conflict (catalog root changes).
+  Additions outside the left leaf's new range, latest-side deletes, dirty
+  delete-vs-update races, `la_full` merged-page overflow and all structural
+  split/internal/root conflicts still return `.Conflict`. Split layout and page
+  allocation are unchanged.
+- **Tests:** 2 new Blood tests (`split-aware merge keeps dirty updates and
+  rejects moved additions`; `root-leaf split still conflicts`), suite **171
+  Blood tests**.
+
+**Results (main `b3752d3` = Pass 11 vs Pass 12, tmpfs `/dev/shm`):**
+
+- **`mw_probe.py` (8×300×8, repeat-2):** `queue` conflicts **0.06 → 0.05**
+  (148 → 125, −16%) with 10,380 → 13,102 tx/s; `ins_indexed` conflicts
+  **0.19 → 0.18** (457 → 438, −4%) with 2,521 → 3,360 tx/s (host variance);
+  auto/autoinc/explicit within noise; `upd_disjoint` 0 both.
+- **Go direct stress (16×3000×10 s, median-of-3):** parity — 5,169 → 5,145
+  req/s, retries 5,571 → 5,536, p95 896 → 902 ms, p99 1,312 → 1,384 ms;
+  balance/stock/order invariants exact, and the three Pass 12 runs had 0
+  failures while baseline runs 2/3 hit the pre-existing retry-starvation flake
+  (2 and 5 exhausted transactions).
+- **Limits:** split-aware dropping only helps when dirty additions stay inside
+  the left leaf's new range and the parent is non-root; additions that belong to
+  the new right sibling still conflict, as do `la_full` merged-page overflow and
+  index/root structural splits.
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **171/171
+Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
+examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
+soak (32-account kill/respawn + 2-account hot transfers), site build green.

@@ -11,6 +11,17 @@ releases.
 
 ### Added
 
+- Pass 12 (split-aware leaf merge within latest parent bounds):
+  `insert_rec` records immediate parent page ids in `WriteTx.leaf_parents`
+  (savepoint-restored); three-way leaf merge now drops latest-moved base keys
+  when the dirty side left them unchanged, the leaf is non-root, and every
+  merged key fits the latest parent separator range (read only when the parent
+  changed after snapshot). Additions belonging to the new right sibling,
+  root-leaf splits, `la_full` overflow, latest-side deletes and delete/update
+  races still conflict; page layout/allocation unchanged. `mw_probe queue`
+  conflicts **148 → 125 (−16%)**; indexed conflicts −4% (throughput +33% host
+  variance); Go stress parity with 0 failures in all three runs. 171 Blood
+  tests (2 new). See BENCHMARKS.md Pass 12.
 - Pass 11 (dirty-side delete-aware leaf merge): `btree_delete` records
   `LeafDelete { page, key }` intents in `WriteTx` (savepoint-restored), and the
   three-way leaf merge now applies a dirty-side deletion when latest still has
