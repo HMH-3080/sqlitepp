@@ -4547,3 +4547,50 @@ test "Pass 14 la_full merged leaf overflow splits into sibling with parent updat
         assert t_is_int(cnt4[0][0], 13)
     }
 }
+
+test "Pass 15 deferred-free page conflict preserves concurrent sibling rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-deferred-free")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        defer Db.close(move db2)
+        let pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        t_changed(db1.exec("CREATE TABLE df (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")?)?
+        // 15 rows split the leaf into two siblings. Deleting id 1 from the
+        // left leaf underfills it and merges the right sibling into it,
+        // freeing the right page.
+        let n: u64 = 1
+        while n <= 15 {
+            t_changed(db1.exec("INSERT INTO df VALUES (${n}, '${pad}')")?)?
+            n += 1
+        }
+        match Db.checkpoint(mut db1)? { .Done { .. } => {}, .Busy => assert false }
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        t_changed(tx1.exec(mut db1, "DELETE FROM df WHERE id = 1")?)?
+        t_changed(tx2.exec(mut db2, "INSERT INTO df VALUES (16, '${pad}')")?)?
+        assert db2.commit_tx(move tx2)? is .Committed
+        // tx1's leaf merge frees the right page from its stale snapshot; tx2
+        // changed that same right page, so the free cannot be rebased and tx1
+        // must conflict instead of overwriting the newer row.
+        assert db1.commit_tx(move tx1)? is .Conflict
+        let (_, cnt) = t_rows(db1.exec("SELECT COUNT(*) FROM df")?)?
+        assert t_is_int(cnt[0][0], 16)
+        let (_, has16) = t_rows(db1.exec("SELECT COUNT(*) FROM df WHERE id = 16")?)?
+        assert t_is_int(has16[0][0], 1)
+        // A fresh retry from the updated snapshot deletes normally.
+        t_changed(db1.exec("DELETE FROM df WHERE id = 1")?)?
+        let (_, cnt2) = t_rows(db1.exec("SELECT COUNT(*) FROM df")?)?
+        assert t_is_int(cnt2[0][0], 15)
+        let db3 = Db.open_shared(path)?
+        defer Db.close(move db3)
+        let (_, cnt3) = t_rows(db3.exec("SELECT COUNT(*) FROM df")?)?
+        assert t_is_int(cnt3[0][0], 15)
+        let (_, has16b) = t_rows(db3.exec("SELECT COUNT(*) FROM df WHERE id = 16")?)?
+        assert t_is_int(has16b[0][0], 1)
+        assert Db.integrity_check(mut db3)?[0..3] == "ok:"
+    }
+}

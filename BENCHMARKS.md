@@ -2606,3 +2606,81 @@ their merged table rows exceed `PAGE_SIZE` by one or more entries.
 Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
 soak, site build green.
+
+
+### Pass 15 (2026-12-30): stability correctness hardening (deferred-free page conflicts)
+
+**Target:** rare lost committed rows on the 16-writer insert+delete `queue`
+workload: a previously committed 8-row transaction vanished entirely between
+checks, surfacing as `DELETE ... rowcount=0` on old-row cleanup (and matching
+the historical "queue count flake" noted in Pass 4 B1).
+
+**Root cause:** shared mode defers stamping freed pages into `tx.dirty` until
+`prepare_shared_freelist`, which runs *after* `resolve_conflicts`. When a
+transaction deleted a key, underfilled a leaf, merged its right sibling into the
+left leaf and queued the freed right page in `tx.free_pending`, a concurrent
+writer could modify that right page after the transaction's snapshot. Conflict
+validation only inspected `tx.dirty` pages, then the deferred FREE stamp
+overwrote the newer right leaf while the merged sibling still held the stale
+pre-change content, dropping the newer committed rows. The fix was proven by
+instrumenting a failing database's WAL/tx page history: a tx merged/freed page
+`P` with stale contents, another tx committed new rows to `P`, and the freeing
+tx committed with `P` stamped FREE.
+
+**Changes:**
+
+- **Deferred-free conflict guard:** in `resolve_conflicts`, before returning
+  `.Clean`, any `tx.free_pending` page whose latest committed txid is newer than
+  the snapshot baseline now aborts the transaction with `.Conflict`. A page
+  being freed cannot be value-merged or rebased onto newer contents; the caller
+  retries from a fresh snapshot. No WAL/on-disk format change.
+- **Go stress retry classification:** the Go stress harness now uses
+  `sqlpp.IsRetryable` for writes (also covering `SQLPP_TOO_MANY_SNAPSHOTS`) and
+  retries transient retryable read statuses instead of counting them as hard
+  worker failures; hard errors still fail the run.
+- **Tests:** deterministic shared SQL regression test: 15 x 250-byte rows split
+  into two sibling leaves; tx1 deletes `id=1` triggering right-sibling merge and
+  free; tx2 inserts `id=16` into that right leaf and commits; tx1 must conflict,
+  keep `id=16`, and a fresh retry delete + reopen/integrity check must succeed
+  (fails on pre-fix code, passes now); suite **174 Blood tests**.
+
+**Results (Pass 14 `4039bab` baseline vs Pass 15, tmpfs `/dev/shm`, 12-core
+host):**
+
+- **Python 16-process queue probe (16 x 300 tx/run, 8 inserts/tx + 8 deletes/tx
+  after tx 60, explicit begin/commit, retry only on CONFLICT):** pre-fix failed
+  within 1-2 runs with a whole 8-row transaction missing; Pass 15 passed
+  **150/150 consecutive runs** (30 outer runs x 5 invocations, 720,000
+  transactions) with 0 lost rows, 0 errors, exact retained windows on both the
+  writer connection and a second shared connection.
+- **`mw_probe.py` (`queue`, 8 x 300 x 8, repeat-2):** conflicts/tx **0.06 -> 0.05**
+  (143 -> 109 conflicts), 12,521 -> 13,301 tx/s (host noise, no regression);
+  full workload pass (upd_disjoint 0, ins_explicit 0.03, ins_auto 0.15,
+  ins_autoinc 0.19, ins_indexed 0.18, queue 0.04 on the final single repeat).
+- **Go direct stress (16 x 3000 x 10 s, median-of-5):** 5,394 req/s, retries
+  1,944, p50 538 ms, p95 762 ms, p99 1,162 ms, max 1,566 ms, **failures 0**,
+  invariant exact; one 60 s run: 174,285 requests, 78,748 writes, 4,001
+  retries, **failures 0**, invariant exact. Go stress has no DELETE path, so
+  these are stability/regression runs rather than a paired speed comparison;
+  Pass 14's trade-off remains as documented.
+- **Retry starvation audit:** the historical occasional stress failures (2 and
+  5 exhausted transactions) did not reproduce on the fixed build across the
+  60 s + five 10 s runs (0 failures) and all `mw_probe` workloads passed;
+  retryable read/snapshot-pressure statuses are now retried by the stress
+  harness, while hard errors remain failures.
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **174/174
+Blood tests**, differential 85 statements x 4 seeds, C ABI header identical +
+examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS (8,012
+req/s vs floor 600), tmpfs soak (8x5 s 32-account kill/respawn 22,296 commits
+sum 32,000; 8x3 s 2-account hot transfers 99,607 commits sum 2,000), site build
+green.
+
+**Limits:** the conflict guard is deliberately conservative: a shared write
+transaction that deletes/rebalances a page modified after its snapshot now
+aborts instead of attempting stale sibling/free rebasing, so delete-heavy
+conflicting workloads may retry more than before. Client retry policies remain
+the caller's responsibility under unbounded contention (the Go stress write loop
+still caps at 200 write attempts); no starvation condition was observed in this
+pass.
+

@@ -11,6 +11,16 @@ releases.
 
 ### Added
 
+- Pass 15 (stability correctness hardening: deferred-free page conflicts): shared
+  commits now abort with conflict when any `tx.free_pending` page changed after
+  the snapshot, preventing deferred FREE stamps + stale sibling merges from
+  overwriting newer committed rows (rare 16-writer insert+delete queue lost-row /
+  `DELETE rowcount=0` flake). Added deterministic shared SQL regression test
+  (suite **174 Blood tests**); 16-process queue probe 150/150 runs clean (720k
+  transactions), Go stress 60 s + five 10 s runs 0 failures with exact
+  invariants, `mw_probe` all workloads PASS (`queue` conflicts/tx 0.06 -> 0.05).
+  Go stress harness now uses `sqlpp.IsRetryable` for writes and retries
+  transient retryable reads. See BENCHMARKS.md Pass 15.
 - Pass 14 (experimental trade-off: la_full table-leaf split merge): overflowing
   merged table leaves split into balanced left/right pages using a spare page id
   from the transaction allocator batch and update the latest parent via
