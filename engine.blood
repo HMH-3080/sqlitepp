@@ -266,6 +266,9 @@ pub struct WriteTx {
     priv index_leaf_pages: Set<u64>
     /// Commutative row-delta intents recorded by SQL UPDATE for merge-on-conflict.
     priv row_deltas: Vec<RowDelta>
+    /// Keys removed from leaf pages by btree_delete in this transaction; needed
+    /// to distinguish real deletions from keys moved by a split during merge.
+    priv leaf_deletes: Vec<LeafDelete>
 }
 
 /// An open database. Holds raw descriptors so the engine stays an ordinary
@@ -2622,6 +2625,7 @@ priv fn new_write_tx(snapshot: u64, handle: u64, mode: Isolation, slot: u64, tok
         track_index_leaf: false,
         index_leaf_pages: Set.new(),
         row_deltas: [],
+        leaf_deletes: [],
     }
 }
 
@@ -2792,7 +2796,7 @@ pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> PageCach
         alloc_next: _, alloc_end: _, alloc_epoch: _,
         free_batch: _, free_batch_pos: _, free_batch_succ: _, free_batch_active: _, free_pending: _,
         free_claimed, free_claim_gen, merged_pages: _,
-        track_index_leaf: _, index_leaf_pages: _, row_deltas: _,
+        track_index_leaf: _, index_leaf_pages: _, row_deltas: _, leaf_deletes: _,
     } = move tx
     if e.shared {
         if e.shm_ptr != 0 {
@@ -3129,7 +3133,7 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
                         if tx.row_deltas[cdi].page == p { page_deltas.push(tx.row_deltas[cdi]) }
                         cdi += 1
                     }
-                    match btree_merge_leaf_values(move bv, move dv, move lv, allow_list_union, page_deltas)? {
+                    match btree_merge_leaf_values(tx, p, move bv, move dv, move lv, allow_list_union, page_deltas)? {
                         .Some(done) => {
                             tx.dirty.insert(p, move done)
                             tx.merged_pages.push(p)

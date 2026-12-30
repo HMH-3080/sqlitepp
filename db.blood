@@ -113,6 +113,7 @@ priv struct WriteTxSnapshot {
     merged_pages: Vec<u64>
     index_leaf_pages: Set<u64>
     row_deltas: Vec<RowDelta>
+    leaf_deletes: Vec<LeafDelete>
 }
 
 priv struct SessionSavepoint {
@@ -160,6 +161,7 @@ priv fn tx_snapshot_capture(tx: view WriteTx) -> (WriteTxSnapshot, Vec<u64>, Vec
         merged_pages: tx.merged_pages.clone(),
         index_leaf_pages: tx.index_leaf_pages.clone(),
         row_deltas: tx.row_deltas.clone(),
+        leaf_deletes: tx.leaf_deletes.clone(),
     }
     (snap, dkeys, dvals, rkeys)
 }
@@ -180,6 +182,7 @@ priv fn tx_snapshot_restore(mut tx: WriteTx, s: SessionSavepoint) {
     tx.merged_pages = s.snap.merged_pages.clone()
     tx.index_leaf_pages = s.snap.index_leaf_pages.clone()
     tx.row_deltas = s.snap.row_deltas.clone()
+    tx.leaf_deletes = s.snap.leaf_deletes.clone()
     tx.dirty.clear()
     let i: u64 = 0
     while i < s.dirty_keys.len() {
@@ -1385,6 +1388,7 @@ priv fn clone_tx_snapshot(snap: WriteTxSnapshot) -> WriteTxSnapshot {
         merged_pages: snap.merged_pages.clone(),
         index_leaf_pages: snap.index_leaf_pages.clone(),
         row_deltas: snap.row_deltas.clone(),
+        leaf_deletes: snap.leaf_deletes.clone(),
     }
 }
 

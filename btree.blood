@@ -45,6 +45,15 @@ pub struct RowDelta {
     pub max_value: i64
 }
 
+/// A key removed from `page` by btree_delete in this transaction. Used by
+/// three-way leaf merge to apply real deletions while still rejecting keys
+/// that merely moved out of the page during a split.
+@derive(Copy)
+pub struct LeafDelete {
+    pub page: u64
+    pub key: u64
+}
+
 @derive(Copy)
 priv struct SplitInfo {
     sep: u64
@@ -721,15 +730,25 @@ priv fn row_delta_entry(key: u64, be: StoredEntry, de: StoredEntry, le: StoredEn
     .Some(StoredEntry { key, raw_len: enc.len().to_u32(), bytes: enc.into_vec() })
 }
 
-/// Three-way merges a B+tree leaf page: disjoint inline value updates and
-/// concurrent additions of new keys (e.g. appends to the rightmost leaf or new
-/// index buckets) are combined as long as neither writer deleted a base key.
-/// On the same base key it allows only two commutative cases: sorted rowid-list
-/// additions on secondary-index leaves (`allow_rowid_list_union`) and recorded
-/// additive integer deltas on table rows checked against extracted CHECK bounds
-/// (`row_deltas`). Overlapping/malformed changes still return `.None` conflict.
-/// Linear three-way walk over sorted leaves.
-pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>, allow_rowid_list_union: bool, row_deltas: Vec<RowDelta>) -> Option<Vec<u8>> fails { Error } {
+/// Three-way merges a B+tree leaf page: disjoint inline value updates,
+/// concurrent additions of new keys, and dirty-side deletes of a base key that
+/// is unchanged in latest (tracked via `tx.leaf_deletes`, so split-moved keys
+/// still conflict) are combined. On the same base key it allows only two
+/// commutative cases: sorted rowid-list additions on secondary-index leaves
+/// (`allow_rowid_list_union`) and recorded additive integer deltas on table rows
+/// checked against extracted CHECK bounds (`row_deltas`). Overlapping/malformed
+/// changes still return `.None` conflict. Linear three-way walk over sorted
+/// leaves.
+priv fn has_leaf_delete(tx: WriteTx, page: u64, key: u64) -> bool {
+    let i: u64 = 0
+    while i < tx.leaf_deletes.len() {
+        if tx.leaf_deletes[i].page == page && tx.leaf_deletes[i].key == key { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn btree_merge_leaf_values(tx: WriteTx, page_id: u64, move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>, allow_rowid_list_union: bool, row_deltas: Vec<RowDelta>) -> Option<Vec<u8>> fails { Error } {
     let bp = std.bytes.Bytes.from_vec(move base)
     let dp = std.bytes.Bytes.from_vec(move dirty)
     let lp = std.bytes.Bytes.from_vec(move latest)
@@ -761,41 +780,56 @@ pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move lat
         let at_d = have_d && kd == key
         let at_l = have_l && kl == key
         if at_b {
-            if !at_d || !at_l { return .None }
             let be = bentries[ib].clone()
-            let de = dentries[id].clone()
-            let le = lentries[il].clone()
-            let d_same = stored_entry_same(be, de)
-            let l_same = stored_entry_same(be, le)
-            if d_same && l_same {
-                merged.push(be)
-            } else if !d_same && l_same {
-                merged.push(de)
-            } else if d_same && !l_same {
-                merged.push(le)
+            if !at_d && !at_l {
+                // Both absent: latest deleted/moved and dirty deleted, or a
+                // split moved the key. Conservative conflict.
+                return .None
+            } else if !at_d && at_l {
+                // Dirty deleted this base key. Only apply when the transaction
+                // recorded a real delete intent on this page (not a split) and
+                // latest still has the unchanged base value.
+                if !has_leaf_delete(tx, page_id, key) { return .None }
+                let le = lentries[il].clone()
+                if !stored_entry_same(be, le) { return .None }
+                // Apply dirty deletion (skip key).
+            } else if at_d && !at_l {
+                // Latest removed/moved this base key; dirty cannot rebase the
+                // removal onto a sibling page here, so conflict.
+                return .None
             } else {
-                // Both writers changed the same base key. Commutative merge is
-                // allowed only for pure rowid-list additions on index leaves;
-                // table-row updates still conflict (first committer wins).
-                if allow_rowid_list_union {
-                    if (be.raw_len & OVERFLOW_BIT) != 0 || (de.raw_len & OVERFLOW_BIT) != 0 || (le.raw_len & OVERFLOW_BIT) != 0 { return .None }
-                    match merge_rowid_list_add(be.bytes.view_of(), de.bytes.view_of(), le.bytes.view_of()) {
-                        .Some(merged_bytes) => {
-                            if merged_bytes.len() > INLINE_MAX { return .None }
-                            merged.push(StoredEntry { key, raw_len: merged_bytes.len().to_u32(), bytes: merged_bytes })
-                        },
-                        .None => return .None,
-                    }
+                let de = dentries[id].clone()
+                let le = lentries[il].clone()
+                let d_same = stored_entry_same(be, de)
+                let l_same = stored_entry_same(be, le)
+                if d_same && l_same {
+                    merged.push(be)
+                } else if !d_same && l_same {
+                    merged.push(de)
+                } else if d_same && !l_same {
+                    merged.push(le)
                 } else {
-                    match row_delta_entry(key, be, de, le, row_deltas) {
-                        .Some(entry) => merged.push(entry),
-                        .None => return .None,
+                    if has_leaf_delete(tx, page_id, key) { return .None }
+                    if allow_rowid_list_union {
+                        if (be.raw_len & OVERFLOW_BIT) != 0 || (de.raw_len & OVERFLOW_BIT) != 0 || (le.raw_len & OVERFLOW_BIT) != 0 { return .None }
+                        match merge_rowid_list_add(be.bytes.view_of(), de.bytes.view_of(), le.bytes.view_of()) {
+                            .Some(merged_bytes) => {
+                                if merged_bytes.len() > INLINE_MAX { return .None }
+                                merged.push(StoredEntry { key, raw_len: merged_bytes.len().to_u32(), bytes: merged_bytes })
+                            },
+                            .None => return .None,
+                        }
+                    } else {
+                        match row_delta_entry(key, be, de, le, row_deltas) {
+                            .Some(entry) => merged.push(entry),
+                            .None => return .None,
+                        }
                     }
                 }
             }
             ib += 1
-            id += 1
-            il += 1
+            if at_d { id += 1 }
+            if at_l { il += 1 }
         } else if at_d && at_l {
             // Both sides added the same new key. For index rowid-list leaves a
             // commutative union can combine disjoint rowid additions; table
@@ -1693,6 +1727,7 @@ priv fn delete_node(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64) -> 
             }
         }
         if !removed { return NodeDelete { removed: false, has_replacement: false, replacement: 0 } }
+        tx.leaf_deletes.push(LeafDelete { page: page_id, key })
         let newp = encode_leaf_stored(out)?
         tx.write(page_id, newp.view_of())?
         return NodeDelete { removed: true, has_replacement: false, replacement: 0 }
