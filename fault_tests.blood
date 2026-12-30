@@ -758,13 +758,16 @@ test "SimFs lane payload CRC detects corruption on runtime read and reopen" {
                 }
                 // Flip a byte inside the staged page in lane file 1.
                 let lane_path = "/lane-crc.db-lane-1"
+                // Lane frames now start with an 8-byte header (magic + length);
+                // flip the first payload byte to corrupt the encoded page.
                 let raw = std.bytes.Bytes.from_vec(std.sys.Fs.read(lane_path)?)
-                let orig = raw.view_of()[100]
+                let flip_at: u64 = 8
+                let orig = raw.view_of()[flip_at]
                 let lfd = std.sys.Fs.open(lane_path, .ReadWrite)?
                 defer std.sys.close_quiet(move lfd)
                 let one = std.bytes.Bytes.zeroed(1)
                 one.set(0, orig ^ 0x5au8)
-                let _ = std.sys.Fs.write_at(lfd, 100, one.view_of())?
+                let _ = std.sys.Fs.write_at(lfd, flip_at, one.view_of())?
 
                 let r = e.begin_read()?
                 let rt: bool = try {

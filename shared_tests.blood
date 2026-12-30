@@ -647,7 +647,15 @@ test "shared lanes grow beyond 16MiB per engine and checkpoint resets lane files
         // Explicit lane-staging mode coverage (shared mode defaults to WAL pages).
         Engine.set_wal_direct(mut e, false)
 
-        let page = t_page(77)
+        // Incompressible page so the lane frame takes the raw fallback size
+        // (~4104 bytes) and still exercises growth beyond the old 16MiB cap.
+        let page_b = std.bytes.Bytes.zeroed(PAGE_SIZE)
+        let pi: u64 = 0
+        while pi < PAGE_SIZE {
+            page_b.set(pi, ((pi * 73 + 41) % 251).to_u8())
+            pi += 1
+        }
+        let page = page_b.into_vec()
         let i: u64 = 0
         while i < 4300 {
             let tx = e.begin_write(.Snapshot)?
@@ -1704,5 +1712,114 @@ test "global lane quota aggregates footprint across engines and defers lane GC" 
         let r2 = e1.begin_read()?
         assert r2.read(e1, 1)? == p2
         e1.end_read(move r2)
+    }
+}
+
+
+test "lane page frames compress zero-heavy pages and round-trip raw/compressed pages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-lane-frame")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        Engine.set_wal_direct(mut e, false)
+        // 1: mostly zeros; 2: single repeated byte (runs >128 split); 3:
+        // alternating bytes (incompressible literal stream -> raw fallback);
+        // 4: pseudo-random incompressible page.
+        let p1 = t_page(41)
+        let p2: Vec<u8> = []
+        let k2: u64 = 0
+        while k2 < PAGE_SIZE { p2.push(0x55u8); k2 += 1 }
+        let p3b = std.bytes.Bytes.zeroed(PAGE_SIZE)
+        let k3: u64 = 0
+        while k3 < PAGE_SIZE {
+            p3b.set(k3, if (k3 % 2) == 0 { 1u8 } else { 2u8 })
+            k3 += 1
+        }
+        let p3 = p3b.into_vec()
+        let p4b = std.bytes.Bytes.zeroed(PAGE_SIZE)
+        let k4: u64 = 0
+        while k4 < PAGE_SIZE {
+            p4b.set(k4, ((k4 * 73 + 41) % 251).to_u8())
+            k4 += 1
+        }
+        let p4 = p4b.into_vec()
+        let tx = e.begin_write(.Snapshot)?
+        tx.write(1, p1.view_of())?
+        tx.write(2, p2.view_of())?
+        tx.write(3, p3.view_of())?
+        tx.write(4, p4.view_of())?
+        match e.commit(move tx)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        let lane_len = std.sys.Fs.stat("$path-lane-1")?.len
+        // Two compressed frames + two raw frames fit well under 3 raw pages.
+        assert lane_len > 0 && lane_len < 3 * PAGE_SIZE
+        assert Engine.lane_bytes(e) == 4 * PAGE_SIZE
+        let r = e.begin_read()?
+        assert r.read(e, 1)? == p1
+        assert r.read(e, 2)? == p2
+        assert r.read(e, 3)? == p3
+        assert r.read(e, 4)? == p4
+        e.end_read(move r)
+        match e.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+        Engine.close(move e)
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+        let r2 = e2.begin_read()?
+        assert r2.read(e2, 1)? == p1
+        assert r2.read(e2, 2)? == p2
+        assert r2.read(e2, 3)? == p3
+        assert r2.read(e2, 4)? == p4
+        e2.end_read(move r2)
+    }
+}
+
+
+test "WAL-direct page records use framed compression and round-trip" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-wal-frame")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        Engine.set_wal_direct(mut e, true)
+        let p1 = t_page(51)
+        let p2b = std.bytes.Bytes.zeroed(PAGE_SIZE)
+        let k: u64 = 0
+        while k < PAGE_SIZE {
+            p2b.set(k, ((k * 73 + 41) % 251).to_u8())
+            k += 1
+        }
+        let p2 = p2b.into_vec()
+        let tx = e.begin_write(.Snapshot)?
+        tx.write(1, p1.view_of())?
+        tx.write(2, p2.view_of())?
+        match e.commit(move tx)? {
+            .Committed { txid } => assert txid == 1,
+            .Conflict => assert false,
+        }
+        let wal_len = std.sys.Fs.stat("$path-wal")?.len
+        // One compressed frame + one raw frame + headers fits under 5 KiB.
+        assert wal_len > PAGE_SIZE && wal_len < 5200
+        assert Engine.wal_direct(e)
+        let r = e.begin_read()?
+        assert r.read(e, 1)? == p1
+        assert r.read(e, 2)? == p2
+        e.end_read(move r)
+        match e.checkpoint()? {
+            .Done { .. } => {},
+            .Busy => assert false,
+        }
+        Engine.close(move e)
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+        let r2 = e2.begin_read()?
+        assert r2.read(e2, 1)? == p1
+        assert r2.read(e2, 2)? == p2
+        e2.end_read(move r2)
     }
 }

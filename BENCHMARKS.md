@@ -2146,3 +2146,63 @@ quota across engines + deferred GC), differential 85 statements × 4 seeds,
 23 Python + 10 Node + 11 Go driver tests, C ABI examples and header identical,
 tmpfs soak (8 workers × 2 s: 13,202 commits, balance conserved), `perf_gate`
 PASS (**7,242 req/s** vs min 600), site build unchanged.
+
+
+### Pass 7 phase 2 (2026-12-30): framed page compression for lane and WAL-direct payloads
+
+**Target:** reduce WAL/lane write amplification — pages are mostly zero padding
+(B-tree/leaf/index pages use a small prefix; ~79% zero bytes in sampled lane
+payloads), yet every dirty page previously wrote a full 4 KiB.
+
+**Changes:**
+
+- **Page frame codec** (`sqlpp_page_encode`/`sqlpp_page_decode` in `shm_lock.c`,
+  pure memory): 8-byte frame header (`magic`, stored `payload_len`) + PackBits-
+  style RLE payload. Runs >= 3 bytes become 2-byte repeat tokens; literal runs
+  up to 128 bytes use 1-byte control. If the compressed payload is not smaller
+  than 4096 bytes, a raw frame stores the original page (header + 4096).
+- **Lane staging (`LANE_VERSION` 2→3):** dirty pages are encoded into frames in
+  the per-engine lane file; version offsets/WAL lane records point at frame
+  starts, so WAL/idx/ring formats are unchanged. `Engine.lane_cursor` tracks
+  physical frame bytes while `lane_logical` preserves logical (uncompressed)
+  quota/API accounting (`Engine.lane_bytes`, global shm quota) so checkpoint
+  frequency stays stable. Checkpoint compaction re-encodes retained versions
+  into the consolidated lane; reads decode frames via `read_frame_page` (single
+  read) and verify CRC on the reconstructed full page.
+- **WAL-direct (`WAL_FORMAT_VERSION` 1→2):** shared WAL-direct prebuilt/fallback
+  page records and non-shared `publish_tx` page records now carry framed page
+  payloads; scanners accept variable `KIND_PAGE` lengths for format >= 2 and
+  verify record CRCs over the frame bytes. Legacy format 0/1 WALs still open
+  and replay raw 4096-byte page records (engine tracks `wal_format`; writes on a
+  legacy WAL stay raw until the next checkpoint writes format 2).
+- Tests updated/added: incompressible lane growth test, lane frame
+  compressed/raw round-trip + reopen, WAL-direct frame round-trip/WAL size, and
+  dynamic crash-injection cuts over compressed record boundaries; lane CRC
+  corruption test flips a frame payload byte.
+
+**Results (tmpfs, 12-core host, 4 workers, seed 42):**
+
+| metric | Pass 7 phase 1 | Pass 7 phase 2 | change |
+|---|---:|---:|---:|
+| 10 s lane file bytes (2 runs) | 49.0 / 40.8 MB | **12.8 / 11.8 MB** | **~3.5–3.8× smaller** |
+| 10 s run directory (2 runs) | 69–77 MB | **41–42 MB** | ~1.7× smaller |
+| 10 s req/s (2 runs) | 5,449 / 5,366 | 5,262 / 5,234 | ~−3.0% (encode/decode CPU) |
+| 10 s combined p95 | 5.16–5.41 ms | 5.48–5.51 ms | within ~6% |
+| 10 s max latency | 25.4–25.9 ms | 28.5–30.0 ms | +3–4 ms (checkpoint decode) |
+| Paired 60 s req/s | 2,473 vs 2,187 (SQLite, 1.13×) | **2,604 vs 2,266 (1.15×)** | throughput recovered/noise |
+| Paired 60 s max latency | 39.6 vs 49.0 ms | **29.4 vs 66.3 ms** | still better than SQLite |
+| Paired 60 s combined p95 | 11.78 vs 15.41 ms | **12.48 vs 14.66 ms** | better |
+| WAL-direct unit fixture (2 pages: zero-heavy + incompressible) | 64 + 2×(32+4096) + 32 = 8,288 B | **< 5,200 B** (one compressed frame + one raw frame) | ~1.6×+ |
+| Zero-heavy page lane slot | 4,096 B | ~8 + RLE (typically < 200 B) | ~20× per page |
+
+**Trade-off noted:** compression costs ~3% tmpfs throughput in the short 10 s
+run due to encode/decode CPU; the 60 s paired run remains ahead of SQLite3
+(1.15×) with lower tail latency. NVMe WAL-direct framing is covered by unit
+tests and uses the same frame codec; an NVMe paired rerun is the honest next
+measurement (NVMe spread ±15%).
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **157/157
+Blood tests**, differential 85 statements × 4 seeds, 23 Python + 10 Node + 11 Go
+driver tests, C ABI examples and header identical, tmpfs soak (8 workers × 2 s:
+29,373 commits, balance conserved), `perf_gate` PASS (**7,701 req/s** vs min
+600), site build unchanged.

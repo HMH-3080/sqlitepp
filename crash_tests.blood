@@ -52,11 +52,18 @@ test "crash injection over MemFs: WAL append truncation at every record phase" {
         Engine.close(move e)
 
         let tail_len = full_len - base_len
-        // Two 4096-byte page records with 32-byte headers + 32-byte commit.
-        assert tail_len == 2 * (RECORD_HEADER_SIZE + PAGE_SIZE) + RECORD_HEADER_SIZE
+        // Framed page records have variable payload lengths (compressed for
+        // these zero-heavy pages); derive both record lengths from the frames.
+        let plen1 = get_u32_le(full_wal, base_len + RECORD_HEADER_SIZE + 4).to_u64()
+        let rec1_len = RECORD_HEADER_SIZE + PAGE_FRAME_HEADER + plen1
+        let rec2_at = base_len + rec1_len
+        let plen2 = get_u32_le(full_wal, rec2_at + RECORD_HEADER_SIZE + 4).to_u64()
+        let rec2_len = RECORD_HEADER_SIZE + PAGE_FRAME_HEADER + plen2
+        assert tail_len == rec1_len + rec2_len + RECORD_HEADER_SIZE
         let cuts: Vec<u64> = [
-            0, 1, 8, 16, 31, 32, 40, 2000, 4127, 4128,
-            4129, 4160, 4260, 8224, 8255, 8256, 8257, 8271, 8287, 8288,
+            0, 1, 8, 16, 31, 32, rec1_len / 2, rec1_len - 1, rec1_len,
+            rec1_len + 1, rec1_len + rec2_len / 2, rec1_len + rec2_len - 1,
+            rec1_len + rec2_len, rec1_len + rec2_len + 1, tail_len - 1, tail_len,
         ]
         let ci: u64 = 0
         while ci < cuts.len() {
@@ -239,9 +246,15 @@ test "readable WAL header from an unsupported version, page size or format is re
         let written = std.bytes.Bytes.from_vec(move wal.clone())
         assert get_u64_le(written.view_of(), 44) == WAL_FORMAT_VERSION
 
-        // A valid header with a legacy (zero) stamp still opens and replays.
-        let legacy = fmt_wal_with_header(move wal.clone(), fmt_patched_header(wal, 2, 0))
-        std.sys.Fs.write(wal_path, legacy)?
+        // A valid legacy (zero-stamp, raw-page) WAL still opens and replays.
+        let legacy_hdr = std.bytes.Bytes.from_vec(fmt_patched_header(wal, 2, 0))
+        let legacy_body = std.bytes.Bytes.new()
+        append_page_record(mut legacy_body, 1, 1, page.view_of())
+        append_commit_record(mut legacy_body, 1, 2)
+        let legacy = std.bytes.Bytes.with_capacity(legacy_hdr.len() + legacy_body.len())
+        legacy.push_bytes(legacy_hdr.view_of())
+        legacy.push_bytes(legacy_body.view_of())
+        std.sys.Fs.write(wal_path, legacy.into_vec())?
         let e0 = Engine.open(path)?
         assert e0.latest_txid() == 1
         let r0 = e0.begin_read()?
