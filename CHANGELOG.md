@@ -11,6 +11,17 @@ releases.
 
 ### Added
 
+- Pass 7 phase 1 (checkpoint latency, allocator space amplification, lane GC):
+  connection-local reuse of unused shared page-id batch ids across transactions;
+  global lane-byte footprint in shm v7 (layout size unchanged, reusing unused
+  FIFO fields) so auto-checkpoint quota applies across all writers; deferred
+  lock-free lane GC outside the main lock with CAS completion; full checkpoint
+  rotates to a fresh own lane instead of truncating all lanes under the lock;
+  page-sorted checkpoint materialization without redundant buffer clones/CRC.
+  Paired 60 s mixed tmpfs: max latency **131 → 31 ms**, main file **518 → 38 MB**
+  (60 s, ~1.6 MB SQLite-equivalent dataset), 10 s main file **277 → 27 MB**;
+  60 s throughput **2,609 vs 2,532 req/s**, paired vs SQLite3 **2,473 vs
+  2,187 (1.13×)** with max 39.6 ms vs 49.0 ms; 155 Blood tests green.
 - Pass 6 read-path and core caches (P1 gap closure): connection-local bounded
   parsed-statement ring cache for `Db.exec`/`Db.exec_script` (immutable
   `Prepared` ASTs, xxh64+SQL lookup, parse failures not cached), persistent

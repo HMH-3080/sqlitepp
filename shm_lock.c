@@ -50,8 +50,10 @@ typedef struct {
     /* --- v2 additions (append-only; offsets above unchanged) --- */
     uint64_t pub_last_txid;
     uint64_t pub_wal_end;
-    uint32_t fifo_next_ticket;
-    uint32_t fifo_now_serving;
+    /* v7: replaces the unused rejected FIFO ticket fields at the same offset
+       (layout size unchanged): global bytes staged into lane files since the
+       last checkpoint, reset on checkpoint. */
+    uint64_t lane_bytes_total;
     uint64_t snap_epochs_hi[768];
     SqlppSnapSlot snap_slots[1024];
     /* --- v3 additions (append-only; offsets above unchanged) ---
@@ -81,6 +83,7 @@ typedef struct {
 } SqlppShmLock;
 #define SQLPP_SHM_MAGIC 0x33504c505053484dULL
 #define SQLPP_SHM_LEN 641032ULL
+_Static_assert(sizeof(SqlppShmLock) <= SQLPP_SHM_LEN, "SqlppShmLock exceeds SQLPP_SHM_LEN");
 #define SQLPP_SNAP_SLOTS 1024
 #define SQLPP_FREE_CAP 65536ULL
 #define SQLPP_FREE_RET_CAP 4096ULL
@@ -114,6 +117,24 @@ int32_t sqlpp_shm_set_gc_limit(uint64_t ptr, uint64_t gc_limit) {
     if (ptr == 0) return -1;
     __atomic_store_n(&((SqlppShmLock *)(uintptr_t)ptr)->gc_limit, gc_limit, __ATOMIC_RELEASE);
     return 0;
+}
+uint64_t sqlpp_shm_lane_bytes(uint64_t ptr) {
+    if (ptr == 0) return 0;
+    return __atomic_load_n(&((SqlppShmLock *)(uintptr_t)ptr)->lane_bytes_total, __ATOMIC_ACQUIRE);
+}
+uint64_t sqlpp_shm_lane_add(uint64_t ptr, uint64_t bytes) {
+    if (ptr == 0) return 0;
+    return __atomic_add_fetch(&((SqlppShmLock *)(uintptr_t)ptr)->lane_bytes_total, bytes, __ATOMIC_RELEASE);
+}
+int32_t sqlpp_shm_lane_set(uint64_t ptr, uint64_t bytes) {
+    if (ptr == 0) return -1;
+    __atomic_store_n(&((SqlppShmLock *)(uintptr_t)ptr)->lane_bytes_total, bytes, __ATOMIC_RELEASE);
+    return 0;
+}
+int32_t sqlpp_shm_gc_done(uint64_t ptr, uint64_t expected) {
+    if (ptr == 0) return 0;
+    uint64_t exp = expected;
+    return __atomic_compare_exchange_n(&((SqlppShmLock *)(uintptr_t)ptr)->gc_limit, &exp, 0ULL, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) ? 1 : 0;
 }
 static int sqlpp_pid_dead(uint32_t pid);
 static inline int32_t futex_wait_ms(uint32_t *p, uint32_t val, int ms);

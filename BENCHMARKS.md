@@ -2068,3 +2068,81 @@ differential 85 statements × 4 seeds, 23 Python + 10 Node + 11 Go driver
 tests, C ABI examples and header identical, tmpfs soak (8 workers × 2 s:
 11,566 commits, balance conserved), `perf_gate` PASS (**5,949 req/s** vs min
 600), and the site build input unchanged.
+
+
+### Pass 7 phase 1 (2026-12-30): checkpoint latency, allocator space amplification and lane GC
+
+**Root causes measured with per-phase checkpoint traces:**
+
+- **Sparse page-id allocator gaps:** every shared transaction that allocated a
+  page reserved a 32-id batch from `<path>-alloc` and discarded the unused
+  31 ids, leaving zero gaps below the high-water mark. A realistic 500-order
+  insert run grew the logical database from 3,566 to 10,625 pages (69% growth
+  for ~232 real pages); a 60 s mixed run reached **518 MB main file for a ~1.6 MB
+  SQLite-equivalent dataset (38 MB after the fix)**. The gap-inflated page
+  count made checkpoint materialization and `<path>-sum` full rebuilds cost tens
+  of ms (first checkpoint phase 2 28 ms / 5,777 pages; checksum fallback up to
+  54 ms over 84k pages).
+- **Synchronous lane GC under the main lock:** once no old-epoch snapshot pinned
+  old lane files, `maybe_gc_lanes` truncated all old lanes while holding the
+  publish lock; freeing ~200 MB of tmpfs lane pages took **46 ms** under the
+  lock (`finish_incremental_checkpoint` in one trace: 49 ms of its 58 ms phase 3).
+- **Per-engine lane quota:** `maybe_auto_checkpoint` compared the per-engine
+  `lane_cursor` to the 64 MiB quota, so four writers could stage ~250 MB before
+  one engine reached the limit, amplifying both checkpoint volume and disk use.
+
+**Changes:**
+
+- **Connection-local allocator spare batch:** `Engine.commit`/rollback return
+  unused `[alloc_next, alloc_end)` ids to the engine; the next transaction on
+  that connection reuses them while the shared epoch is unchanged. Transactions
+  that allocate one page no longer create 31-id gaps.
+- **Global lane footprint in shm v7:** the two unused rejected-FIFO fields in
+  `SqlppShmLock` are replaced at the same offset (layout size unchanged,
+  641,032 bytes) by `lane_bytes_total`; commits add committed lane bytes,
+  checkpoints reset it (retained consolidated bytes on incremental; zero on
+  full). `maybe_auto_checkpoint` uses `max(wal_foot, global_lane_bytes)` on lane
+  staging, so the configured quota now applies across all writers.
+- **Deferred lock-free lane GC:** full checkpoint rotates to a fresh own lane
+  instead of truncating every lane under the main lock; incremental checkpoint
+  no longer runs GC in phase 3. Old lanes are truncated outside the main lock by
+  later commits once no old-epoch snapshot exists, with a CAS on the shared
+  GC limit (`sqlpp_shm_gc_done`) so a newer checkpoint's GC request is not lost.
+  Explicit `Engine.checkpoint` still performs best-effort GC after unlocking.
+- **Cheaper checkpoint copy path:** sorted phase-2 jobs by page for locality and
+  avoided the redundant page-buffer clone/CRC pass when reading committed
+  versions (reuse the verified version CRC).
+
+**Results (tmpfs, same 12-core host, `real_workload_bench.py` 4 workers, seed 42):**
+
+| workload | pre-Pass-7 (`b02a3cb`) | Pass 7 phase 1 | change |
+|---|---:|---:|---:|
+| 10 s req/s (2 runs) | 5,084 / 5,158 | **5,444 / 5,189** | ~+3.8% mean |
+| 10 s max latency | 105.7 / 129.5 ms | **31.1 / 31.9 ms** | **~−75%** |
+| 10 s read max latency | 104.4 / 101.7 ms | **18.4–20.7 ms** | **~−80%** |
+| 10 s write max latency | 105.7 / 129.5 ms | **30.8–31.9 ms** | **~−76%** |
+| 10 s main file | 277 MB | **27 MB** | **~10× smaller** |
+| 10 s run directory | 230–238 MB | **53–74 MB** | ~3.5–4× smaller |
+| 60 s req/s | 2,532 | **2,609** | +3.0% |
+| 60 s max latency | 131.2 ms | **31.2 ms** | **−76%** |
+| 60 s main file | 518 MB | **38 MB** | **−93%** |
+| 60 s run directory | 144 MB (sparse) | **97 MB** | −33% |
+| `CHECKPOINT` job copy pages (typical) | 5,777 / ~29 ms | **~2,700 / ~15 ms** | ~2.1× fewer / faster |
+| checkpoint phase 3 lock | ~9–58 ms (GC + metadata) | **2–7 ms** | mostly GC removed |
+
+**Paired 60 s mixed tmpfs vs SQLite3 WAL after Pass 7 phase 1:** Sqlite++
+**2,473 vs 2,187 req/s = 1.13×**; combined p50/p95 0.15/11.78 ms vs
+0.04/15.41 ms; max latency **39.6 ms vs 49.0 ms** (previously 127.5 vs 64.4 ms);
+read p50/p95 0.12/17.37 ms vs 0.03/19.92 ms; write p50/p95 0.17/0.43 ms vs
+0.05/0.44 ms; 0 failed; invariants OK.
+
+**Not yet in phase 1:** per-page WAL/lane payload delta or compression (full
+4 KiB pages are still written per dirty page; the fix removed sparse allocator
+gaps and bounded the lane footprint first). This is the next Pass 7 slice.
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **155/155
+Blood tests** (2 new: allocator spare reuse across transactions; global lane
+quota across engines + deferred GC), differential 85 statements × 4 seeds,
+23 Python + 10 Node + 11 Go driver tests, C ABI examples and header identical,
+tmpfs soak (8 workers × 2 s: 13,202 commits, balance conserved), `perf_gate`
+PASS (**7,242 req/s** vs min 600), site build unchanged.
