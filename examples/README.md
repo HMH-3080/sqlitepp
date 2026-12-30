@@ -176,7 +176,7 @@ throughput, and a row-count check per workload (`upd_disjoint`, `ins_explicit`,
 `RETRY_LIMIT` (1000) commits in a row on one transaction is reported as
 `FAIL errors=['too many conflicts']` (writer starvation, see the Pass 4
 baseline in [../BENCHMARKS.md](../BENCHMARKS.md)). `--max-conflicts RATE` turns
-it into a gate (exit 1 above that median conflicts/tx). Pass 10 (freelist-only page-0 relaxation): `ins_indexed` conflicts/tx drops **0.32 → 0.18 (−44%)** in `mw_probe` (8×300×8, repeat-2 median vs base `bbcca71`); other workloads within noise. Pass 11 (dirty-side delete merging): `mw_probe queue` conflicts/tx drops **0.22 → 0.06 (−72%)** with +16–50% throughput (8×300×8, repeat-2, vs Pass10 `32e6293`); `--bench-mw2 16 300` queue conflicts 362 → 312 and throughput +6%. `ckpt_probe.py` grows
+it into a gate (exit 1 above that median conflicts/tx). Pass 10 (freelist-only page-0 relaxation): `ins_indexed` conflicts/tx drops **0.32 → 0.18 (−44%)** in `mw_probe` (8×300×8, repeat-2 median vs base `bbcca71`); other workloads within noise. Pass 12 (split-aware leaf merge within latest parent bounds): `mw_probe queue` conflicts 148 → 125 (−16%), indexed 457 → 438 (−4%); Go stress parity. Pass 11 (dirty-side delete merging): `mw_probe queue` conflicts/tx drops **0.22 → 0.06 (−72%)** with +16–50% throughput (8×300×8, repeat-2, vs Pass10 `32e6293`); `--bench-mw2 16 300` queue conflicts 362 → 312 and throughput +6%. `ckpt_probe.py` grows
 one table in batches and times an explicit checkpoint after every second
 batch, showing whether checkpoint time tracks database size or only the pages
 changed. The comparison scripts (`compare_sqlite3.py`, `compare_heavy.py`)
