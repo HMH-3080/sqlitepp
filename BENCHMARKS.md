@@ -2565,3 +2565,44 @@ sibling. Pass 12 conflicted to avoid placing out-of-range keys in the left leaf.
 Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
 soak (32-account kill/respawn + 2-account hot transfers), site build green.
+
+
+### Pass 14 (2026-12-30, experimental trade-off): la_full table-leaf split merge
+
+**Target:** `la_full` conflicts where dirty and latest each fit a full leaf, but
+their merged table rows exceed `PAGE_SIZE` by one or more entries.
+
+**Changes:**
+
+- **Overflow split in resolve:** after split-aware redirection, an overflowing
+  merged **table** leaf (index leaves still conflict) is split into balanced
+  left/right leaves. The new right page id comes from the transaction's attached
+  shared allocator spare batch (engine spare cursor advanced; no shm lock taken
+  under the commit lock). The latest parent internal page is updated with the
+  new separator/child and published with the new page via `merge_extra_pages`.
+  Root leaves, full parents, missing spare pages, quota violations, duplicates
+  and index leaves fall back to `.Conflict`.
+- **Publish accounting:** `merge_extra_pages` is now an id list; `publish_lane_tx`
+  keeps the original staged `dirty_pages` order/CRCs and appends only the new
+  parent/right pages so normal merged commits keep precomputed CRCs; `np` still
+  respects `trim_pages`.
+- **Tests:** new overflow split test (near-full right table leaf, two concurrent
+  large inserts -> split + parent update + reopen/integrity/later insert); suite
+  **173 Blood tests**.
+
+**Results (main `c682f26` = Pass 13 vs Pass 14 table-only split, tmpfs):**
+
+- **Go direct stress (16×3000×10 s, median-of-3):** retries **4,680 → 1,726
+  (−63%)**, p99 **1,387 → 1,288 ms (−7%)**, but throughput **5,071 → 4,721
+  req/s (−7%)**, p50 **544 → 587 ms (+8%)**, p95 856 → 873 ms (+2%); invariants
+  exact, 0 failures both.
+- The retry reduction is real, but the extra parent/right page work happens
+  inside the global commit lock (whereas baseline conflicts/retries run outside
+  the lock in parallel), so this is a **trade-off** rather than a net throughput
+  win. Kept as an experimental branch; default `main` remains Pass 13 optimized
+  for throughput.
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **173/173
+Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
+examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
+soak, site build green.

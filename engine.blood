@@ -272,9 +272,9 @@ pub struct WriteTx {
     /// Immediate B+tree parent page id (0 for a root leaf) recorded on every
     /// insert_rec visit; used to validate split-aware merged leaf bounds.
     priv leaf_parents: Map<u64, u64>
-    /// Set by conflict merge when it routed dirty additions into a latest right
-    /// sibling page not present in the original staged dirty-page set.
-    priv merge_extra_pages: bool
+    /// New dirty page ids added by conflict merge (redirected sibling or
+    /// split-merge parent/right pages) not present in the staged dirty set.
+    priv merge_extra_pages: Vec<u64>
 }
 
 /// An open database. Holds raw descriptors so the engine stays an ordinary
@@ -2633,7 +2633,7 @@ priv fn new_write_tx(snapshot: u64, handle: u64, mode: Isolation, slot: u64, tok
         row_deltas: [],
         leaf_deletes: [],
         leaf_parents: Map.new(),
-        merge_extra_pages: false,
+        merge_extra_pages: [],
     }
 }
 
@@ -3080,7 +3080,7 @@ priv fn page0_free_head_only_change(e: view Engine, baseline: u64, latest_txid: 
 /// of disjoint keys on the same leaf (same key set/order), the transaction's
 /// dirty leaf is merged onto the latest leaf and can commit. Serializable
 /// transactions stay page-level.
-priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn resolve_conflicts(mut e: Engine, mut tx: WriteTx) -> ResolveOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let baseline: u64 = tx.snapshot
     let dirty_pages: Vec<u64> = tx.dirty.keys()
     let write_conflict = false
@@ -3141,7 +3141,7 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
                         if tx.row_deltas[cdi].page == p { page_deltas.push(tx.row_deltas[cdi]) }
                         cdi += 1
                     }
-                    match btree_merge_leaf_values(e, mut tx, p, baseline, move bv, move dv, move lv, allow_list_union, page_deltas)? {
+                    match btree_merge_leaf_values(mut e, mut tx, p, baseline, move bv, move dv, move lv, allow_list_union, page_deltas)? {
                         .Some(done) => {
                             tx.dirty.insert(p, move done)
                             tx.merged_pages.push(p)
@@ -3272,7 +3272,7 @@ priv fn patch_prebuilt_record_crc(mut b: std.bytes.Bytes, rec_at: u64, payload_l
 }
 
 priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, offsets: Vec<u64>, lane_id: u64, lane_end_off: u64, crcs: Vec<u32>, initial_new_pages: u64, force_wal_pages: bool, has_prebuilt: bool, move prebuilt_data: Vec<u8>, prebuilt_recs: Vec<u64>, prebuilt_crcs: Vec<u32>) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let resolved = resolve_conflicts(e, mut tx)?
+    let resolved = resolve_conflicts(mut e, mut tx)?
     let cache_out = std.mem.replace(mut tx.cache, PageCache.new())
     e.last_tx_cache = .Some(move cache_out)
     if resolved is .Conflict {
@@ -3281,16 +3281,32 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
         return .Conflict
     }
     if resolved is .Merged { e.stat_merged_commits += 1 }
-    let added_pages = tx.merge_extra_pages
+    let has_extra_pages = tx.merge_extra_pages.len() > 0
     let np: u64 = match tx.trim_pages {
         .Some(n) => n,
         .None => if tx.max_page > initial_new_pages { tx.max_page } else { initial_new_pages },
     }
     let fl_plan = prepare_shared_freelist(mut e, mut tx)?
     let fl_changed = fl_plan.changed
-    let pub_pages: Vec<u64> = if fl_changed || added_pages { tx.dirty.keys() } else { dirty_pages.clone() }
+    let pub_pages: Vec<u64> = if fl_changed {
+        tx.dirty.keys()
+    } else if has_extra_pages {
+        let v: Vec<u64> = []
+        let di: u64 = 0
+        while di < dirty_pages.len() { v.push(dirty_pages[di]); di += 1 }
+        let ei: u64 = 0
+        while ei < tx.merge_extra_pages.len() {
+            let pid = tx.merge_extra_pages[ei]
+            if !tx.dirty.contains(pid) { return .Conflict }
+            v.push(pid)
+            ei += 1
+        }
+        v
+    } else {
+        dirty_pages.clone()
+    }
     let final_crcs: Vec<u32> = []
-    let use_wal_pages = force_wal_pages || fl_changed || added_pages || (resolved is .Merged && dirty_pages.len() > 0)
+    let use_wal_pages = force_wal_pages || fl_changed || has_extra_pages || (resolved is .Merged && dirty_pages.len() > 0)
     let txid: u64 = e.last_txid + 1
     let start: u64 = e.wal_end
     let prebuilt_ok = use_wal_pages && has_prebuilt && resolved is .Clean && !fl_changed && pub_pages.len() == prebuilt_recs.len() && pub_pages.len() > 0
@@ -3325,7 +3341,7 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
                             if tx.merged_pages[mi] == pub_pages[i] { was_merged = true }
                             mi += 1
                         }
-                        if !fl_changed && !added_pages && i < crcs.len() && !was_merged {
+                        if !fl_changed && i < crcs.len() && !was_merged {
                             final_crcs.push(crcs[i])
                         } else {
                             final_crcs.push(std.hash.crc32(data.view_of()))
@@ -3447,7 +3463,7 @@ priv fn publish_lane_tx(mut e: Engine, move tx: WriteTx, dirty_pages: Vec<u64>, 
 /// conflict, appends its frames plus commit record to the WAL, syncs, and
 /// publishes the new versions. Caller holds the commit lock when shared.
 priv fn publish_tx(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
-    let resolved = resolve_conflicts(e, mut tx)?
+    let resolved = resolve_conflicts(mut e, mut tx)?
     let cache_out = std.mem.replace(mut tx.cache, PageCache.new())
     e.last_tx_cache = .Some(move cache_out)
     if resolved is .Conflict {

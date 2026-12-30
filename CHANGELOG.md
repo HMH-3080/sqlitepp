@@ -11,6 +11,13 @@ releases.
 
 ### Added
 
+- Pass 14 (experimental trade-off: la_full table-leaf split merge): overflowing
+  merged table leaves split into balanced left/right pages using a spare page id
+  from the transaction allocator batch and update the latest parent via
+  `merge_extra_pages` (index leaves/root/full parent/quota fallback conflict).
+  Go stress retries **4,680 → 1,726 (−63%)**, p99 **−7%**, but throughput
+  **−7%** and p50 +8% because split work runs inside the commit lock; documented
+  as a trade-off, not a throughput win. 173 Blood tests. See BENCHMARKS.md.
 - Pass 13 (right-sibling redirect for split-out-of-range additions): merge
   partitions entries by latest parent bounds and merges dirty additions that
   exceed the left leaf's upper separator into the latest immediate right sibling

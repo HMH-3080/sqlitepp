@@ -730,7 +730,151 @@ priv fn row_delta_entry(key: u64, be: StoredEntry, de: StoredEntry, le: StoredEn
     .Some(StoredEntry { key, raw_len: enc.len().to_u32(), bytes: enc.into_vec() })
 }
 
-/// Validates split-aware merged leaf keys against the latest parent separator
+priv struct LeafSplitEntries {
+    left: Vec<StoredEntry>
+    right: Vec<StoredEntry>
+}
+
+/// Balanced two-page split for an overflowing merged leaf; both halves must fit
+/// PAGE_SIZE.
+priv fn choose_leaf_split(move merged: Vec<StoredEntry>) -> Option<LeafSplitEntries> {
+    let n = merged.len()
+    if n < 2 { return .None }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        total += 12 + merged[i].bytes.len()
+        i += 1
+    }
+    let best_k: u64 = 0
+    let best_max: u64 = PAGE_SIZE + 1
+    let sum_left: u64 = 0
+    let k: u64 = 1
+    while k < n {
+        sum_left += 12 + merged[k - 1].bytes.len()
+        let ls = NODE_HEADER + sum_left
+        let rs = NODE_HEADER + total - sum_left
+        if ls <= PAGE_SIZE && rs <= PAGE_SIZE {
+            let mx = if ls > rs { ls } else { rs }
+            if mx < best_max {
+                best_max = mx
+                best_k = k
+            }
+        }
+        k += 1
+    }
+    if best_k == 0 { return .None }
+    let left: Vec<StoredEntry> = []
+    let right: Vec<StoredEntry> = []
+    let idx: u64 = 0
+    for ent in move merged {
+        if idx < best_k { left.push(ent) } else { right.push(ent) }
+        idx += 1
+    }
+    .Some(LeafSplitEntries { left, right })
+}
+
+/// Takes one page id from the transaction's attached allocator spare batch
+/// without acquiring the shm lock while resolve_conflicts holds the commit
+/// lock; advances the engine's saved spare cursor so the id is not recycled.
+priv fn take_spare_page(mut e: Engine, mut tx: WriteTx) -> Option<u64> needs { std.sys.Fs, ShmLockSys } {
+    let ep_res: Result<u64, Error> = try { .Ok(shm_epoch(e)?) } catch { err => .Err(err) }
+    let ep = match ep_res { .Ok(v) => v, .Err(_) => return .None }
+    if tx.alloc_next >= tx.alloc_end || tx.alloc_epoch != ep { return .None }
+    let q = tx.alloc_next
+    if q == 0 { return .None }
+    tx.alloc_next = q + 1
+    if e.alloc_spare_epoch == ep && e.alloc_spare_next <= q && q < e.alloc_spare_end {
+        e.alloc_spare_next = q + 1
+        if e.alloc_spare_next >= e.alloc_spare_end {
+            e.alloc_spare_next = 0
+            e.alloc_spare_end = 0
+            e.alloc_spare_epoch = 0
+        }
+    }
+    .Some(q)
+}
+
+/// Splits an overflowing merged leaf into page_id plus a fresh right sibling
+/// from the transaction's spare allocator batch, updating the latest parent
+/// with the new separator/child. Returns left page bytes, or None fallback
+/// conflict (root leaf, full parent, missing spare, quota, bounds).
+priv fn split_merged_leaf_write(mut e: Engine, mut tx: WriteTx, page_id: u64, baseline: u64, move entries: Vec<StoredEntry>) -> Option<Vec<u8>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let _ = baseline
+    if !e.shared { return .None }
+    let parent = match tx.leaf_parents.get_cloned(page_id) { .Some(p) => p, .None => return .None }
+    if parent == 0 || tx.dirty.contains(parent) { return .None }
+    let lp_opt: Option<Vec<u8>> = try {
+        .Some(Engine.read_page(e, e.last_txid, parent)?)
+    } catch {
+        Error.NotFound => .None,
+        err => fail err,
+    }
+    let latest_parent = match lp_opt { .Some(v) => v, .None => return .None }
+    let parent_bytes = std.bytes.Bytes.from_vec(move latest_parent)
+    if btree_page_kind(parent_bytes) != NODE_INTERNAL { return .None }
+    let node = decode_internal(parent_bytes)?
+    let idx: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < node.entries.len() {
+        if node.entries[i].child == page_id { idx = i; found = true; break }
+        i += 1
+    }
+    let is_rightmost = node.rightmost == page_id
+    if !found && !is_rightmost { return .None }
+    let split = match choose_leaf_split(move entries) { .Some(v) => v, .None => return .None }
+    let sep = split.right[0].key
+    let left_page = encode_leaf_stored(split.left)?
+    let right_page = encode_leaf_stored(split.right)?
+    if found {
+        let old_sep = node.entries[idx].sep
+        if sep >= old_sep || split.right[split.right.len() - 1].key >= old_sep { return .None }
+    }
+    if node.entries.len() + 1 > MAX_INTERNAL_KEYS { return .None }
+    let q = match take_spare_page(mut e, mut tx) { .Some(v) => v, .None => return .None }
+    if q == 0 || q == page_id || q == parent { return .None }
+    if e.tx_quota_pages > 0 && tx.dirty.len() + 2 > e.tx_quota_pages { return .None }
+    if e.page_quota_pages > 0 && q + 1 > e.page_quota_pages { return .None }
+    let new_entries: Vec<InternalEntry> = []
+    let new_rightmost: u64 = if is_rightmost {
+        let j: u64 = 0
+        while j < node.entries.len() {
+            new_entries.push(node.entries[j])
+            j += 1
+        }
+        new_entries.push(InternalEntry { sep, child: page_id })
+        q
+    } else {
+        let old_sep = node.entries[idx].sep
+        let j: u64 = 0
+        while j < node.entries.len() {
+            if j == idx {
+                new_entries.push(InternalEntry { sep, child: page_id })
+                new_entries.push(InternalEntry { sep: old_sep, child: q })
+            } else {
+                new_entries.push(node.entries[j])
+            }
+            j += 1
+        }
+        node.rightmost
+    }
+    if new_entries.len() > MAX_INTERNAL_KEYS { return .None }
+    let parent_page = encode_internal(new_entries, new_rightmost)?
+    tx.write(q, right_page.view_of())?
+    tx.write(parent, parent_page.view_of())?
+    let _ = tx.leaf_parents.insert(q, parent)
+    if tx.index_leaf_pages.contains(page_id) {
+        let _ = tx.index_leaf_pages.insert(q)
+    }
+    tx.merged_pages.push(parent)
+    tx.merged_pages.push(q)
+    tx.merge_extra_pages.push(parent)
+    tx.merge_extra_pages.push(q)
+    .Some(left_page.into_vec())
+}
+
+/// Validates split-aware merged leaf keys against the latest parent separator/// Validates split-aware merged leaf keys against the latest parent separator
 /// range when the parent changed after the transaction snapshot, and routes
 /// dirty new keys that belong to the immediate right sibling into that latest
 /// sibling page (if it fits and has no duplicate keys). A latest-side split can
@@ -833,7 +977,7 @@ priv fn merge_leaf_parent_redirect(e: view Engine, mut tx: WriteTx, page_id: u64
         let _ = tx.index_leaf_pages.insert(sib)
     }
     tx.merged_pages.push(sib)
-    tx.merge_extra_pages = true
+    tx.merge_extra_pages.push(sib)
     .Some(left)
 }
 
@@ -856,7 +1000,7 @@ priv fn has_leaf_delete(tx: WriteTx, page: u64, key: u64) -> bool {
     false
 }
 
-pub fn btree_merge_leaf_values(e: view Engine, mut tx: WriteTx, page_id: u64, baseline: u64, move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>, allow_rowid_list_union: bool, row_deltas: Vec<RowDelta>) -> Option<Vec<u8>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn btree_merge_leaf_values(mut e: Engine, mut tx: WriteTx, page_id: u64, baseline: u64, move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>, allow_rowid_list_union: bool, row_deltas: Vec<RowDelta>) -> Option<Vec<u8>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let bp = std.bytes.Bytes.from_vec(move base)
     let dp = std.bytes.Bytes.from_vec(move dirty)
     let lp = std.bytes.Bytes.from_vec(move latest)
@@ -975,8 +1119,11 @@ pub fn btree_merge_leaf_values(e: view Engine, mut tx: WriteTx, page_id: u64, ba
             il += 1
         }
     }
-    if stored_leaf_size(merged) > PAGE_SIZE { return .None }
     let left = match merge_leaf_parent_redirect(e, mut tx, page_id, baseline, merged, used_split_drop)? { .Some(v) => v, .None => return .None }
+    if stored_leaf_size(left) > PAGE_SIZE {
+        if allow_rowid_list_union { return .None }
+        return split_merged_leaf_write(mut e, mut tx, page_id, baseline, left)?
+    }
     let out = encode_leaf_stored(left)?
     .Some(out.into_vec())
 }
