@@ -11,6 +11,15 @@ releases.
 
 ### Added
 
+- Pass 13 (right-sibling redirect for split-out-of-range additions): merge
+  partitions entries by latest parent bounds and merges dirty additions that
+  exceed the left leaf's upper separator into the latest immediate right sibling
+  leaf when bounds, duplicate-key and page-size checks pass; parent pages stay
+  untouched and split layout/allocation are unchanged. `merge_extra_pages`
+  extends `publish_lane_tx` page/CRC accounting only for redirected merges,
+  preserving `trim_pages` for VACUUM. Go stress (median-of-3) throughput
+  **+3.4%**, retries **−9.7%**, p95 **−19%**, p99 **−5%**, 0 failures. 172
+  Blood tests (1 new + updated split test). See BENCHMARKS.md Pass 13.
 - Pass 12 (split-aware leaf merge within latest parent bounds):
   `insert_rec` records immediate parent page ids in `WriteTx.leaf_parents`
   (savepoint-restored); three-way leaf merge now drops latest-moved base keys
