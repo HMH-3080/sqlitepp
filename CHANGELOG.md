@@ -11,6 +11,15 @@ releases.
 
 ### Added
 
+- Pass 8 phase 1 (online consistent binary backup): `Db.backup_to` /
+  C ABI `sqlpp_backup` / Python/Node/Go `backup()` now pin a read snapshot and
+  stream the latest committed pages plus a matching `<dest>-sum` checksum
+  sidecar to temporary files, then atomically rename into place. Other
+  connections may keep reading/writing and hold active transactions; backup no
+  longer checkpoints or requires an idle horizon. Rejects destinations that
+  collide with source/sidecar files; cleanup preserves existing destination on
+  failure. 158 Blood tests (new online backup test across lane + WAL-direct
+  staging), plus a multi-process live-traffic backup stress check.
 - Pass 7 phase 2 (framed page compression for lane + WAL-direct payloads):
   PackBits-style RLE page codec (`sqlpp_page_encode`/`sqlpp_page_decode`) with
   8-byte frame header and raw fallback; `LANE_VERSION` 3 stores compressed/raw
