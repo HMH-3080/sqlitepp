@@ -36,6 +36,8 @@ SQLPP_STALE = -13
 SQLPP_BADPAGE = -14
 SQLPP_MISUSE = -21
 SQLPP_RANGE = -25
+SQLPP_QUOTA = -26
+SQLPP_TOO_MANY_SNAPSHOTS = -27
 SQLPP_UNSUPPORTED = -1001
 
 SQLPP_INTEGER = 1
@@ -101,7 +103,7 @@ def _exception_for(code: int, message: str) -> Error:
         if any(k in low for k in ("no such", "syntax", "unexpected", "expected ", "unknown", "trailing")):
             return ProgrammingError(msg, code)
         return DatabaseError(msg, code)
-    if code in (SQLPP_BUSY, SQLPP_CONFLICT, SQLPP_IO, SQLPP_NOTFOUND, SQLPP_STALE):
+    if code in (SQLPP_BUSY, SQLPP_CONFLICT, SQLPP_IO, SQLPP_NOTFOUND, SQLPP_STALE, SQLPP_TOO_MANY_SNAPSHOTS):
         return OperationalError(msg, code)
     if code in (SQLPP_CORRUPT, SQLPP_BADPAGE):
         return DatabaseError(msg, code)
@@ -113,7 +115,7 @@ def _exception_for(code: int, message: str) -> Error:
 
 
 #: Error codes that mark a failure as safe to retry from scratch.
-RETRYABLE_CODES = frozenset({SQLPP_CONFLICT, SQLPP_BUSY, SQLPP_STALE})
+RETRYABLE_CODES = frozenset({SQLPP_CONFLICT, SQLPP_BUSY, SQLPP_STALE, SQLPP_TOO_MANY_SNAPSHOTS})
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -193,6 +195,8 @@ def _get_lib() -> ctypes.CDLL:
     sig("sqlpp_schema_version", ctypes.c_uint64, [ctypes.c_uint64])
     sig("sqlpp_checkpoint", ctypes.c_int32, [ctypes.c_uint64])
     sig("sqlpp_set_lane_quota", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint64])
+    sig("sqlpp_set_tx_quota", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint64])
+    sig("sqlpp_set_page_quota", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_uint64])
     sig("sqlpp_lane_bytes", ctypes.c_uint64, [ctypes.c_uint64])
     sig("sqlpp_set_sync_mode", ctypes.c_int32, [ctypes.c_uint64, ctypes.c_int32])
     sig("sqlpp_sync_mode", ctypes.c_int32, [ctypes.c_uint64])
@@ -423,6 +427,20 @@ class Connection:
         with self._lock:
             self._check_open()
             rc = self._lib.sqlpp_set_lane_quota(self._conn, int(bytes_))
+            if rc != SQLPP_OK:
+                self._raise_conn(rc)
+
+    def set_tx_quota_pages(self, pages: int) -> None:
+        with self._lock:
+            self._check_open()
+            rc = self._lib.sqlpp_set_tx_quota(self._conn, int(pages))
+            if rc != SQLPP_OK:
+                self._raise_conn(rc)
+
+    def set_page_quota_pages(self, pages: int) -> None:
+        with self._lock:
+            self._check_open()
+            rc = self._lib.sqlpp_set_page_quota(self._conn, int(pages))
             if rc != SQLPP_OK:
                 self._raise_conn(rc)
 

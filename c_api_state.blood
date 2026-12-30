@@ -35,6 +35,12 @@ pub const CSQL_BADPAGE: i32 = -14
 pub const CSQL_MISUSE: i32 = -21
 @export("SQLPP_RANGE")
 pub const CSQL_RANGE: i32 = -25
+
+@export("SQLPP_QUOTA")
+pub const CSQL_QUOTA: i32 = -26
+
+@export("SQLPP_TOO_MANY_SNAPSHOTS")
+pub const CSQL_TOO_MANY_SNAPSHOTS: i32 = -27
 @export("SQLPP_UNSUPPORTED")
 pub const CSQL_UNSUPPORTED: i32 = -1001
 
@@ -101,6 +107,8 @@ priv fn map_error(err: Error) -> i32 {
         Error.BadPageSize => CSQL_BADPAGE,
         Error.Conflict => CSQL_CONFLICT,
         Error.Busy => CSQL_BUSY,
+        Error.Quota => CSQL_QUOTA,
+        Error.TooManySnapshots => CSQL_TOO_MANY_SNAPSHOTS,
         Error.Sql { .. } => CSQL_SQL,
     }
 }
@@ -806,6 +814,26 @@ pub fn c_set_lane_quota(conn: u64, bytes: u64) -> i32 {
     provide { std.sys.SystemFs, ShmLockSys } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         Db.set_lane_quota(mut c.data[0].db, bytes)
+        put_conn(move c)
+        CSQL_OK
+    }
+}
+
+@export("sqlpp_set_tx_quota")
+pub fn c_set_tx_quota(conn: u64, pages: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        Db.set_tx_quota_pages(mut c.data[0].db, pages)
+        put_conn(move c)
+        CSQL_OK
+    }
+}
+
+@export("sqlpp_set_page_quota")
+pub fn c_set_page_quota(conn: u64, pages: u64) -> i32 {
+    provide { std.sys.SystemFs, ShmLockSys } {
+        let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
+        Db.set_page_quota_pages(mut c.data[0].db, pages)
         put_conn(move c)
         CSQL_OK
     }

@@ -147,7 +147,7 @@ Pass 5 phase 2 tmpfs (`--bench-scaling 2000`, median-of-3, adaptive lane staging
 default on tmpfs): 1 writer **89.0k tx/s**, 16 writers **147.6k tx/s** (**1.66×**
 scaling), `--bench-profile 16` **141.2k tx/s** with a **4 µs** refresh+publish
 critical section; `--bench-writers 16 2000` disjoint/ranges/hot
-**145.9k / 138.0k / 21.5k tx/s**. Durable filesystems keep WAL-direct full pages
+**145.9k / 138.0k / 21.5k tx/s**. Durable filesystems keep WAL-direct page records (framed/compressed since Pass 7 phase 2)
 (`SQLPP_WAL_DIRECT=1` forces it on tmpfs; `0` forces lane staging). A
 cross-process publish batch queue was prototyped and reverted; explicit
 leader/follower WAL fsync group commit batching remains.

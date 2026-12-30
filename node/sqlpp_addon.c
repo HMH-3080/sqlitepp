@@ -339,6 +339,20 @@ static napi_value fn_set_lane_quota(napi_env env, napi_callback_info info) {
     if (!js_to_u64(env, argv[0], &conn) || !js_to_u64(env, argv[1], &bytes)) return throw_msg(env, "bad args");
     napi_value r; napi_create_int32(env, sqlpp_set_lane_quota(conn, bytes), &r); return r;
 }
+static napi_value fn_set_tx_quota(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) return throw_msg(env, "setTxQuotaPages(conn, pages)");
+    uint64_t conn = 0, pages = 0;
+    if (!js_to_u64(env, argv[0], &conn) || !js_to_u64(env, argv[1], &pages)) return throw_msg(env, "bad args");
+    napi_value r; napi_create_int32(env, sqlpp_set_tx_quota(conn, pages), &r); return r;
+}
+static napi_value fn_set_page_quota(napi_env env, napi_callback_info info) {
+    size_t argc = 2; napi_value argv[2];
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) return throw_msg(env, "setPageQuotaPages(conn, pages)");
+    uint64_t conn = 0, pages = 0;
+    if (!js_to_u64(env, argv[0], &conn) || !js_to_u64(env, argv[1], &pages)) return throw_msg(env, "bad args");
+    napi_value r; napi_create_int32(env, sqlpp_set_page_quota(conn, pages), &r); return r;
+}
 static napi_value fn_lane_bytes(napi_env env, napi_callback_info info) {
     size_t argc = 1; napi_value argv[1];
     if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) return throw_msg(env, "laneBytes(conn)");
@@ -392,6 +406,8 @@ NAPI_MODULE_INIT() {
     EXPORT("inTransaction", fn_in_transaction);
     EXPORT("checkpoint", fn_checkpoint);
     EXPORT("setLaneQuota", fn_set_lane_quota);
+    EXPORT("setTxQuotaPages", fn_set_tx_quota);
+    EXPORT("setPageQuotaPages", fn_set_page_quota);
     EXPORT("laneBytes", fn_lane_bytes);
     EXPORT("backup", fn_backup);
     return exports;

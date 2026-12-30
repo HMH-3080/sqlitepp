@@ -347,6 +347,22 @@ class SqlppDBAPITest(unittest.TestCase):
             self.assertEqual(cur.lastrowid, 2)
 
 
+    def test_resource_quota_returns_typed_error(self):
+        with sqlpp.connect(self.db, shared=True) as conn:
+            conn.set_tx_quota_pages(1)
+            with self.assertRaises(sqlpp.DatabaseError) as ctx:
+                conn.execute("CREATE TABLE q (id INTEGER PRIMARY KEY, v TEXT)")
+            self.assertEqual(getattr(ctx.exception, "code", 0), sqlpp.SQLPP_QUOTA)
+            conn.set_tx_quota_pages(0)
+            conn.execute("CREATE TABLE q (id INTEGER PRIMARY KEY, v TEXT)")
+            conn.set_page_quota_pages(1)
+            with self.assertRaises(sqlpp.DatabaseError) as ctx2:
+                conn.execute("INSERT INTO q VALUES (1, 'a')")
+            self.assertEqual(getattr(ctx2.exception, "code", 0), sqlpp.SQLPP_QUOTA)
+            conn.set_page_quota_pages(0)
+            conn.execute("INSERT INTO q VALUES (1, 'a')")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM q").fetchone(), (1,))
+
     def test_strict_type_adapters(self):
         import uuid
         with sqlpp.connect(self.db, shared=True) as conn:

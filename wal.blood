@@ -42,9 +42,15 @@ pub enum Error {
     /// exhausted on repeated conflicts). The transaction is consumed;
     /// roll back and retry. Maps to `SQLPP_CONFLICT` in the C ABI.
     Conflict
-    /// A bounded resource is momentarily exhausted (snapshot registry
-    /// full). Retry shortly. Maps to `SQLPP_BUSY` in the C ABI.
+    /// A bounded resource is momentarily exhausted (lock/contend?). Retry
+    /// shortly. Maps to `SQLPP_BUSY` in the C ABI.
     Busy
+    /// A configured resource quota was exceeded (transaction dirty pages or
+    /// logical database page count). Maps to `SQLPP_QUOTA` in the C ABI.
+    Quota
+    /// Every snapshot registry slot is currently owned by a live transaction.
+    /// Maps to `SQLPP_TOO_MANY_SNAPSHOTS` in the C ABI.
+    TooManySnapshots
 }
 
 /// Human-readable description of an engine/SQL failure.
@@ -58,6 +64,8 @@ pub fn Error.message(err: Error) -> str {
         .Sql { msg } => msg.clone(),
         .Conflict => "transaction conflict; rollback and retry",
         .Busy => "database is busy; retry later",
+        .Quota => "resource quota exceeded",
+        .TooManySnapshots => "too many active snapshots; retry later",
     }
 }
 

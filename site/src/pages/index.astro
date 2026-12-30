@@ -132,7 +132,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
           <dl class="spec-list">
             <div class="spec-row">
               <dt>engine</dt>
-              <dd>4 KiB pages, WAL v2 with CRC-32, snapshot isolation, lock-free 1024-slot shm snapshot registry (256-slot file fallback), shm v6 commit ring + seqlock-published frontier, shared freelist/return stacks, persistent 512-page version-validated LRU page cache, split/online checkpoint with incremental CRC sidecar and global WAL quota, adaptive lane/WAL-direct staging with explicit group WAL commit batching.</dd>
+              <dd>4 KiB pages, WAL format v2 with CRC-32 and framed RLE-compressed/raw page records (LANE v3 frames on memory-backed staging), snapshot isolation, lock-free 16,384-slot shm snapshot registry (1,024-slot file fallback), shm v8 layout with commit ring + seqlock-published frontier, shared freelist/return stacks, persistent 512-page version-validated LRU page cache, split/online checkpoint with incremental CRC sidecar and global WAL quota, adaptive lane/WAL-direct staging with explicit group WAL commit batching, consistent snapshot binary backups and configurable transaction/database page quotas.</dd>
             </div>
             <div class="spec-row">
               <dt>indexes</dt>
@@ -148,15 +148,15 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
             </div>
             <div class="spec-row">
               <dt>drivers</dt>
-              <dd>Stateful C ABI (including <code>sqlpp_schema_version</code> and packed <code>sqlpp_fetch_row_pack</code>), Python DB-API with prepared-statement/schema-versioned metadata caches + packed row fetch, Node addon, Go cgo package, interactive CLI and REPL, binary backup and restore.</dd>
+              <dd>Stateful C ABI (including <code>sqlpp_schema_version</code>, packed <code>sqlpp_fetch_row_pack</code>, typed quota/backpressure errors and quota setters), Python DB-API with prepared-statement/schema-versioned metadata caches + packed row fetch, Node addon, Go cgo package, interactive CLI and REPL, online consistent snapshot binary backup and atomic restore.</dd>
             </div>
             <div class="spec-row">
               <dt>durability</dt>
-              <dd>Per-page checksums, checksum sidecars, torn-tail and torn-header recovery, poisoned handles on IO faults, online checkpoint and atomic SQL restore. FULL sync is the default.</dd>
+              <dd>Per-page checksums, checksum sidecars, torn-tail and torn-header recovery, poisoned handles on IO faults, online checkpoint, pinned-snapshot binary backup under active traffic, configurable resource quotas with typed backpressure errors and atomic restore. FULL sync is the default.</dd>
             </div>
             <div class="spec-row">
               <dt>proof</dt>
-              <dd>151 Blood tests, 44 driver tests (23 Python + 10 Node + 11 Go), 85 differential SQL statements across 4 seeds, C stateful example and zero lint findings.</dd>
+              <dd>160 Blood tests, 45 driver tests (24 Python + 10 Node + 11 Go), 85 differential SQL statements across 4 seeds, C stateful example and zero lint findings.</dd>
             </div>
           </dl>
         </div>
@@ -190,11 +190,11 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
           </div>
           <ul class="limits-list">
             <li><strong>page cache and plans.</strong> Each connection keeps a persistent 512-page version-validated LRU cache, but there is no cross-process shared page cache or full prepared-plan cache yet.</li>
-            <li><strong>WAL and writes.</strong> WAL-direct commits write full 4 KiB pages; memory-backed filesystems default to compact lane records. Checkpoints use incremental checksum updates and split materialization outside the main lock, but write-path B-tree/catalog work still leaves a gap to native SQLite3 on read-heavy tmpfs workloads.</li>
+            <li><strong>WAL and writes.</strong> Page payloads are stored as framed RLE-compressed pages (raw fallback for incompressible pages) in lane staging and WAL-direct format 2. Latest 60 s paired tmpfs mixed workload is <strong>1.15× SQLite3 WAL</strong> (2,604 vs 2,266 req/s, max 29.4 vs 66.3 ms), while write-heavy B-tree/catalog work and NVMe group-commit tuning remain optimization targets.</li>
             <li><strong>hot keys.</strong> Same row conflicts retry. One hot transaction can stretch tail latency even when disjoint work commits in parallel.</li>
             <li><strong>planner.</strong> No cost model; general joins materialize and nested loop (only ordered PK joins with LIMIT use an early-stop path), and index ordered reads are limited to integer columns in one direction.</li>
             <li><strong>SQL.</strong> Recursive CTEs, CREATE VIEW column lists, deferred FKs and ON UPDATE actions, table-level composite UNIQUE/PRIMARY KEY declarations, alias.*, joins in UPDATE/DELETE, LIKE ESCAPE and DROP COLUMN on indexed/checked/FK columns are not in yet.</li>
-            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT9 has no migration from older formats. Binary backup now streams a pinned snapshot so other connections may remain active; snapshot capacity is fixed at 1024 in shm (256-file fallback).</li>
+            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT9 has no migration from older formats. Binary backup now streams a pinned snapshot so other connections may remain active; snapshot capacity is 16,384 shm slots (1,024-file fallback) with typed TooManySnapshots/Quota backpressure errors and configurable transaction/database page quotas.</li>
             <li><strong>release.</strong> CI covers checks, lint, driver tests, differential SQL, C examples, the perf gate and the site build; automated release publishing, metrics and tracing are still future work.</li>
           </ul>
           <div class="limits-actions">

@@ -27,7 +27,7 @@ const panels = [
       ['NVMe scaling 16w (median of 2)', '1,529 tx/s', '1,579 tx/s'],
       ['NVMe publish critical (profile)', '77 µs', '119 µs'],
     ],
-    foot: 'Pass 5 phases 1–2. Adaptive staging defaults to compact lane records on tmpfs/ramfs and WAL-direct full pages on durable disks; explicit leader/follower WAL fsync group commit batching remains. A cross-process publish batch queue was prototyped and reverted (slower and unstable). Full methodology and raw runs in BENCHMARKS.md.',
+    foot: 'Pass 5 phases 1–2. Adaptive staging defaults to compact lane records on tmpfs/ramfs and WAL-direct framed/compressed page records on durable disks; explicit leader/follower WAL fsync group commit batching remains. A cross-process publish batch queue was prototyped and reverted (slower and unstable). Full methodology and raw runs in BENCHMARKS.md.',
   },
   {
     id: 'go-stress',
@@ -67,7 +67,7 @@ const panels = [
       ['write p50 / p95', '11.61 / 22.25 ms', '5.40 / 534.90 ms'],
       ['retries / failures', '61 / 0', '3 / 0'],
     ],
-    foot: 'Single 60s run per engine (duration mode verifies each engine’s balance/stock/order invariants); SQLite keeps lower read latency while Sqlite++ completes 3.89× more total work under durable FULL-sync write contention. Previous P1c run: 1,104 vs 306 req/s (3.61×). Noisy host; raw runs in BENCHMARKS.md.',
+    foot: 'Single 60s run per engine (duration mode verifies each engine’s balance/stock/order invariants); SQLite keeps lower read latency while Sqlite++ completes 3.89× more total work under durable FULL-sync write contention. Previous P1c run: 1,104 vs 306 req/s (3.61×). Post-Pass-7 phase 2 NVMe validation (12 workers × 30 s) measured 1,468 vs 306 req/s (4.80×), 0 failures. Noisy host; raw runs in BENCHMARKS.md.',
   },
   {
     id: 'fastapi-stress',

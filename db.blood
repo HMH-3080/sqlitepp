@@ -277,6 +277,26 @@ pub fn Db.set_lane_quota(mut db: Db, bytes: u64) {
     Engine.set_lane_quota(mut db.engine, bytes)
 }
 
+pub fn Db.tx_quota_pages(db: Db) -> u64 {
+    Engine.tx_quota_pages(db.engine)
+}
+
+pub fn Db.set_tx_quota_pages(mut db: Db, pages: u64) {
+    Engine.set_tx_quota_pages(mut db.engine, pages)
+}
+
+pub fn Db.page_quota_pages(db: Db) -> u64 {
+    Engine.page_quota_pages(db.engine)
+}
+
+pub fn Db.set_page_quota_pages(mut db: Db, pages: u64) {
+    Engine.set_page_quota_pages(mut db.engine, pages)
+}
+
+pub fn Db.snap_capacity(db: Db) -> u64 {
+    Engine.snap_capacity(db.engine)
+}
+
 /// Bytes staged in this connection's lane file since its last checkpoint.
 pub fn Db.lane_bytes(db: Db) -> u64 {
     Engine.lane_bytes(db.engine)
@@ -323,6 +343,9 @@ pub fn Db.stats_text(db: Db) -> str {
     out.push("wal_bytes=${Engine.wal_bytes(db.engine)}\n")
     out.push("lane_bytes=${Engine.lane_bytes(db.engine)}\n")
     out.push("lane_quota=${Engine.lane_quota(db.engine)}\n")
+    out.push("tx_quota_pages=${Engine.tx_quota_pages(db.engine)}\n")
+    out.push("page_quota_pages=${Engine.page_quota_pages(db.engine)}\n")
+    out.push("snapshot_capacity=${Engine.snap_capacity(db.engine)}\n")
     out.push("epoch=${Engine.epoch(db.engine)}\n")
     out.push("sync_mode=${sync_label}\n")
     out.push("wal_direct=${Engine.wal_direct(db.engine)}\n")
@@ -5390,6 +5413,8 @@ priv fn agg_expr_label(expr: ScalarExpr) -> Option<str> {
         Error.BadPageSize => .None,
         Error.Conflict => .None,
         Error.Busy => .None,
+        Error.Quota => .None,
+        Error.TooManySnapshots => .None,
     }
 }
 
