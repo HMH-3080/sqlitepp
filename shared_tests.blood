@@ -1631,3 +1631,78 @@ test "shared freelist claim defers pages freed after the transaction snapshot" {
         e1.end_read(move r)
     }
 }
+
+
+test "shared allocator reuses unused batch page ids across transactions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-alloc-spare")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e = Engine.open_shared(path)?
+        defer Engine.close(move e)
+        let prev: u64 = 0
+        let i: u64 = 1
+        while i <= 40 {
+            let tx = e.begin_write(.Snapshot)?
+            let id = WriteTx.extend_alloc_page(e, mut tx)?
+            if i > 1 { assert id == prev + 1 }
+            prev = id
+            tx.write(id, t_page(i.to_u8()).view_of())?
+            match e.commit(move tx)? {
+                .Committed { txid } => assert txid == i,
+                .Conflict => assert false,
+            }
+            i += 1
+        }
+        // A fresh 32-id reservation per transaction would leave sparse gaps
+        // and grow the logical page count to hundreds; the connection-local
+        // spare batch keeps ids consecutive.
+        assert e.committed_pages() == 41
+        let r = e.begin_read()?
+        assert r.read(e, 1)? == t_page(1)
+        assert r.read(e, 40)? == t_page(40)
+        e.end_read(move r)
+    }
+}
+
+test "global lane quota aggregates footprint across engines and defers lane GC" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-global-lane-quota")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let e1 = Engine.open_shared(path)?
+        let e2 = Engine.open_shared(path)?
+        defer Engine.close(move e2)
+        Engine.set_lane_quota(mut e1, 3 * PAGE_SIZE)
+        Engine.set_lane_quota(mut e2, 3 * PAGE_SIZE)
+        Engine.set_wal_direct(mut e1, false)
+        Engine.set_wal_direct(mut e2, false)
+        let p1 = t_page(31)
+        let p2 = t_page(32)
+        let p3 = t_page(33)
+        let t1 = e1.begin_write(.Snapshot)?
+        t1.write(1, p1.view_of())?
+        assert e1.commit(move t1)? is .Committed
+        let t2 = e2.begin_write(.Snapshot)?
+        t2.write(2, p2.view_of())?
+        assert e2.commit(move t2)? is .Committed
+        // Neither engine alone reached the quota, but the shared total did.
+        let t3 = e1.begin_write(.Snapshot)?
+        t3.write(3, p3.view_of())?
+        assert e1.commit(move t3)? is .Committed
+        assert e1.base_txid() == 3
+        // Continuing after the full checkpoint sees all pages via main/WAL.
+        let r = e2.begin_read()?
+        assert r.read(e2, 1)? == p1
+        assert r.read(e2, 2)? == p2
+        assert r.read(e2, 3)? == p3
+        e2.end_read(move r)
+        // Old lane files are reclaimed lazily once no old-epoch snapshot pins them.
+        let t4 = e1.begin_write(.Snapshot)?
+        t4.write(1, p2.view_of())?
+        assert e1.commit(move t4)? is .Committed
+        let r2 = e1.begin_read()?
+        assert r2.read(e1, 1)? == p2
+        e1.end_read(move r2)
+    }
+}

@@ -68,13 +68,13 @@ dir there). Latest local **`/dev/shm` tmpfs** 60-second run after the read-path
 pass with the enlarged dataset (4 workers for 60 s each, `--duration 60`,
 `--accounts 5000 --products 1000 --seed-orders 5000`, `seed=42`, `warmup=20`;
 duration mode verifies per-engine balance/stock/order invariants; the `orders`
-table grows from 5,000 to 72,279 rows for Sqlite++ during the run; latest 2026-12-30 Pass 6 refresh):
+table grows from 5,000 to 71,765 rows for Sqlite++ during the run; latest 2026-12-30 Pass 7 phase 1 refresh):
 
 | engine | req/s (60 s) | reads | writes | retries/conflicts | read p50 / p95 | write p50 / p95 | invariant |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **Sqlite++** | **2,491** | 82,225 | 67,279 | 24 | 0.12 / 15.74 ms | 0.17 / 0.41 ms | OK |
-| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 2,172 | 71,692 | 58,733 | 0 | 0.03 / 20.40 ms | 0.05 / 0.39 ms | OK |
-| ratio | **1.15×** | | | | | | |
+| **Sqlite++** | **2,473** | 81,659 | 66,765 | 21 | 0.12 / 17.37 ms | 0.17 / 0.43 ms | OK |
+| SQLite3 WAL (`BEGIN IMMEDIATE`, FULL) | 2,187 | 72,206 | 59,105 | 0 | 0.03 / 19.92 ms | 0.05 / 0.44 ms | OK |
+| ratio | **1.13×** | | | | | | |
 
 Enlarging the dataset cut conflicts from 2,371 (100/100/500 dataset) to 17. On
 the earlier small-dataset fixed 20,000-request paired comparison (median of 3),
@@ -82,9 +82,10 @@ the read-path pass delivered **~2.02× Sqlite++ throughput** (2,965→5,988 req/
 read p50 0.65→0.14 ms, read p95 8.48→5.15 ms, write p50 0.31→0.19 ms). Pass 6
 (2026-12-30) added a parsed-statement cache for `Db.exec`, cross-transaction
 version-validated catalog cache reuse, and streaming GROUP BY aggregation over
-raw leaf pages, moving 60 s tmpfs mixed throughput from **0.66× to 1.15×**
-SQLite3 WAL (max latency still shows checkpoint spikes, 127.5 ms vs 64.4 ms);
-see [../BENCHMARKS.md](../BENCHMARKS.md).
+raw leaf pages; Pass 7 phase 1 then fixed allocator batch gaps, made the lane
+quota global and moved lane GC off the main lock, keeping **1.13× SQLite3 WAL**
+while reducing max latency to **39.6 vs 49.0 ms** and the 60 s main file from
+518 MB to 38 MB; see [../BENCHMARKS.md](../BENCHMARKS.md).
 
 In fixed-request mode cross-engine final `accounts`/`products`/`orders` tables
 are compared row-for-row after every repeat and must be identical (all passed);
