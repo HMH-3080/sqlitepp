@@ -1146,6 +1146,32 @@ pub fn btree_collect(e: view Engine, mut tx: WriteTx, root: u64) -> Vec<LeafEntr
     out
 }
 
+/// Collects raw leaf page bytes in ascending key order. Streaming consumers
+/// (e.g. single-table aggregate scans) can decode inline rows straight from
+/// each page slice without allocating a `LeafEntry` value copy per row.
+pub fn btree_collect_leaf_pages(e: view Engine, mut tx: WriteTx, root: u64) -> Vec<Vec<u8>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    collect_leaf_pages_rec(e, mut tx, root, mut out)?
+    out
+}
+
+priv fn collect_leaf_pages_rec(e: view Engine, mut tx: WriteTx, page_id: u64, mut out: Vec<Vec<u8>>) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let pv = tx.read(e, page_id)?
+    let kind = pv.byte(0)
+    if kind == NODE_LEAF {
+        out.push(pv)
+        return
+    }
+    if kind != NODE_INTERNAL { fail Error.Corrupt }
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kids = btree_children(page)?
+    let i: u64 = 0
+    while i < kids.len() {
+        collect_leaf_pages_rec(e, mut tx, kids[i], mut out)?
+        i += 1
+    }
+}
+
 priv fn collect_rec(e: view Engine, mut tx: WriteTx, page_id: u64, mut out: Vec<LeafEntry>) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let pv = tx.read(e, page_id)?
     let page = std.bytes.Bytes.from_vec(move pv)
