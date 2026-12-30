@@ -2228,3 +2228,38 @@ stalls produce multi-second max outliers in both engines):
   0 failures, invariants OK. This confirms no real-disk regression from framed
   WAL-direct compression; absolute rates remain noisy on this host (documented
   ±15% NVMe spread).
+
+
+### Pass 8 follow-up (2026-12-30): post-Pass-7/8 60-second NVMe app panel refresh
+
+Re-ran the three 60-second application panels on main after Pass 7 phase 2 and
+Pass 8 (local encrypted-btrfs NVMe workspace `/home/hmh/sqlpp-nvme-bench`,
+12-core host, seed 42, same methodology as the 2026-12-28 panel; checkpoints,
+backup/restore and invariants verified):
+
+- **Python mixed OLTP (12 workers × 60 s, startup-excluded):** Sqlite++
+  **1,552 req/s** (93,208 requests; 51,285 reads / 41,923 writes; retries 91;
+  failures 0; combined p50/p95 7.93/16.72 ms; read p50/p95 0.45/16.36 ms; write
+  p50/p95 11.35/16.95 ms; max 3,003 ms; invariants OK, orders 46,923) vs SQLite3
+  WAL **343 req/s** (20,684 requests; 11,345 reads / 9,339 writes; retries 0;
+  combined p50/p95 3.74/95.46 ms; read p50/p95 0.05/4.31 ms; write p50/p95
+  4.91/432.97 ms; max 4,541 ms; orders 14,339) = **4.52× throughput**
+  (previous 2026-12-28: 1,074/276 = 3.89×; P1c 1,104/306 = 3.61×). Sqlite++
+  has lower p95/write-tail/max; SQLite keeps lower combined p50 and read p95.
+- **Go direct stress (16 writers × 3,000 client goroutines × 60 s, NVMe):**
+  Sqlite++ **1,706 req/s** (106,123 requests; 58,143 reads / 47,980 writes;
+  retries 4,231; 0 failures; p50 1.69 s, p95 **2.40 s**, p99 3.72 s, max
+  **5.18 s**; invariants OK) vs SQLite3 Go **291 req/s** (20,255 requests;
+  retries 6; p50 7.13 s, p95 27.88 s, p99 40.56 s, max 67.97 s) = **5.86×
+  throughput / 11.62× lower p95 / 13.11× lower max** (previous 2026-12-28:
+  857/322 = 2.67×).
+- **FastAPI strong stress (16 uvicorn workers × 3,000 k6 VUs × 60 s, 10,000
+  accounts, mixed, `SQLPP_LANE_QUOTA=8388608`, NVMe):** Sqlite++
+  **145,045 requests / 2,351 req/s** (0 failed checks; avg 1.24 s, p95 2.26 s,
+  max 4.74 s; 29,382 orders) vs SQLite3 WAL **21,545 requests / 291 req/s**
+  (0 failed; avg 9.32 s, p95 24.18 s, max 48.37 s; 4,814 orders) = **8.07×
+  throughput / 6.73× more requests / 10.7× lower p95 / 10.2× lower max**;
+  balance 10,000,000,000 conserved, checkpoint during traffic Done,
+  backup/restore PASS (previous 2026-12-28: 1,580/280 = 5.64×). Both stacks
+  crossed the k6 p95<1.5 s threshold because 3,000 VUs saturate the 12-core
+  host; contention stress example, not a latency SLO.

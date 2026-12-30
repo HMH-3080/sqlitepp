@@ -94,17 +94,17 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 | Express | req/s | **2,028** | 601 | **3.38×** |
 | Express | failed checks | **0** | 12 (0.22%) | — |
 | Express | avg / p95 latency | **1.15 s / 5.16 s** | 3.33 s / 5.97 s | avg 2.90× lower |
-| FastAPI | req/s | **1,580** | 280 | **5.64×** |
+| FastAPI | req/s | **2,351** | 291 | **8.07×** |
 | FastAPI | failed checks | **0** | 0 | — |
-| FastAPI | avg / p95 latency | **1.82 s / 3.21 s** | 9.55 s / 23.19 s | avg 5.25× lower |
+| FastAPI | avg / p95 latency | **1.24 s / 2.26 s** | 9.32 s / 24.18 s | avg 7.5× / p95 10.7× lower |
 
-Latest NVMe run (2026-12-28): FastAPI 16 workers × 3,000 VUs × **60 s** with 10,000 accounts, measured **1,580 vs 280 req/s (5.64×)**, p95 **3.21 s vs 23.19 s**; paired Phase 1 library control on the same host/time measured 1,502 req/s, confirming the lower absolute rate vs the earlier 2,012/285 run is host drift. Express row is the earlier 5 s recorded NVMe run.
+Latest NVMe run (2026-12-30, post-Pass-7/8): FastAPI 16 workers × 3,000 VUs × **60 s** with 10,000 accounts, measured **145,045 requests / 2,351 req/s vs 21,545 / 291 req/s (8.07×)**, avg/p95/max **1.24/2.26/4.74 s vs 9.32/24.18/48.37 s**, 29,382 vs 4,814 orders, 0 failed checks, balance/checkpoint/backup PASS. Express row is the earlier 5 s recorded NVMe run.
 
 Balance conserved (`10,000,000,000` for the 10,000-account FastAPI run), checkpoint during load and backup/restore PASS; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host (this is a contention stress example). Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
 
-**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, 5,000 accounts / 1,000 products / 5,000 seed orders, mixed reads/order transactions on local NVMe, **60-second window** per engine. Latest NVMe run (2026-12-28): Sqlite++ **857 req/s** (54,854 requests), p50 3.24 s, p95 **5.78 s**, max 10.46 s, retries 2,166, 0 failures, invariants OK vs SQLite3 Go 322 req/s (22,304 requests), p50 6.28 s, p95 25.53 s, max 66.53 s = **2.67× throughput / 4.42× lower p95**. Earlier 2026-12-27 recorded 975 vs 325 (3.00×); run-to-run NVMe spread is ~±7–15% on this noisy encrypted host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised paired 20k tmpfs mixed throughput ~2.0× (on the earlier 100/100/500 dataset). See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, 5,000 accounts / 1,000 products / 5,000 seed orders, mixed reads/order transactions on local NVMe, **60-second window** per engine. Latest NVMe run (2026-12-30, post-Pass-7/8): Sqlite++ **1,706 req/s** (106,123 requests), p50 1.69 s, p95 **2.40 s**, p99 3.72 s, max 5.18 s, retries 4,231, 0 failures, invariants OK vs SQLite3 Go 291 req/s (20,255 requests), p50 7.13 s, p95 27.88 s, p99 40.56 s, max 67.97 s = **5.86× throughput / 11.62× lower p95 / 13.11× lower max**. Previous 2026-12-28 run recorded 857 vs 322 (2.67×); earlier 2026-12-27 975 vs 325 (3.00×); run-to-run NVMe spread is ~±7–15% on this noisy encrypted host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised paired 20k tmpfs mixed throughput ~2.0× (on the earlier 100/100/500 dataset). See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-**Python mixed OLTP (NVMe, 12 workers × 60 s, startup-excluded):** latest 2026-12-28 run measured Sqlite++ **1,074 vs 276 req/s (3.89×)**, retries 61 vs 3, 0 failures, invariants OK; previous P1c was 1,104 vs 306 (3.61×). See [examples/README.md](examples/README.md).
+**Python mixed OLTP (NVMe, 12 workers × 60 s, startup-excluded):** latest 2026-12-30 run measured Sqlite++ **1,552 vs 343 req/s (4.52×)** (93,208 vs 20,684 requests), combined p50/p95 7.93/16.72 ms vs 3.74/95.46 ms, write p95 16.95 ms vs 432.97 ms, retries 91 vs 0, failures 0, invariants OK; previous 2026-12-28 was 1,074 vs 276 (3.89×), P1c 1,104 vs 306 (3.61×). See [examples/README.md](examples/README.md).
 
 ### Realistic mixed OLTP + analytics workload — `/tmp` tmpfs (steady-state, startup-excluded)
 

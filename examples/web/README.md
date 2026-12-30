@@ -135,20 +135,21 @@ restore.
 | Express failed checks | **0** (0.00%) | 12 (0.22%) | — |
 | Express avg / p95 / max | **1.15 s / 5.16 s / 6.13 s** | 3.33 s / 5.97 s / 8.34 s | avg 2.90× lower |
 | Express orders created | **2,637** | 1,042 | 2.53× |
-| FastAPI requests (latest 2026-12-28 60 s run) | **99,050** | 20,678 | **4.79×** |
-| FastAPI req/s | **1,580** | 280 | **5.64×** |
+| FastAPI requests (latest 2026-12-30 60 s run) | **145,045** | 21,545 | **6.73×** |
+| FastAPI req/s | **2,351** | 291 | **8.07×** |
 | FastAPI failed checks | **0** (0.00%) | 0 (0.00%) | — |
-| FastAPI avg / p95 / max | **1.82 s / 3.21 s / 6.57 s** | 9.55 s / 23.19 s / 35.90 s | avg 5.25× lower |
-| FastAPI orders created | **20,452** | 5,016 | 4.08× |
+| FastAPI avg / p95 / max | **1.24 s / 2.26 s / 4.74 s** | 9.32 s / 24.18 s / 48.37 s | avg 7.5× / p95 10.7× / max 10.2× lower |
+| FastAPI orders created | **29,382** | 4,814 | **6.10×** |
 | balance/checkpoint/backup | PASS | PASS | — |
 
 FastAPI Sqlite++ result is after removing the global `threading.RLock` and using
 a per-worker connection pool (`SQLPP_CONN_POOL`, default 2; uvicorn 16 workers ×
-2 = 32 writers). Latest 60 s run (2026-12-28) with 10,000 accounts measured
-**1,580 vs 280 req/s** (p95 3.21 s vs 23.19 s); a paired Phase 1-library control
-on the same host/time measured 1,502 req/s, confirming the lower absolute rate
-vs the earlier 2,012/285 run is host drift. Express rows above are the earlier
-5 s recorded run with 3,000 accounts.
+2 = 32 writers). Latest 60 s run (2026-12-30, post-Pass-7/8) with 10,000 accounts measured
+**145,045 requests / 2,351 req/s vs 21,545 / 291 req/s** (8.07×; avg/p95/max
+1.24/2.26/4.74 s vs 9.32/24.18/48.37 s), 0 failed checks, balance conserved,
+checkpoint during load and backup/restore PASS; previous 2026-12-28 run was
+1,580 vs 280 (5.64×). Express rows above are the earlier 5 s recorded run with
+3,000 accounts.
 Both stacks crossed the k6 p95<1.5s threshold because 3,000 VUs saturate the
 local 12-core host; this is a contention/soak stress example, not a latency SLO
 benchmark. Reproduce:
@@ -176,10 +177,9 @@ is unchanged.
 
 ## Notes/limits
 
-- `/admin/backup` returns `503` when an active transaction prevents a complete
-  binary backup (checkpoint itself can run online while readers/writers are active,
-  but binary main-file copy needs all transactions finished). The load-test runner
-  calls backup after k6 stops.
+- `/admin/backup` now streams a pinned snapshot and works while other connections
+  are active (the sample runner still calls backup after k6 stops for a clean
+  consistency check). Checkpoint itself runs online too.
 - Seed startup handles concurrent uvicorn workers idempotently; use a fresh DB per
   load-test run (the runner does).
 - SQLite++ SQL subset is still limited (no views/CTE/REAL/BLOB/expressions yet),
