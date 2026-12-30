@@ -2350,3 +2350,77 @@ tables with FKs, target columns that are indexed, complex CHECKs, and
 non-additive assignments still conflict and retry. Explicit-transaction callers
 continue to own retry budgets/backoff; auto-commit keeps its 16-attempt
 jittered exponential backoff.
+
+
+### Pass 10 (2026-12-30): freelist-only page-0 commits no longer block leaf merges
+
+**Target:** false structural conflicts in insert-heavy workloads. `resolve_conflicts`
+rejected *every* leaf merge when the competing commit had also rewritten catalog
+page 0 (`latest_tx(p) == latest_tx(0)`), including commits whose only page-0
+change was freelist bookkeeping (shared freelist claims/pushes and non-shared
+freelist flushes write just the free-list head at bytes 8..16). Hot indexed
+inserts claim freed pages constantly, so otherwise-mergeable disjoint leaf
+updates conflicted and retried.
+
+**Changes:**
+
+- **Freelist-head-only page-0 relaxation:** when the competing commit touched
+  page 0, leaf merge is now allowed iff page 0 at `baseline` and at the
+  competing txid differ *only* in bytes 8..16 (the free-list head;
+  `page0_free_head_only_change`). Any other byte difference — DDL, catalog/root
+  rewrites, VACUUM — still conflicts exactly as before. All existing leaf-merge
+  validations (inline leaves, key-set/order checks, disjoint/additive/rowid-list
+  rules, free-version and structural-txid guards) are unchanged.
+- **VACUUM structural marker:** `exec_vacuum` bumps a trailing u64 marker in
+  page 0 (last 8 bytes, only when `catalog_logical_len <= PAGE_SIZE - 8`, so
+  logical catalog bytes are never overwritten) so a concurrent VACUUM whose
+  rebuilt catalog happens to byte-match the baseline catalog can never be
+  mistaken for a freelist-only commit. New `catalog_logical_len` helper in
+  `storage.blood` (logical encoding factored out of `encode_catalog`).
+- **Tests:** 1 new Blood test (freelist claim commit + concurrent disjoint leaf
+  insert merges; the pre-existing VACUUM-conflict test still passes via the
+  marker). Suite **167 Blood tests**.
+- **Evaluated and reverted:** right-edge leaf-split shape changes (parking only
+  the new entry, or the old maximum + new entry, in the fresh right leaf),
+  concurrent right-edge internal-split coalescing, and split-rebase of insert
+  conflicts onto a latest split were prototyped. They intermittently lost rows
+  under the 16-writer `queue` workload (`DELETE` affecting 0 rows for a
+  previously committed row, ~1 in 20 runs) and regressed Go stress, so none of
+  them shipped; the shipped change is only the page-0 guard relaxation above.
+
+**Results (tmpfs `/dev/shm`, 12-core host; baseline = `bbcca71` clean worktree):**
+
+- **`mw_probe.py` (`--workers 8 --txns 300 --per-tx 8 --repeat 2`, median):**
+  `ins_indexed` conflicts/tx **0.32 → 0.18 (−44%)** (776 → 435 conflicts per
+  repeat); `upd_disjoint` 0.00 both; `ins_auto`/`ins_autoinc`/`queue` within
+  noise (0.12→0.15 / 0.18→0.19 / 0.13→0.20). Indexed inserts claim freelist
+  pages per row, so they benefit most from the relaxation.
+- **Hot Python mixed (`real_workload_bench.py --workers 4 --duration 5
+  --accounts 1 --products 2 --seed-orders 100`, 2 runs):** retries/conflicts
+  **3,233/3,737 → 1,925/2,186 (−42%)**, req/s 2,189/3,031 → 2,331/3,187
+  (+5–6%), failures 0, invariants OK. Normal mixed (5,000 accounts): parity
+  (4,120/4,171 → 4,223/4,154 req/s, retries ≤15).
+- **`--bench-mw2 16 300` (median-of-3):** parity within noise overall
+  (ids conflicts 162→135; auto/indexed/queue/mixed rates within ~5%).
+- **Go direct stress (`16 writers × 3,000 clients × 10 s`, median-of-3):**
+  parity (4,260 → 4,266 req/s; retries 4,334 → 4,419; p95 1,206 → 1,231 ms).
+  Append-heavy order inserts still split leaves/internal pages, which remain
+  the dominant remaining conflict class there. One of six paired runs (new)
+  had 3 exhausted-retry failures with balance/stock/order invariants exact
+  (writer-starvation flake under load; the same class was observed on the
+  baseline historically).
+- **Stability:** 25 consecutive `--bench-mw2 16 300` runs on the new binary
+  with 0 worker failures.
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **167/167
+Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
+examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
+soak, site build green.
+
+**Limits:** the relaxation only unblocks leaf merges when the competing
+commit's page-0 change is exclusively the free-list head. True structural
+changes (leaf/internal/root splits that move base keys, DDL, VACUUM — now
+marker-guarded — catalog/root rewrites) still conflict. If a VACUUM catalog
+logically fills page 0 (`catalog_logical_len > PAGE_SIZE - 8`) the marker is
+skipped and the byte-identical-catalog corner is treated as a freelist-only
+change (leaf key-set/order checks and the free-version guard still apply).

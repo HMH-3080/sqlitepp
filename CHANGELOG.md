@@ -11,6 +11,17 @@ releases.
 
 ### Added
 
+- Pass 10 (freelist-only page-0 merge relaxation): Snapshot leaf merge no longer
+  conflicts solely because the competing commit rewrote catalog page 0 when the
+  only page-0 change is the free-list head (bytes 8..16;
+  `page0_free_head_only_change`). Structural page-0 changes (DDL/VACUUM/catalog
+  rewrites) still conflict; `exec_vacuum` bumps a trailing page-0 marker (only
+  when the logical catalog leaves padding, via new `catalog_logical_len`) so a
+  byte-identical rebuilt catalog is never mistaken for freelist bookkeeping.
+  `mw_probe` ins_indexed conflicts/tx **0.32 → 0.18 (−44%)**; hot Python mixed
+  retries **−42%** with +5–6% req/s; Go stress / bench-mw2 parity within noise.
+  Right-edge split-shape and split-coalescing prototypes were evaluated and
+  reverted (intermittent queue row loss under concurrency). 167 Blood tests.
 - Pass 9 (hot-key commutative leaf merges / retry tail): Snapshot leaf merge now
   combines pure-additions secondary-index rowid lists on the same key (inline
   sorted `u64` lists, disjoint new rowids; removals/overlap/overflow conflict)

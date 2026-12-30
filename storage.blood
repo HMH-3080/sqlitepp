@@ -547,6 +547,18 @@ priv fn kind_byte(kind: ColKind) -> u8 {
 /// column constraint flags, index count, indexes with column tuples and
 /// unique/auto flags); fails `Error.Sql` when it cannot fit page 0.
 pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
+    let out = encode_catalog_logical(catalog)
+    if out.len() > PAGE_SIZE { fail Error.Sql { msg: "catalog page is full" } }
+    out.resize(PAGE_SIZE, 0)
+    out
+}
+
+/// Length of the logical catalog encoding (before zero padding to a page).
+pub fn catalog_logical_len(catalog: Catalog) -> u64 {
+    encode_catalog_logical(catalog).len()
+}
+
+priv fn encode_catalog_logical(catalog: Catalog) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_u32_le(CATALOG_MAGIC)
     out.push_u32_le(catalog.tables.len().to_u32())
@@ -645,8 +657,6 @@ pub fn encode_catalog(catalog: Catalog) -> std.bytes.Bytes fails { Error } {
         out.push_u32_le(v.sql.len().to_u32())
         out.push_str(v.sql)
     }
-    if out.len() > PAGE_SIZE { fail Error.Sql { msg: "catalog page is full" } }
-    out.resize(PAGE_SIZE, 0)
     out
 }
 

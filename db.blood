@@ -6934,6 +6934,15 @@ priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.s
     }
     let fresh = Catalog { tables: new_tables, indexes: new_indexes, free_head: NONE_PAGE, views: views_copy }
     write_catalog(mut tx, fresh)?
+    // Bump the trailing structural marker in page 0 so conflict resolution
+    // never mistakes a concurrent VACUUM (whose catalog/free_head may match
+    // base bytes) for a freelist-head-only commit.
+    let base0 = Engine.read_page(e, WriteTx.snapshot(tx), 0)?
+    let marker = get_u64_le(base0.view_of(), PAGE_SIZE - 8) + 1
+    let p0 = match tx.dirty.get_cloned(0) { .Some(v) => v, .None => base0 }
+    let p0b = std.bytes.Bytes.from_vec(p0)
+    p0b.put_u64_le(PAGE_SIZE - 8, marker)
+    tx.write(0, p0b.view_of())?
     if old_pages > next_id {
         let zero = std.bytes.Bytes.zeroed(PAGE_SIZE)
         let p: u64 = next_id

@@ -3032,6 +3032,36 @@ priv fn page_had_free_version(e: view Engine, page: u64, after_txid: u64, up_to_
     }
 }
 
+/// Whether catalog page 0 changed between `baseline` and `latest_txid` only in
+/// its freelist-head field (bytes 8..16). Freelist claim/free bookkeeping
+/// commits write page 0 alongside normal leaf pages; those leaves remain safe
+/// to merge, unlike DDL/VACUUM/root-rewrite structural page-0 changes.
+priv fn page0_free_head_only_change(e: view Engine, baseline: u64, latest_txid: u64) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let b0_opt: Option<Vec<u8>> = try {
+        .Some(Engine.read_page(e, baseline, 0)?)
+    } catch {
+        Error.NotFound => .None,
+        err => fail err,
+    }
+    let b0 = match b0_opt { .Some(v) => v, .None => return false }
+    let l0_opt: Option<Vec<u8>> = try {
+        .Some(Engine.read_page(e, latest_txid, 0)?)
+    } catch {
+        Error.NotFound => .None,
+        err => fail err,
+    }
+    let l0 = match l0_opt { .Some(v) => v, .None => return false }
+    if b0.len() != l0.len() { return false }
+    let i: u64 = 0
+    while i < b0.len() {
+        if i < 8 || i >= 16 {
+            if b0[i] != l0[i] { return false }
+        }
+        i += 1
+    }
+    true
+}
+
 /// Resolves write conflicts against the refreshed index. Returns `true` when
 /// the transaction must abort with `.Conflict`. Snapshot transactions try a
 /// row-level merge for leaf pages: if a newer commit changed only inline values
@@ -3060,9 +3090,12 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
     for i in 0..dirty_pages.len() {
         let p = dirty_pages[i]
         if latest_tx(e, p) > baseline {
-            // A commit that also rewrote catalog page 0 (VACUUM, splits/merges,
-            // freelist or DDL changes) is structural: do not merge leaf values.
-            if latest_tx(e, p) == latest_tx(e, 0) { return .Conflict }
+            // A commit that also rewrote catalog page 0 structurally (VACUUM,
+            // DDL, catalog/root changes) must not merge leaf values. A commit
+            // that only advanced the page-0 freelist head remains mergeable.
+            if latest_tx(e, p) == latest_tx(e, 0) {
+                if !page0_free_head_only_change(e, baseline, latest_tx(e, p))? { return .Conflict }
+            }
             let base_opt: Option<Vec<u8>> = match cached_snapshot_page(e, tx, baseline, p) {
                 .Some(cached) => .Some(cached),
                 .None => try {
