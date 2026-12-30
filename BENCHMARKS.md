@@ -2424,3 +2424,53 @@ marker-guarded — catalog/root rewrites) still conflict. If a VACUUM catalog
 logically fills page 0 (`catalog_logical_len > PAGE_SIZE - 8`) the marker is
 skipped and the byte-identical-catalog corner is treated as a freelist-only
 change (leaf key-set/order checks and the free-version guard still apply).
+
+
+### Pass 11 (2026-12-30): dirty-side delete merging on a shared leaf
+
+**Target:** the steady-state insert+delete queue conflict class. The three-way
+leaf merge previously rejected any base key missing from the dirty page, so a
+transaction that deleted old queue rows could not commit if a concurrent
+transaction inserted disjoint new rows into the same leaf. `DELETE` therefore
+serialized with inserts in hot leaves.
+
+**Changes:**
+
+- **Leaf delete intents:** `delete_node` records `LeafDelete { page, key }` in
+  `WriteTx.leaf_deletes` (savepoint snapshots clone/restore the list).
+- **Delete-aware three-way merge:** when a base key is absent from `dirty` and
+  still present *unchanged* in `latest`, and a real delete intent for that page
+  and key exists, the merge applies the dirty deletion while combining latest
+  additions/updates on the same leaf. If latest changed that key, if there is no
+  delete intent (a key merely moved by a split/rebalance), if both sides
+  removed/moved the key, or if a delete races an update/move on the same key,
+  the merge still returns `.Conflict`. Split layout and page allocation are
+  unchanged.
+- **Tests:** 2 new Blood tests (`disjoint deletes merge with concurrent inserts
+  and updates`; `split-moved keys conflict and deletions preserve sibling
+  rows`), suite **169 Blood tests**.
+
+**Results (tmpfs `/dev/shm`, Pass10 head `32e6293` vs Pass 11):**
+
+- **`mw_probe.py --workload queue --workers 8 --txns 300 --per-tx 8 --repeat 2`
+  (two paired runs):** conflicts/tx **0.23 → 0.06** (560 → 149 conflicts) and
+  **0.21 → 0.06** (494 → 144), ~**−72% conflicts**; throughput **9,508 →
+  14,279 tx/s** and **11,153 → 12,917 tx/s** (+16–50%, host spread).
+- **`--bench-mw2 16 300` queue (base n=3 vs Pass11 n=5 valid runs):** conflicts
+  **362 → 312 (−14%)**, attempts **5,162 → 5,112**, throughput **28.0k → 29.8k
+  tx/s (+6%)**; ids/auto/indexed phases within host noise. One Pass11 `--bench-mw2`
+  run hit the pre-existing queue worker failure also reproduced on the baseline
+  (`DELETE` rowcount 0 under high-concurrency Python driver timing); the two new
+  Blood tests pin the merge safety rules deterministically.
+- **Normal Python mixed (4 workers × 5 s):** parity (6,362 → 6,576 req/s;
+  retries 10 both; p95 4.07 → 4.02 ms).
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **169/169
+Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
+examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
+soak (32-account kill/respawn + 2-account hot transfers), site build green.
+
+**Limits:** only dirty-side deletes of keys unchanged in latest merge. Latest-
+side deletes (a delete committed by the competing transaction while the dirty
+side adds/updates other keys) still conflict, as do delete-vs-update on the
+same key, split/rebalance-moved keys, and structural split/root conflicts.

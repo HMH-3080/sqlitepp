@@ -4280,3 +4280,96 @@ test "Pass 10 freelist-only page-0 write still allows leaf merge" {
         assert t_is_int(cnt[0][0], 0)
     }
 }
+
+
+test "Pass 11 disjoint deletes merge with concurrent inserts and updates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-merge-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        defer Db.close(move db2)
+        t_changed(db1.exec("CREATE TABLE md (id INTEGER PRIMARY KEY, v TEXT)")?)?
+        t_changed(db1.exec("INSERT INTO md VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f')")?)?
+        match Db.checkpoint(mut db1)? { .Done { .. } => {}, .Busy => assert false }
+
+        // Dirty delete of key 1 + latest insert of key 7 (both same leaf).
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        t_changed(tx1.exec(mut db1, "DELETE FROM md WHERE id = 1")?)?
+        t_changed(tx2.exec(mut db2, "INSERT INTO md VALUES (7, 'g')")?)?
+        // Latest inserts key 7 first; the dirty delete of key 1 merges.
+        assert db2.commit_tx(move tx2)? is .Committed
+        assert db1.commit_tx(move tx1)? is .Committed
+
+        // Latest delete of key 2 + dirty insert of key 8.
+        let tx3 = db1.begin_tx(.Snapshot)?
+        let tx4 = db2.begin_tx(.Snapshot)?
+        t_changed(tx3.exec(mut db1, "DELETE FROM md WHERE id = 2")?)?
+        t_changed(tx4.exec(mut db2, "INSERT INTO md VALUES (8, 'h')")?)?
+        assert db2.commit_tx(move tx4)? is .Committed
+        assert db1.commit_tx(move tx3)? is .Committed
+
+        let (_, rows) = t_rows(db1.exec("SELECT id FROM md ORDER BY id")?)?
+        let ids: Vec<Value> = []
+        for r in rows { ids.push(r[0].clone()) }
+        assert ids.len() == 6
+        assert t_is_int(ids[0], 3) && t_is_int(ids[1], 4) && t_is_int(ids[2], 5) && t_is_int(ids[3], 6) && t_is_int(ids[4], 7) && t_is_int(ids[5], 8)
+
+        // Delete vs update on the same key must still conflict.
+        let tx5 = db1.begin_tx(.Snapshot)?
+        let tx6 = db2.begin_tx(.Snapshot)?
+        t_changed(tx5.exec(mut db1, "DELETE FROM md WHERE id = 3")?)?
+        t_changed(tx6.exec(mut db2, "UPDATE md SET v = 'z' WHERE id = 3")?)?
+        assert db2.commit_tx(move tx6)? is .Committed
+        assert db1.commit_tx(move tx5)? is .Conflict
+
+        // Latest delete vs dirty update on the same key must conflict.
+        let tx7 = db1.begin_tx(.Snapshot)?
+        let tx8 = db2.begin_tx(.Snapshot)?
+        t_changed(tx7.exec(mut db1, "UPDATE md SET v = 'y' WHERE id = 4")?)?
+        t_changed(tx8.exec(mut db2, "DELETE FROM md WHERE id = 4")?)?
+        assert db2.commit_tx(move tx8)? is .Committed
+        assert db1.commit_tx(move tx7)? is .Conflict
+        let (_, r3) = t_rows(db1.exec("SELECT COUNT(*) FROM md WHERE id = 3")?)?
+        assert t_is_int(r3[0][0], 1)
+        let (_, r4) = t_rows(db1.exec("SELECT COUNT(*) FROM md WHERE id = 4")?)?
+        assert t_is_int(r4[0][0], 0)
+    }
+}
+
+test "Pass 11 split-moved keys conflict and deletions preserve sibling rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-split-range")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        defer Db.close(move db1)
+        defer Db.close(move db2)
+        t_changed(db1.exec("CREATE TABLE sr (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")?)?
+        // 500-byte values: 7 rows fit one leaf, the 8th forces a split.
+        let n: u64 = 1
+        while n <= 6 {
+            t_changed(db1.exec("INSERT INTO sr VALUES (${n}, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')")?)?
+            n += 1
+        }
+        match Db.checkpoint(mut db1)? { .Done { .. } => {}, .Busy => assert false }
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        t_changed(tx1.exec(mut db1, "INSERT INTO sr VALUES (8, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')")?)?
+        t_changed(tx1.exec(mut db1, "INSERT INTO sr VALUES (9, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')")?)?
+        t_changed(tx2.exec(mut db2, "DELETE FROM sr WHERE id = 6")?)?
+        assert db1.commit_tx(move tx1)? is .Committed
+        // Latest split moved key 6 to the new sibling, so the dirty delete on
+        // the old left leaf must conflict rather than no-op while key 6 lives.
+        assert db2.commit_tx(move tx2)? is .Conflict
+        let (_, r0) = t_rows(db1.exec("SELECT COUNT(*) FROM sr WHERE id = 6")?)?
+        assert t_is_int(r0[0][0], 1)
+        t_changed(db2.exec("DELETE FROM sr WHERE id = 6")?)?
+        let (_, cnt) = t_rows(db1.exec("SELECT COUNT(*) FROM sr")?)?
+        assert t_is_int(cnt[0][0], 7)
+    }
+}

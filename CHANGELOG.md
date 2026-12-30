@@ -11,6 +11,15 @@ releases.
 
 ### Added
 
+- Pass 11 (dirty-side delete-aware leaf merge): `btree_delete` records
+  `LeafDelete { page, key }` intents in `WriteTx` (savepoint-restored), and the
+  three-way leaf merge now applies a dirty-side deletion when latest still has
+  that base key unchanged, combining it with disjoint latest updates/insertions
+  on the same leaf. Delete/update races, latest-side deletes, split-moved keys
+  and missing intents still conflict; split layout is unchanged. `mw_probe queue`
+  conflicts/tx **0.22 → 0.06 (−72%)** with **+16–50%** throughput;
+  `--bench-mw2 16 300` queue conflicts **362 → 312 (−14%)**, throughput
+  **28.0k → 29.8k tx/s (+6%)**. 169 Blood tests (2 new). See BENCHMARKS.md Pass 11.
 - Pass 10 (freelist-only page-0 merge relaxation): Snapshot leaf merge no longer
   conflicts solely because the competing commit rewrote catalog page 0 when the
   only page-0 change is the free-list head (bytes 8..16;
