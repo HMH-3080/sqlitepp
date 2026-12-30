@@ -30,6 +30,21 @@ pub struct LeafEntry {
     pub value: Vec<u8>
 }
 
+/// A commutative integer delta recorded by SQL UPDATE for merge-on-conflict.
+/// The update is only mergeable while base->dirty is exactly this column delta
+/// and the merged value stays within the extracted CHECK bounds.
+@derive(Copy)
+pub struct RowDelta {
+    pub page: u64
+    pub key: u64
+    pub col: u64
+    pub delta: i64
+    pub has_min: bool
+    pub min_value: i64
+    pub has_max: bool
+    pub max_value: i64
+}
+
 @derive(Copy)
 priv struct SplitInfo {
     sep: u64
@@ -558,11 +573,163 @@ priv fn stored_entry_same(a: StoredEntry, b: StoredEntry) -> bool {
     a.bytes == b.bytes
 }
 
+/// Decodes a sorted inline rowid-list value; `.None` for malformed/unsorted input.
+priv fn decode_sorted_rowid_bytes(bytes: [u8]) -> Option<Vec<u64>> {
+    if bytes.len() % 8 != 0 { return .None }
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let v: u64 = bytes[i].to_u64()
+            | (bytes[i + 1].to_u64() << 8)
+            | (bytes[i + 2].to_u64() << 16)
+            | (bytes[i + 3].to_u64() << 24)
+            | (bytes[i + 4].to_u64() << 32)
+            | (bytes[i + 5].to_u64() << 40)
+            | (bytes[i + 6].to_u64() << 48)
+            | (bytes[i + 7].to_u64() << 56)
+        if out.len() > 0 && v <= out[out.len() - 1] { return .None }
+        out.push(v)
+        i += 8
+    }
+    .Some(out)
+}
+
+priv fn rowid_list_contains(list: Vec<u64>, v: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid] == v { return true }
+        if list[mid] < v { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// Commutative union for inline sorted rowid lists in a secondary-index leaf:
+/// accepts only pure additions relative to `base` (no removals), with disjoint
+/// additions between `dirty` and `latest` (duplicate rowid insertion conflicts).
+priv fn merge_rowid_list_add(base: [u8], dirty: [u8], latest: [u8]) -> Option<Vec<u8>> {
+    let bl = match decode_sorted_rowid_bytes(base) { .Some(v) => v, .None => return .None }
+    let dl = match decode_sorted_rowid_bytes(dirty) { .Some(v) => v, .None => return .None }
+    let ll = match decode_sorted_rowid_bytes(latest) { .Some(v) => v, .None => return .None }
+    let i: u64 = 0
+    while i < bl.len() {
+        let v = bl[i]
+        if !rowid_list_contains(dl, v) || !rowid_list_contains(ll, v) { return .None }
+        i += 1
+    }
+    let additions: Vec<u64> = []
+    let di: u64 = 0
+    while di < dl.len() {
+        let v = dl[di]
+        if !rowid_list_contains(bl, v) {
+            if rowid_list_contains(ll, v) { return .None }
+            additions.push(v)
+        }
+        di += 1
+    }
+    if additions.len() == 0 { return .Some(latest.clone().to_vec()) }
+    // Check latest additions are not duplicates of dirty additions as well.
+    let li: u64 = 0
+    while li < ll.len() {
+        let v = ll[li]
+        if !rowid_list_contains(bl, v) && rowid_list_contains(dl, v) { return .None }
+        li += 1
+    }
+    let merged: Vec<u64> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < ll.len() || b < additions.len() {
+        if b >= additions.len() || (a < ll.len() && ll[a] < additions[b]) {
+            if merged.len() == 0 || merged[merged.len() - 1] != ll[a] { merged.push(ll[a]) }
+            a += 1
+        } else if a >= ll.len() || additions[b] < ll[a] {
+            if merged.len() == 0 || merged[merged.len() - 1] != additions[b] { merged.push(additions[b]) }
+            b += 1
+        } else {
+            return .None
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(merged.len() * 8)
+    for id in merged {
+        out.push_u64_le(id)
+    }
+    .Some(out.into_vec())
+}
+
+priv fn decode_row_opt(bytes: [u8]) -> Option<Vec<Value>> {
+    let res: Result<Vec<Value>, Error> = try {
+        .Ok(decode_row(std.bytes.Bytes.from_vec(bytes.clone().to_vec()))?)
+    } catch { err => .Err(err) }
+    match res { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+priv fn row_delta_entry(key: u64, be: StoredEntry, de: StoredEntry, le: StoredEntry, deltas: Vec<RowDelta>) -> Option<StoredEntry> {
+    if (be.raw_len & OVERFLOW_BIT) != 0 || (de.raw_len & OVERFLOW_BIT) != 0 || (le.raw_len & OVERFLOW_BIT) != 0 { return .None }
+    let total: i64 = 0
+    let col: u64 = 0
+    let has: bool = false
+    let has_min: bool = false
+    let min_value: i64 = 0
+    let has_max: bool = false
+    let max_value: i64 = 0
+    let di: u64 = 0
+    while di < deltas.len() {
+        let r = deltas[di]
+        if r.key == key {
+            if !has {
+                has = true
+                col = r.col
+                has_min = r.has_min
+                min_value = r.min_value
+                has_max = r.has_max
+                max_value = r.max_value
+            } else if r.col != col {
+                return .None
+            } else {
+                if r.has_min && (!has_min || r.min_value > min_value) {
+                    has_min = true
+                    min_value = r.min_value
+                }
+                if r.has_max && (!has_max || r.max_value < max_value) {
+                    has_max = true
+                    max_value = r.max_value
+                }
+            }
+            total = total.wrapping_add(r.delta)
+        }
+        di += 1
+    }
+    if !has { return .None }
+    let base_row = match decode_row_opt(be.bytes) { .Some(r) => r, .None => return .None }
+    let dirty_row = match decode_row_opt(de.bytes) { .Some(r) => r, .None => return .None }
+    let latest_row = match decode_row_opt(le.bytes) { .Some(r) => r, .None => return .None }
+    if col >= base_row.len() || base_row.len() != dirty_row.len() || base_row.len() != latest_row.len() { return .None }
+    let base_v = match base_row[col].clone() { .Int(n) => n, _ => return .None }
+    let expected = base_row.clone()
+    let exp_i: Value = .Int(base_v.wrapping_add(total))
+    expected[col] = exp_i
+    if !same_output_row(expected, dirty_row) { return .None }
+    let latest_v = match latest_row[col].clone() { .Int(n) => n, _ => return .None }
+    let merged_v = latest_v.wrapping_add(total)
+    if has_min && merged_v < min_value { return .None }
+    if has_max && merged_v > max_value { return .None }
+    let nr = latest_row.clone()
+    nr[col] = .Int(merged_v)
+    let enc = encode_row(nr)
+    if enc.len() > INLINE_MAX { return .None }
+    .Some(StoredEntry { key, raw_len: enc.len().to_u32(), bytes: enc.into_vec() })
+}
+
 /// Three-way merges a B+tree leaf page: disjoint inline value updates and
 /// concurrent additions of new keys (e.g. appends to the rightmost leaf or new
-/// index buckets) are combined as long as neither writer deleted a base key or
-/// modified the same key differently. Linear three-way walk over sorted leaves.
-pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>) -> Option<Vec<u8>> fails { Error } {
+/// index buckets) are combined as long as neither writer deleted a base key.
+/// On the same base key it allows only two commutative cases: sorted rowid-list
+/// additions on secondary-index leaves (`allow_rowid_list_union`) and recorded
+/// additive integer deltas on table rows checked against extracted CHECK bounds
+/// (`row_deltas`). Overlapping/malformed changes still return `.None` conflict.
+/// Linear three-way walk over sorted leaves.
+pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move latest: Vec<u8>, allow_rowid_list_union: bool, row_deltas: Vec<RowDelta>) -> Option<Vec<u8>> fails { Error } {
     let bp = std.bytes.Bytes.from_vec(move base)
     let dp = std.bytes.Bytes.from_vec(move dirty)
     let lp = std.bytes.Bytes.from_vec(move latest)
@@ -607,18 +774,46 @@ pub fn btree_merge_leaf_values(move base: Vec<u8>, move dirty: Vec<u8>, move lat
             } else if d_same && !l_same {
                 merged.push(le)
             } else {
-                // Both writers changed the same base key: always conflict, even
-                // if they happen to compute the same new bytes (e.g. two
-                // transfers reading the same balance). Accepting it would drop
-                // one update (lost update / duplicated credit).
-                return .None
+                // Both writers changed the same base key. Commutative merge is
+                // allowed only for pure rowid-list additions on index leaves;
+                // table-row updates still conflict (first committer wins).
+                if allow_rowid_list_union {
+                    if (be.raw_len & OVERFLOW_BIT) != 0 || (de.raw_len & OVERFLOW_BIT) != 0 || (le.raw_len & OVERFLOW_BIT) != 0 { return .None }
+                    match merge_rowid_list_add(be.bytes.view_of(), de.bytes.view_of(), le.bytes.view_of()) {
+                        .Some(merged_bytes) => {
+                            if merged_bytes.len() > INLINE_MAX { return .None }
+                            merged.push(StoredEntry { key, raw_len: merged_bytes.len().to_u32(), bytes: merged_bytes })
+                        },
+                        .None => return .None,
+                    }
+                } else {
+                    match row_delta_entry(key, be, de, le, row_deltas) {
+                        .Some(entry) => merged.push(entry),
+                        .None => return .None,
+                    }
+                }
             }
             ib += 1
             id += 1
             il += 1
         } else if at_d && at_l {
-            // Both sides added the same new key; keep the duplicate conflict.
-            return .None
+            // Both sides added the same new key. For index rowid-list leaves a
+            // commutative union can combine disjoint rowid additions; table
+            // rows and overlapping rowids still conflict.
+            if !allow_rowid_list_union { return .None }
+            let de = dentries[id].clone()
+            let le = lentries[il].clone()
+            if (de.raw_len & OVERFLOW_BIT) != 0 || (le.raw_len & OVERFLOW_BIT) != 0 { return .None }
+            let empty: Vec<u8> = []
+            match merge_rowid_list_add(empty.view_of(), de.bytes.view_of(), le.bytes.view_of()) {
+                .Some(merged_bytes) => {
+                    if merged_bytes.len() > INLINE_MAX { return .None }
+                    merged.push(StoredEntry { key, raw_len: merged_bytes.len().to_u32(), bytes: merged_bytes })
+                },
+                .None => return .None,
+            }
+            id += 1
+            il += 1
         } else if at_d {
             merged.push(dentries[id].clone())
             id += 1
@@ -820,6 +1015,7 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
     let page = std.bytes.Bytes.from_vec(move pv)
     let kind = btree_page_kind(page)
     if kind == NODE_LEAF {
+        if tx.track_index_leaf { let _ = tx.index_leaf_pages.insert(page_id) }
         if value.len() <= INLINE_MAX {
             let count = b_u16(page, 2).to_u64()
             let scan: u64 = NODE_HEADER
@@ -946,6 +1142,7 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
         let sep = right[0].key
         let right_id = btree_alloc_page(e, mut tx)?
         let right_page = encode_leaf_stored(right)?
+        if tx.track_index_leaf { let _ = tx.index_leaf_pages.insert(right_id) }
         tx.write(right_id, right_page.view_of())?
         let left_page = encode_leaf_stored(left)?
         tx.write(page_id, left_page.view_of())?
@@ -1014,6 +1211,19 @@ priv fn insert_rec(e: view Engine, mut tx: WriteTx, page_id: u64, key: u64, valu
         }
     }
     fail Error.Corrupt
+}
+
+/// Returns the leaf page that should contain `key` (or `.None` if the tree is
+/// corrupt/empty). Used to record commutative UPDATE page hints.
+pub fn btree_find_leaf(e: view Engine, mut tx: WriteTx, root: u64, key: u64) -> Option<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+    let pv = tx.read(e, root)?
+    let page = std.bytes.Bytes.from_vec(move pv)
+    let kind = btree_page_kind(page)
+    if kind == NODE_LEAF { return .Some(root) }
+    if kind != NODE_INTERNAL { return .None }
+    let node = decode_internal(page)?
+    let child = child_for(node, key)
+    btree_find_leaf(e, mut tx, child, key)?
 }
 
 /// Point lookup: the value for `key`, or `.None`.

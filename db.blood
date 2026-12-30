@@ -111,6 +111,8 @@ priv struct WriteTxSnapshot {
     free_claimed: Vec<u64>
     free_claim_gen: u64
     merged_pages: Vec<u64>
+    index_leaf_pages: Set<u64>
+    row_deltas: Vec<RowDelta>
 }
 
 priv struct SessionSavepoint {
@@ -156,6 +158,8 @@ priv fn tx_snapshot_capture(tx: view WriteTx) -> (WriteTxSnapshot, Vec<u64>, Vec
         free_claimed: tx.free_claimed.clone(),
         free_claim_gen: tx.free_claim_gen,
         merged_pages: tx.merged_pages.clone(),
+        index_leaf_pages: tx.index_leaf_pages.clone(),
+        row_deltas: tx.row_deltas.clone(),
     }
     (snap, dkeys, dvals, rkeys)
 }
@@ -174,6 +178,8 @@ priv fn tx_snapshot_restore(mut tx: WriteTx, s: SessionSavepoint) {
     tx.free_claimed = s.snap.free_claimed.clone()
     tx.free_claim_gen = s.snap.free_claim_gen
     tx.merged_pages = s.snap.merged_pages.clone()
+    tx.index_leaf_pages = s.snap.index_leaf_pages.clone()
+    tx.row_deltas = s.snap.row_deltas.clone()
     tx.dirty.clear()
     let i: u64 = 0
     while i < s.dirty_keys.len() {
@@ -1377,6 +1383,8 @@ priv fn clone_tx_snapshot(snap: WriteTxSnapshot) -> WriteTxSnapshot {
         free_claimed: snap.free_claimed.clone(),
         free_claim_gen: snap.free_claim_gen,
         merged_pages: snap.merged_pages.clone(),
+        index_leaf_pages: snap.index_leaf_pages.clone(),
+        row_deltas: snap.row_deltas.clone(),
     }
 }
 
@@ -3019,7 +3027,12 @@ priv fn index_insert_tree(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<
         ids.push(rowid_key)
         ids.sort()
         let bytes = encode_rowid_list(ids)
-        return btree_put(e, mut tx, root, key, bytes.view_of())?
+        tx.track_index_leaf = true
+        let put_res: Result<u64, Error> = try {
+            .Ok(btree_put(e, mut tx, root, key, bytes.view_of())?)
+        } catch { err => .Err(err) }
+        tx.track_index_leaf = false
+        return put_res?
     }
     let child_root: u64 = 0
     let existed = false
@@ -5893,6 +5906,216 @@ priv fn where_covered_by_ipk_range(cond: Where, preds: Vec<Pred>, pred_idx: Vec<
     true
 }
 
+@derive(Copy)
+priv struct CheckBounds {
+    has_min: bool
+    min_value: i64
+    has_max: bool
+    max_value: i64
+}
+
+@derive(Copy)
+priv enum CheckBoundResult {
+    Ignore
+    Bounds { has_min: bool, min_value: i64, has_max: bool, max_value: i64 }
+    Unsafe
+}
+
+@derive(Copy)
+priv struct CommutativeCandidate {
+    col: u64
+    delta: i64
+    has_min: bool
+    min_value: i64
+    has_max: bool
+    max_value: i64
+}
+
+priv fn scalar_references_col(scope: ColumnScope, expr: ScalarExpr, ci: u64) -> bool {
+    let i: u64 = 0
+    while i < expr.nodes.len() {
+        match expr.nodes[i] {
+            .Column { name } => if scope_col_opt(scope, name) == .Some(ci) { return true },
+            _ => {},
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn check_scalar_bounds(scope: ColumnScope, expr: ScalarExpr, ci: u64) -> CheckBoundResult {
+    let si: u64 = 0
+    while si < expr.nodes.len() {
+        match expr.nodes[si] {
+            // Subqueries may reference the outer target column without exposing
+            // it in this node list; keep the merge guard conservative.
+            .Subquery { sub: _ } => return .Unsafe,
+            .InSub { child: _, sub: _, not: _ } => return .Unsafe,
+            .Exists { sub: _ } => return .Unsafe,
+            _ => {},
+        }
+        si += 1
+    }
+    if !scalar_references_col(scope, expr, ci) { return .Ignore }
+    if expr.root >= expr.nodes.len() { return .Unsafe }
+    match expr.nodes[expr.root] {
+        .Cmp { op, left, right } => {
+            if left >= expr.nodes.len() || right >= expr.nodes.len() { return .Unsafe }
+            let lcol = match expr.nodes[left] {
+                .Column { name } => scope_col_opt(scope, name) == .Some(ci),
+                _ => false,
+            }
+            let rcol = match expr.nodes[right] {
+                .Column { name } => scope_col_opt(scope, name) == .Some(ci),
+                _ => false,
+            }
+            let lval: Option<i64> = match expr.nodes[left] {
+                .Literal { value } => match value { .Int(n) => .Some(n), _ => .None },
+                _ => .None,
+            }
+            let rval: Option<i64> = match expr.nodes[right] {
+                .Literal { value } => match value { .Int(n) => .Some(n), _ => .None },
+                _ => .None,
+            }
+            let eff: Option<CmpOp> = if lcol && !rcol && rval is .Some(_) {
+                .Some(op)
+            } else if rcol && !lcol && lval is .Some(_) {
+                .Some(flip_cmp_op(op))
+            } else {
+                .None
+            }
+            let n: i64 = if lcol && !rcol {
+                match rval { .Some(v) => v, .None => return .Unsafe }
+            } else {
+                match lval { .Some(v) => v, .None => return .Unsafe }
+            }
+            match eff {
+                .Some(.Ge) => .Bounds { has_min: true, min_value: n, has_max: false, max_value: 0 },
+                .Some(.Gt) => if n == std.i64.MAX { .Unsafe } else { .Bounds { has_min: true, min_value: n + 1, has_max: false, max_value: 0 } },
+                .Some(.Le) => .Bounds { has_min: false, min_value: 0, has_max: true, max_value: n },
+                .Some(.Lt) => if n == std.i64.MIN { .Unsafe } else { .Bounds { has_min: false, min_value: 0, has_max: true, max_value: n - 1 } },
+                .Some(.Eq) => .Bounds { has_min: true, min_value: n, has_max: true, max_value: n },
+                _ => .Unsafe,
+            }
+        },
+        _ => .Unsafe,
+    }
+}
+
+priv fn scalar_int_at(expr: ScalarExpr, idx: u64, params: Vec<Value>) -> Option<i64> fails { Error } {
+    if idx >= expr.nodes.len() { return .None }
+    match expr.nodes[idx] {
+        .Literal { value } => match resolve_value(value, params)? {
+            .Int(n) => .Some(n),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn update_set_additive_delta(sets: Vec<Assignment>, scope: ColumnScope, ci: u64, params: Vec<Value>) -> Option<i64> fails { Error } {
+    if sets.len() != 1 { return .None }
+    let a = sets[0]
+    let expr = a.expr
+    if expr.root >= expr.nodes.len() { return .None }
+    match expr.nodes[expr.root] {
+        .Binary { op, left, right } => {
+            if left >= expr.nodes.len() || right >= expr.nodes.len() { return .None }
+            let lcol = match expr.nodes[left] {
+                .Column { name } => scope_col_opt(scope, name) == .Some(ci),
+                _ => false,
+            }
+            let rcol = match expr.nodes[right] {
+                .Column { name } => scope_col_opt(scope, name) == .Some(ci),
+                _ => false,
+            }
+            if lcol && !rcol {
+                if op is .Add { return scalar_int_at(expr, right, params)? }
+                if op is .Sub {
+                    match scalar_int_at(expr, right, params)? {
+                        .Some(n) => if n == std.i64.MIN { return .None } else { return .Some(0i64 - n) },
+                        .None => return .None,
+                    }
+                }
+                .None
+            } else if rcol && !lcol {
+                if op is .Add { return scalar_int_at(expr, left, params)? }
+                .None
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn update_cond_pk_eq(cond: Where, scope: ColumnScope, pk_col: u64) -> bool {
+    if cond.root != .Some(0) || cond.nodes.len() != 1 { return false }
+    match cond.nodes[0] {
+        .Pred { col, op, value: _ } => op is .Eq && scope_col_opt(scope, col) == .Some(pk_col),
+        _ => false,
+    }
+}
+
+priv fn commutative_update_candidate(sets: Vec<Assignment>, cols: Vec<Column>, scope: ColumnScope, params: Vec<Value>, catalog: Catalog, table_name: str, ti: u64, cond: Where) -> Option<CommutativeCandidate> fails { Error } {
+    if sets.len() != 1 { return .None }
+    let pk_col = catalog.tables[ti].pk_col
+    if pk_col == NO_PK { return .None }
+    if !update_cond_pk_eq(cond, scope, pk_col) { return .None }
+    let ci = match column_index_opt(cols, sets[0].col) { .Some(v) => v, .None => return .None }
+    if ci == pk_col { return .None }
+    if !(cols[ci].kind is .Int) { return .None }
+    // Target column must not participate in any secondary/unique index.
+    let ii: u64 = 0
+    while ii < catalog.indexes.len() {
+        if catalog.indexes[ii].table == table_name {
+            let ic = catalog.indexes[ii].cols
+            let k: u64 = 0
+            while k < ic.len() {
+                if ic[k] == ci { return .None }
+                k += 1
+            }
+        }
+        ii += 1
+    }
+    // No FK constraints on this table or referencing it.
+    if catalog.tables[ti].fks.len() > 0 { return .None }
+    let fkpi: u64 = 0
+    while fkpi < catalog.tables.len() {
+        if catalog.tables[fkpi].fks.len() > 0 {
+            let fklist = catalog.tables[fkpi].fks
+            let fk: u64 = 0
+            while fk < fklist.len() {
+                if fklist[fk].ref_table == table_name { return .None }
+                fk += 1
+            }
+        }
+        fkpi += 1
+    }
+    let bounds = CheckBounds { has_min: false, min_value: 0, has_max: false, max_value: 0 }
+    let chi: u64 = 0
+    while chi < catalog.tables[ti].parsed_checks.len() {
+        match check_scalar_bounds(scope, catalog.tables[ti].parsed_checks[chi], ci) {
+            .Ignore => {},
+            .Unsafe => return .None,
+            .Bounds { has_min, min_value, has_max, max_value } => {
+                if has_min {
+                    if !bounds.has_min || min_value > bounds.min_value { bounds.has_min = true; bounds.min_value = min_value }
+                }
+                if has_max {
+                    if !bounds.has_max || max_value < bounds.max_value { bounds.has_max = true; bounds.max_value = max_value }
+                }
+            },
+        }
+        chi += 1
+    }
+    let delta = match update_set_additive_delta(sets, scope, ci, params)? { .Some(d) => d, .None => return .None }
+    .Some(CommutativeCandidate {
+        col: ci, delta, has_min: bounds.has_min, min_value: bounds.min_value,
+        has_max: bounds.has_max, max_value: bounds.max_value,
+    })
+}
+
 priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
     let returned: Vec<Vec<Value>> = []
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
@@ -5913,6 +6136,9 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         last_rowid,
         rowid_col: .Some(rowid_col),
     }
+    let comm_opt: Option<CommutativeCandidate> = if returning.is_none() {
+        commutative_update_candidate(sets, cols, scope, params, catalog, table_name, ti, cond)?
+    } else { Option.None }
     let set_idx: Vec<u64> = []
     let set_vals: Vec<Value> = []
     let all_const = true
@@ -6032,6 +6258,20 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
         if returning.is_some() { returned.push(nr.clone()) }
         new_rows.push(PreparedInsert { key: new_key, row: nr })
         i += 1
+    }
+    let comm_apply: Option<(CommutativeCandidate, u64)> = match comm_opt {
+        .Some(c) => if returning.is_none() && old_rows.len() == 1 && new_rows.len() == 1 && !keys_changed {
+            let old_row = old_rows[0].row.clone()
+            let expected = old_row.clone()
+            let ok_val = match old_row[c.col].clone() {
+                .Int(n) => { expected[c.col] = Value.Int(n.wrapping_add(c.delta)); true },
+                _ => false,
+            }
+            if ok_val && same_output_row(expected, new_rows[0].row.clone()) {
+                .Some((c, old_rows[0].key))
+            } else { .None }
+        } else { .None },
+        .None => .None,
     }
     if catalog.tables[ti].parsed_checks.len() > 0 {
         validate_table_checks(scope, catalog.tables[ti].parsed_checks)?
@@ -6203,6 +6443,19 @@ priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assig
     }
     if roots_changed {
         write_catalog_roots(e, mut tx, catalog)?
+    }
+    match comm_apply {
+        .Some((c, ckey)) => {
+            match btree_find_leaf(e, mut tx, catalog.tables[ti].root, ckey)? {
+                .Some(leaf_page) => tx.row_deltas.push(RowDelta {
+                    page: leaf_page, key: ckey, col: c.col, delta: c.delta,
+                    has_min: c.has_min, min_value: c.min_value,
+                    has_max: c.has_max, max_value: c.max_value,
+                }),
+                .None => {},
+            }
+        },
+        .None => {},
     }
     match returning.clone() {
         .Some(ret) => exec_returning(table_name, cols, move ret, returned, params)?,

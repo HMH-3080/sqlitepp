@@ -1965,3 +1965,78 @@ test "snapshot registry exhaustion returns Error.TooManySnapshots" {
         }
     }
 }
+
+
+test "commutative index rowid-list merge combines concurrent inserts on the same index key" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-index-merge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        t_changed(db1.exec("CREATE TABLE im (id INTEGER PRIMARY KEY, k INTEGER NOT NULL)")?)?
+        t_changed(db1.exec("CREATE INDEX idx_im_k ON im(k)")?)?
+        t_changed(db1.exec("INSERT INTO im VALUES (1, 1)")?)?
+        // Two concurrent transactions insert different rows with the same
+        // indexed key: both rewrite the same index leaf rowid list.
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        t_changed(tx1.exec(mut db1, "INSERT INTO im VALUES (2, 1)")?)?
+        t_changed(tx2.exec(mut db2, "INSERT INTO im VALUES (3, 1)")?)?
+        assert db1.commit_tx(move tx1)? is .Committed
+        assert db2.commit_tx(move tx2)? is .Committed
+        let (_, rows) = t_rows(db1.exec("SELECT id FROM im WHERE k = 1 ORDER BY id")?)?
+        assert rows.len() == 3 && t_is_int(rows[0][0], 1) && t_is_int(rows[1][0], 2) && t_is_int(rows[2][0], 3)
+        // Overlapping new rowid (same primary key) still conflicts.
+        let tx3 = db1.begin_tx(.Snapshot)?
+        let tx4 = db2.begin_tx(.Snapshot)?
+        t_changed(tx3.exec(mut db1, "INSERT INTO im VALUES (4, 1)")?)?
+        t_changed(tx4.exec(mut db2, "INSERT INTO im VALUES (4, 1)")?)?
+        assert db1.commit_tx(move tx3)? is .Committed
+        assert db2.commit_tx(move tx4)? is .Conflict
+        let (_, rows2) = t_rows(db1.exec("SELECT COUNT(*) FROM im WHERE k = 1")?)?
+        assert t_is_int(rows2[0][0], 4)
+        Db.close(move db2)
+        Db.close(move db1)
+    }
+}
+
+
+test "commutative integer UPDATE deltas merge on hot row and respect CHECK bounds" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sqlpp-commutative-row")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.r#test.TempDir.join(tmp, "main.db")?
+        let db1 = Db.open_shared(path)?
+        let db2 = Db.open_shared(path)?
+        t_changed(db1.exec("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL CHECK (bal >= 0))")?)?
+        t_changed(db1.exec("INSERT INTO acct VALUES (1, 100), (2, 10)")?)?
+        // Two concurrent transactions subtract from the same hot row.
+        let tx1 = db1.begin_tx(.Snapshot)?
+        let tx2 = db2.begin_tx(.Snapshot)?
+        t_changed(tx1.exec(mut db1, "UPDATE acct SET bal = bal - 30 WHERE id = 1")?)?
+        t_changed(tx2.exec(mut db2, "UPDATE acct SET bal = bal - 20 WHERE id = 1")?)?
+        assert db1.commit_tx(move tx1)? is .Committed
+        assert db2.commit_tx(move tx2)? is .Committed
+        let (_, r1) = t_rows(db1.exec("SELECT bal FROM acct WHERE id = 1")?)?
+        assert t_is_int(r1[0][0], 50)
+        // A merged delta that would violate CHECK (bal >= 0) must conflict.
+        let tx3 = db1.begin_tx(.Snapshot)?
+        let tx4 = db2.begin_tx(.Snapshot)?
+        t_changed(tx3.exec(mut db1, "UPDATE acct SET bal = bal - 8 WHERE id = 2")?)?
+        t_changed(tx4.exec(mut db2, "UPDATE acct SET bal = bal - 8 WHERE id = 2")?)?
+        assert db1.commit_tx(move tx3)? is .Committed
+        assert db2.commit_tx(move tx4)? is .Conflict
+        let (_, r2) = t_rows(db1.exec("SELECT bal FROM acct WHERE id = 2")?)?
+        assert t_is_int(r2[0][0], 2)
+        // Retry after conflict re-reads and subtracts successfully from 2? only
+        // 2 left -> another -2 fits exactly.
+        let tx5 = db2.begin_tx(.Snapshot)?
+        t_changed(tx5.exec(mut db2, "UPDATE acct SET bal = bal - 2 WHERE id = 2")?)?
+        assert db2.commit_tx(move tx5)? is .Committed
+        let (_, r3) = t_rows(db1.exec("SELECT bal FROM acct WHERE id = 2")?)?
+        assert t_is_int(r3[0][0], 0)
+        Db.close(move db2)
+        Db.close(move db1)
+    }
+}

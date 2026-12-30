@@ -260,6 +260,12 @@ pub struct WriteTx {
     /// conflict resolution (commit-time), so the publish path recomputes
     /// CRC only for these and reuses staged CRCs for the rest.
     priv merged_pages: Vec<u64>
+    /// When true, B+tree leaf writes are recorded in `index_leaf_pages`
+    /// (used by SQL index insertion to enable commutative rowid-list merge).
+    priv track_index_leaf: bool
+    priv index_leaf_pages: Set<u64>
+    /// Commutative row-delta intents recorded by SQL UPDATE for merge-on-conflict.
+    priv row_deltas: Vec<RowDelta>
 }
 
 /// An open database. Holds raw descriptors so the engine stays an ordinary
@@ -2613,6 +2619,9 @@ priv fn new_write_tx(snapshot: u64, handle: u64, mode: Isolation, slot: u64, tok
         free_claimed: [],
         free_claim_gen: 0,
         merged_pages: [],
+        track_index_leaf: false,
+        index_leaf_pages: Set.new(),
+        row_deltas: [],
     }
 }
 
@@ -2783,6 +2792,7 @@ pub fn Engine.rollback_return_cache(mut e: Engine, move tx: WriteTx) -> PageCach
         alloc_next: _, alloc_end: _, alloc_epoch: _,
         free_batch: _, free_batch_pos: _, free_batch_succ: _, free_batch_active: _, free_pending: _,
         free_claimed, free_claim_gen, merged_pages: _,
+        track_index_leaf: _, index_leaf_pages: _, row_deltas: _,
     } = move tx
     if e.shared {
         if e.shm_ptr != 0 {
@@ -3079,7 +3089,14 @@ priv fn resolve_conflicts(e: view Engine, mut tx: WriteTx) -> ResolveOutcome nee
             if page_had_free_version(e, p, baseline, latest_tx(e, p))? { return .Conflict }
             match tx.dirty.get_cloned(p) {
                 .Some(dv) => {
-                    match btree_merge_leaf_values(move bv, move dv, move lv)? {
+                    let allow_list_union = tx.index_leaf_pages.contains(p)
+                    let page_deltas: Vec<RowDelta> = []
+                    let cdi: u64 = 0
+                    while cdi < tx.row_deltas.len() {
+                        if tx.row_deltas[cdi].page == p { page_deltas.push(tx.row_deltas[cdi]) }
+                        cdi += 1
+                    }
+                    match btree_merge_leaf_values(move bv, move dv, move lv, allow_list_union, page_deltas)? {
                         .Some(done) => {
                             tx.dirty.insert(p, move done)
                             tx.merged_pages.push(p)
