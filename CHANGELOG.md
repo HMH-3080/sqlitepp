@@ -11,6 +11,18 @@ releases.
 
 ### Added
 
+- Pass 6 read-path and core caches (P1 gap closure): connection-local bounded
+  parsed-statement ring cache for `Db.exec`/`Db.exec_script` (immutable
+  `Prepared` ASTs, xxh64+SQL lookup, parse failures not cached), persistent
+  version-validated catalog cache reused across explicit `SqlTx` and SQL
+  session transactions (no per-transaction catalog decode/CHECK re-parse;
+  dirty-page guards keep rollback/DDL snapshot-safe), and a streaming
+  single-table GROUP BY aggregate fast path (hash per-group accumulators,
+  raw B-tree leaf-page scanning, reusable selected-column row decoder,
+  overflow fallback, output-column ORDER BY aliases + LIMIT/OFFSET).
+  Mixed tmpfs 60 s: **2,491 vs 2,172 req/s = 1.15×** vs SQLite3 WAL (was
+  0.66×); paired 10 s baseline-vs-Pass6 ~1.8× faster engine throughput.
+  153 Blood + 44 driver tests green.
 - GitHub Actions CI (`.github/workflows/ci.yml`) running `blood check`,
   `blood lint`, `blood test`, CLI and C ABI builds, generated-header
   verification, C ABI examples, differential SQL tests against SQLite3 across

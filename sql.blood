@@ -1249,6 +1249,18 @@ priv fn bind_stmt(move stmt: Stmt, params: Vec<Value>) -> Stmt fails { Error } {
     }
 }
 
+/// Parses a plain SQL statement (no bind placeholders) into a reusable
+/// immutable `Prepared` entry for the core connection-local statement cache.
+/// `EXPLAIN QUERY PLAN` is accepted like `Db.exec`; parameter placeholders are
+/// rejected with the same error text as `parse_sql`.
+pub fn prepare_core_sql(sql: str) -> Prepared fails { Error } {
+    let split = split_explain_prefix(sql)
+    let is_explain: bool = match split { .Some(_) => true, .None => false }
+    let body_sql: str = match split { .Some(b) => b, .None => sql.clone() }
+    let stmt = parse_sql(body_sql)?
+    Prepared { stmt, param_count: 0, explain: is_explain }
+}
+
 /// Binds values to placeholders and returns a concrete statement ready for
 /// execution. Fails if the parameter count differs from the prepared count.
 pub fn Prepared.bind(p: Prepared, params: Vec<Value>) -> Stmt fails { Error } {

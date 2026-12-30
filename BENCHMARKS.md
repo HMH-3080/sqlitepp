@@ -2008,3 +2008,63 @@ Verification after the follow-up fixes: `blood check`, `blood lint *.blood`
 tmpfs soak (8 workers × 2 s, balance conserved), `perf_gate` PASS (~2,949 req/s
 vs min 600), and `npm run build` for the site.
 
+
+
+### Pass 6 (2026-12-30): core statement/catalog cache + streaming aggregate read path — P1 gap closure
+
+No on-disk or API changes; all measurements on the same 12-core host, tmpfs
+`/dev/shm`, Python DB-API driver, seed 42 (`examples/real_workload_bench.py`).
+
+**Changes:**
+
+- **Core parsed-statement cache** (`Db.exec`/`Db.exec_script`): bounded
+  64-entry per-connection ring cache keyed by xxh64 + exact SQL text; entries
+  are immutable `Prepared` ASTs (no bind parameters), moved out for execution
+  and put back on success or runtime error; parse failures are not cached. The
+  driver prepared-statement path already avoided AST clones; this closes the
+  gap for native `Db.exec` and CLI/script workloads (e.g. repeated derived
+  aggregate query in `--bench` improves ~0.92 → ~0.55 ms for 10 executions;
+  unique generated literal SQL stays within ~6% of baseline from the cache
+  probe).
+- **Persistent catalog cache across transactions**: explicit `SqlTx` handles
+  and SQL session transactions (`BEGIN`/`COMMIT`) now seed/reuse the
+  connection-level version-validated catalog cache (`page 0` + table/index
+  meta page keys) instead of decoding the catalog and re-parsing CHECK
+  expressions on every transaction. Guards skip reuse while catalog/meta pages
+  are dirty, so rollbacks and committed DDL remain snapshot-correct.
+- **Streaming GROUP BY aggregate fast path** (single table, one integer group
+  column, simple column COUNT/SUM/AVG/MIN/MAX, no HAVING/DISTINCT/joins/outer
+  scope, output-column ORDER BY): per-group hash accumulators replace
+  `matched` row materialization and per-group row-index vectors; ORDER
+  BY alias/aggregate + LIMIT/OFFSET supported. Full table scans traverse raw
+  B-tree leaf pages (`btree_collect_leaf_pages`) and decode directly from page
+  slices with a reusable selected-column row buffer (`decode_row_selected`)
+  instead of allocating a `LeafEntry` value copy and full `Vec<Value>` per
+  row; indexed predicates still use the planner candidate scan. Overflow rows
+  (values > `INLINE_MAX`) fall back to the generic path.
+
+**Results:**
+
+- **Mixed OLTP tmpfs, 60 s paired run (4 workers, duration mode):** Sqlite++
+  **2,491 req/s** (82,225 reads / 67,279 writes; 24 retries; 0 failures;
+  combined p50/p95 0.16/13.39 ms; read 0.12/15.74 ms; write 0.17/0.41 ms;
+  invariants OK, orders 72,279) vs SQLite3 WAL **2,172 req/s** (71,692 reads /
+  58,733 writes; 0 failures; p50/p95 0.04/15.74 ms; read 0.03/20.40 ms; write
+  0.05/0.39 ms; orders 63,733) = **1.15×** (previous 60 s panel
+  1,461/2,202 = **0.66×**; ~1.7× relative improvement). Checkpoint spikes
+  remain visible in max latency (Sqlite++ 127.5 ms vs SQLite3 64.4 ms).
+- **Same-host paired 10 s runs (3 repeats, median):** baseline `bcbe239`
+  built before Pass 6: 2,708 req/s vs SQLite3 ~5,000; Pass 6: **4,798 req/s**
+  vs SQLite3 4,974 (**0.94–1.02×** per run; median **0.96×**), ~1.8× over the
+  pre-Pass-6 binary on identical workload; read p95 13.2 → 7.1 ms, max read
+  latency tail reduced.
+- **Aggregate query micro (5,000 seed orders, `GROUP BY product_id ORDER BY
+  revenue DESC LIMIT 5`):** 1.77–1.98 ms → **1.14–1.25 ms** (~40% faster).
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **153/153
+Blood tests** (2 new: core statement cache + cross-transaction catalog reuse;
+streaming aggregate fast path incl. overflow fallback and indexed predicate),
+differential 85 statements × 4 seeds, 23 Python + 10 Node + 11 Go driver
+tests, C ABI examples and header identical, tmpfs soak (8 workers × 2 s:
+11,566 commits, balance conserved), `perf_gate` PASS (**5,949 req/s** vs min
+600), and the site build input unchanged.

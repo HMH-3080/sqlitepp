@@ -289,6 +289,21 @@ priv fn b_u64(b: std.bytes.Bytes, at: u64) -> u64 {
     b_u32(b, at).to_u64() | (b_u32(b, at + 4).to_u64() << 32)
 }
 
+pub fn slice_u16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+pub fn slice_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+pub fn slice_u64(b: [u8], at: u64) -> u64 {
+    slice_u32(b, at).to_u64() | (slice_u32(b, at + 4).to_u64() << 32)
+}
+
 // ---------------------------------------------------------------------------
 // Row cells.
 // ---------------------------------------------------------------------------
@@ -373,6 +388,70 @@ pub fn decode_row(cell: std.bytes.Bytes) -> Vec<Value> fails { Error } {
         }
     }
     out
+}
+
+/// Decodes a row into a caller-owned buffer, reusing its allocation across
+/// scans. Columns whose `keep[col]` entry is false are validated for bounds and
+/// skipped (no string/blob copy) and surfaced as `Value.Null` placeholders so
+/// column indices stay aligned. Accepts borrowed byte slices so B-tree leaf
+/// pages can be decoded without copying rows first.
+pub fn decode_row_selected(cell: [u8], keep: Vec<bool>, mut out: Vec<Value>) -> () fails { Error } {
+    out.clear()
+    let n: u64 = cell.len()
+    let pos: u64 = 0
+    let col: u64 = 0
+    while pos < n {
+        let want = col >= keep.len() || keep[col]
+        let tag = cell[pos]
+        pos += 1
+        if tag == 0 {
+            out.push(Value.Null)
+        } else if tag == 1 {
+            if pos + 8 > n { fail Error.Corrupt }
+            let raw = slice_u64(cell, pos)
+            pos += 8
+            if want { out.push(Value.Int(raw.to_i64())) } else { out.push(Value.Null) }
+        } else if tag == 2 {
+            if pos + 4 > n { fail Error.Corrupt }
+            let len = slice_u32(cell, pos).to_u64()
+            pos += 4
+            if pos + len > n { fail Error.Corrupt }
+            if want {
+                let txt: str = try {
+                    std.bytes.to_str(cell[pos..pos + len])?
+                } catch { std.Malformed { .. } => fail Error.Corrupt }
+                out.push(Value.Text(txt))
+            } else {
+                out.push(Value.Null)
+            }
+            pos += len
+        } else if tag == 3 {
+            if pos + 8 > n { fail Error.Corrupt }
+            let raw = slice_u64(cell, pos)
+            pos += 8
+            if want { out.push(Value.Real(std.f64.from_bits(raw))) } else { out.push(Value.Null) }
+        } else if tag == 4 {
+            if pos + 4 > n { fail Error.Corrupt }
+            let len = slice_u32(cell, pos).to_u64()
+            pos += 4
+            if pos + len > n { fail Error.Corrupt }
+            if want {
+                let bytes: Vec<u8> = []
+                let j: u64 = 0
+                while j < len {
+                    bytes.push_byte(cell[pos + j])
+                    j += 1
+                }
+                out.push(Value.Blob(bytes))
+            } else {
+                out.push(Value.Null)
+            }
+            pos += len
+        } else {
+            fail Error.Corrupt
+        }
+        col += 1
+    }
 }
 
 // ---------------------------------------------------------------------------
