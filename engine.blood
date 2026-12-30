@@ -3087,6 +3087,19 @@ priv fn resolve_conflicts(mut e: Engine, mut tx: WriteTx) -> ResolveOutcome need
     for i in 0..dirty_pages.len() {
         if latest_tx(e, dirty_pages[i]) > baseline { write_conflict = true }
     }
+    // Shared mode defers stamping freed pages into `tx.dirty` until
+    // `prepare_shared_freelist`, which runs *after* conflict resolution. A
+    // page this transaction is freeing may have been modified after its
+    // snapshot (including by a newer leaf split/merge whose keys the stale
+    // sibling merge does not contain). Such a page cannot be value-merged:
+    // the deferred FREE stamp would overwrite the newer leaf and its committed
+    // rows would disappear. Conflict so the caller retries from a fresh
+    // snapshot.
+    let fi: u64 = 0
+    while fi < tx.free_pending.len() {
+        if latest_tx(e, tx.free_pending[fi]) > baseline { return .Conflict }
+        fi += 1
+    }
     if !write_conflict {
         if tx.mode is .Serializable {
             let read_pages: Vec<u64> = tx.reads.items()

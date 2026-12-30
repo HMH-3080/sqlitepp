@@ -354,6 +354,14 @@ func runSqlppEngine(cfg *config, dbPath string, seed seedData, endTime time.Time
 				if rng.Float64() < 0.55 {
 					conn := <-conns
 					err := sqlppRead(conn, clientID, rng)
+					// Reads normally cannot conflict, but transient retryable
+					// statuses (busy/stale/snapshot pressure) are safe to retry
+					// like writes instead of counting as hard worker failures.
+					for attempt := 0; err != nil && sqlpp.IsRetryable(err) && attempt < 8; attempt++ {
+						cr.retries++
+						time.Sleep(retryDelay(clientID, attempt))
+						err = sqlppRead(conn, clientID, rng)
+					}
 					conns <- conn
 					if err != nil {
 						cr.failures++
@@ -422,7 +430,7 @@ func runSqlppEngine(cfg *config, dbPath string, seed seedData, endTime time.Time
 							done = true
 							break
 						}
-						if sqlpp.ErrorCode(err) == sqlpp.CodeConflict || sqlpp.ErrorCode(err) == sqlpp.CodeBusy || sqlpp.ErrorCode(err) == sqlpp.CodeStale {
+						if sqlpp.IsRetryable(err) {
 							cr.retries++
 							time.Sleep(retryDelay(clientID, attempt))
 							continue
