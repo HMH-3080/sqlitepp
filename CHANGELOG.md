@@ -11,6 +11,19 @@ releases.
 
 ### Added
 
+- Pass 9 (hot-key commutative leaf merges / retry tail): Snapshot leaf merge now
+  combines pure-additions secondary-index rowid lists on the same key (inline
+  sorted `u64` lists, disjoint new rowids; removals/overlap/overflow conflict)
+  and single-row PK-equality additive integer `UPDATE` deltas
+  (`SET c = c ± ?`) validated against exact base→dirty row bytes and extracted
+  simple `CHECK` bounds (target column non-indexed, no FKs, no `RETURNING`;
+  complex/subquery checks disable; bounds intersect across multiple updates;
+  savepoint rollback restores intents). Serializable transactions remain strict
+  page-level. Hot-row delta benchmark (`--bench-writers` new `delta` phase plus
+  p50/p99 latency fields): conflicts **71,241 → 0**, attempts **103,241 →
+  32,000**, p99 **15.7 → 8.3 ms**; hot-account transfer soak (8 workers × 3 s,
+  2 accounts) **20,936 → 101,533 commits** (**4.85×**) with **17,122 → 0
+  conflicts** and exact sum; 166 Blood tests (6 new). See BENCHMARKS.md Pass 9.
 - 60-second NVMe app panel refresh (2026-12-30, post-Pass-7/8, seed 42):
   Python mixed OLTP **1,552 vs 343 req/s = 4.52×** (previous 1,074/276 =
   3.89×; p95 16.72 vs 95.46 ms, 0 failures); Go direct stress **1,706 vs

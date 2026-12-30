@@ -394,7 +394,7 @@ priv fn main_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys
         let pid = std.os.current_pid()
         let bench_dir = bench_root()
         let bench_path = "${bench_dir}/sqlpp-bench-writers-${pid}.db"
-        let phases: Vec<str> = ["$bench_path.disjoint", "$bench_path.ranges", "$bench_path.hot"]
+        let phases: Vec<str> = ["$bench_path.disjoint", "$bench_path.ranges", "$bench_path.hot", "$bench_path.delta"]
         for p in phases {
             remove_bench_files(p)?
         }

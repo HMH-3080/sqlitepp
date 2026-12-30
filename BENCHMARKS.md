@@ -2263,3 +2263,90 @@ backup/restore and invariants verified):
   backup/restore PASS (previous 2026-12-28: 1,580/280 = 5.64×). Both stacks
   crossed the k6 p95<1.5 s threshold because 3,000 VUs saturate the 12-core
   host; contention stress example, not a latency SLO.
+
+
+### Pass 9 (2026-12-30): hot-key commutative leaf merges and retry-tail observability
+
+**Target:** the remaining Snapshot conflicts on a hot key. The base three-way
+leaf merge only combined *disjoint* keys or *new* keys, so two concurrent
+updates to the same hot account/product row, or two concurrent inserts
+extending the same secondary-index rowid list, still conflicted and retried the
+whole transaction.
+
+**Changes:**
+
+- **Secondary-index rowid-list union:** `index_insert_tree` marks the final-level
+  index leaf pages it writes; `btree_merge_leaf_values` may merge a same-key
+  change there only when all three inline values decode as strictly sorted
+  `u64` rowid lists and both sides are pure additions relative to `base` with
+  disjoint new rowids (sorted union). Removals, malformed/unsorted lists,
+  overflow values (`>1024 B`, i.e. >128 rowids) and overlapping rowids still
+  return `.Conflict`. Table-row pages are never eligible for this path.
+- **Commutative additive row updates:** SQL `UPDATE t SET c = c ± ? WHERE pk = ?`
+  (single assignment, integer target column, `RETURNING` absent) records a
+  `RowDelta { page, key, col, delta, check bounds }` intent with the target
+  leaf page. Eligibility requires the target column not to be any PK/index
+  column, the table to have no FK constraints in or out, and every CHECK
+  referencing the target column to reduce to simple column-vs-integer-literal
+  bounds (compound/subquery/complex checks disable the optimization; bounds
+  from multiple updates intersect). Merge succeeds only when `dirty` row bytes
+  equal `base` row bytes changed by exactly the summed delta for that key, and
+  `latest[col] + delta` stays inside the CHECK bounds; otherwise conflict.
+  Multiple deltas on one row/transaction are summed; savepoint rollback
+  restores both delta and index-leaf hint state. Serializable transactions
+  remain strict page-level, and same-key table changes that are not additive
+  deltas (including non-additive `SET c = ?`) still conflict.
+- **Retry-tail benchmark surface:** `sqlpp --bench-writers` adds a `delta`
+  phase (16 workers increment one hot row with `val = val + ?` and CHECK
+  `val >= 0`, verifying the final sum) and reports per-transaction `p50`/`p99`
+  latency on every multiwriter line (mean worker p50, worst worker p99).
+  Existing auto-commit/driver retry policies are unchanged.
+- **Tests:** 6 new Blood tests (index rowid-list concurrent inserts vs overlap
+  and removal, commutative integer UPDATE merge + CHECK-bound conflict,
+  complex-CHECK/DELETE/Serializable rejection, savepoint stale-intent drop,
+  concurrent two-account transfers preserving the sum); suite **166 Blood
+  tests**.
+
+**Results (tmpfs `/dev/shm`, 12-core host; baseline = `ea6e901` in a clean
+worktree, same benchmark harness copied to both):**
+
+- **Hot-row delta (`SQLPP_BENCH_DIR=/dev/shm sqlpp --bench-writers 16 2000`,
+  median-of-3 paired runs):** baseline delta committed 32,000 tx with
+  **71,241 conflicts / 103,241 attempts** and **p99 15.7 ms**; Pass 9 committed
+  the same 32,000 tx with **0 conflicts / 32,000 attempts** and **p99 8.3 ms**
+  (**−47% p99**, no retry work). Throughput stayed in the single-hot-page
+  commit-lock band (~14–22k tx/s paired; noise dominated by commit
+  serialization), while `disjoint`/`ranges`/`hot` modes were within noise
+  (median 166k / 147k / 14k tx/s vs 167k / 144k / 13k).
+- **Concurrent balance transfers (`examples/soak_test.py --workers 8 --seconds
+  3 --accounts 2 --kill-every 0`, 3 runs, tmpfs):** median baseline
+  **20,936 commits / 3 s (~6,979 tx/s)** with **17,122 conflicts**, exact sum
+  2,000, min ≥ 0; Pass 9 **101,533 commits / 3 s (~33,844 tx/s)** with
+  **0 conflicts**, **4.85× commits**, exact sum 2,000, min ≥ 0. Transfers
+  update a hot account pair on one leaf with additive `-?`/`+?` deltas, so both
+  sides merge without retrying.
+- **32-account kill/respawn soak (`--workers 8 --seconds 3 --accounts 32
+  --kill-every 0.4`, single verification run):** baseline 37,645 commits /
+  13,024 conflicts; Pass 9 38,213 commits / 0 conflicts; 7 kills, 29
+  checkpoints done, 0 busy, row count 32 sum 32,000 preserved.
+- **No mixed-workload regression:** Go direct stress (`--writers 16 --clients
+  3000 --duration 10s --seed 42`, median-of-3): baseline 5,728 req/s /
+  6,047 retries / p95 779 ms vs Pass 9 5,653 req/s / 5,992 retries / p95
+  789 ms (within host noise; structural leaf splits on append-heavy orders
+  still dominate remaining retries). Python mixed (`--workers 4 --duration
+  10 --seed 42`, 2 runs): baseline 4,880/5,241 req/s with 33/17 retries vs Pass
+  9 5,151/5,311 req/s with 10/9 retries (p95 5.6–5.7 vs 5.3–5.5 ms, failures
+  0, invariants OK).
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **166/166
+Blood tests**, differential 85 statements × 4 seeds, 24 Python + 10 Node + 11
+Go driver tests, C ABI examples and header identical, tmpfs soak (8 workers ×
+3 s, exact sum/min), `perf_gate` PASS (~7k req/s vs min 600), site build green.
+
+**Limits:** commutative merge applies only to Snapshot transactions and only to
+inline leaves; structural changes (leaf/root splits, catalog/freelist writes,
+DDL, VACUUM), DELETE of a base key, rowid-list removals/overlap/overflow,
+tables with FKs, target columns that are indexed, complex CHECKs, and
+non-additive assignments still conflict and retry. Explicit-transaction callers
+continue to own retry budgets/backoff; auto-commit keeps its 16-attempt
+jittered exponential backoff.

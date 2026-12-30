@@ -147,7 +147,11 @@ Pass 5 phase 2 tmpfs (`--bench-scaling 2000`, median-of-3, adaptive lane staging
 default on tmpfs): 1 writer **89.0k tx/s**, 16 writers **147.6k tx/s** (**1.66×**
 scaling), `--bench-profile 16` **141.2k tx/s** with a **4 µs** refresh+publish
 critical section; `--bench-writers 16 2000` disjoint/ranges/hot
-**145.9k / 138.0k / 21.5k tx/s**. Durable filesystems keep WAL-direct page records (framed/compressed since Pass 7 phase 2)
+**145.9k / 138.0k / 21.5k tx/s**. Pass 9 adds a fourth `delta` phase (workers
+increment one hot row with `val = val + ?`) and prints per-tx `p50`/`p99`:
+median-of-3 paired against base `ea6e901` on tmpfs, `delta` drops **71,241 →
+0 conflicts** / **103,241 → 32,000 attempts** and **p99 15.7 → 8.3 ms**.
+Durable filesystems keep WAL-direct page records (framed/compressed since Pass 7 phase 2)
 (`SQLPP_WAL_DIRECT=1` forces it on tmpfs; `0` forces lane staging). A
 cross-process publish batch queue was prototyped and reverted; explicit
 leader/follower WAL fsync group commit batching remains.
@@ -312,6 +316,11 @@ retries, checkpoints concurrently from the parent, SIGKILLs/respawns random work
 then reopens and verifies exact balance sum and row count. Latest NVMe run
 8 workers × 8 s: 755 commits, 141 conflicts, 15 kills, 74 checkpoints, exact sum 32000,
 0 leftover temp files. For a real-disk run set `TMPDIR=/path/with/space`.
+Pass 9 tmpfs hot-transfer check (`--workers 8 --seconds 3 --accounts 2
+--kill-every 0`, median-of-3): **20,936 → 101,533 commits** (**4.85×**),
+**17,122 → 0 conflicts**, exact sum 2,000/min ≥ 0 (commutative additive balance
+deltas merge on both hot accounts; base `ea6e901` vs Pass 9). 32-account kill
+soak still passes with exact sum 32,000.
 
 ## 10) C API examples
 

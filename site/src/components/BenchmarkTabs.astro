@@ -30,6 +30,28 @@ const panels = [
     foot: 'Pass 5 phases 1–2. Adaptive staging defaults to compact lane records on tmpfs/ramfs and WAL-direct framed/compressed page records on durable disks; explicit leader/follower WAL fsync group commit batching remains. A cross-process publish batch queue was prototyped and reverted (slower and unstable). Full methodology and raw runs in BENCHMARKS.md.',
   },
   {
+    id: 'pass9-hot',
+    label: 'Pass 9 hot-key',
+    title: 'Commutative hot-key transfers (tmpfs)',
+    number: '4.85x',
+    unit: 'transfer commits',
+    ratio: '101.5k vs 20.9k / 3 s',
+    columns: ['Pass 9', 'Baseline'],
+    context: 'Pass 9 (2026-12-30), base ea6e901 vs Pass 9: examples/soak_test.py --workers 8 --seconds 3 --accounts 2 --kill-every 0 on /dev/shm tmpfs, median-of-3. Workers run explicit optimistic transfers on one hot account pair; Pass 9 merges same-key additive balance deltas as well as disjoint rows. Also shown: --bench-writers 16 2000 delta (median-of-3) and Go direct stress 10 s paired runs.',
+    bars: [
+      { label: 'Pass 9 · transfers / 3 s', value: 101533, display: '101.5k commits', own: true },
+      { label: 'baseline · transfers / 3 s', value: 20936, display: '20.9k commits', own: false },
+    ],
+    metrics: [
+      ['hot-transfer conflicts', '0', '17,122'],
+      ['delta conflicts / attempts', '0 / 32,000', '71,241 / 103,241'],
+      ['delta p99 tx latency', '8.3 ms', '15.7 ms'],
+      ['balance sum / min', '2,000 / ≥0', '2,000 / ≥0'],
+      ['Go stress 10 s median', '5,653 req/s', '5,728 req/s'],
+    ],
+    foot: 'Pass 9 adds Snapshot-only commutative leaf merges for pure rowid-list additions on secondary-index keys and additive integer UPDATE deltas on PK-equality rows, guarded by exact dirty-row bytes, simple CHECK bounds, unindexed target column and no FKs. Serializable, structural splits, removals/overlap/overflow, complex CHECKs and non-additive assignments stay conflict-strict. 166 Blood tests; full method and raw runs in BENCHMARKS.md.',
+  },
+  {
     id: 'go-stress',
     label: 'Go stress',
     title: 'Go direct stress',
