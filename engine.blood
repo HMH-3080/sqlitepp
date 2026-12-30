@@ -3602,7 +3602,7 @@ pub fn Engine.commit(mut e: Engine, move tx: WriteTx) -> CommitOutcome needs { s
         let commit_epoch = e.epoch
         let commit_end = e.wal_end
         if outcome is .Committed {
-            if e.wal_direct { e.lane_cursor += page_bytes }
+            if e.wal_direct { e.lane_logical += page_bytes }
             if e.sync_mode is .Full { let _ = ShmLockSys.sync_register(e.shm_ptr, commit_epoch, prev_end, commit_end) }
         }
         if e.prof_enabled { e.prof_publish_ns += ShmLockSys.now_ns() - t_pub0 }

@@ -809,6 +809,9 @@ test "shared lane quota triggers automatic checkpoint on next write" {
         let path = std.r#test.TempDir.join(tmp, "main.db")?
         let e = Engine.open_shared(path)?
         defer Engine.close(move e)
+        // Deterministic lane-staging quota test on both tmpfs and disk-backed
+        // runners (compressed WAL-direct frames may not reach this quota).
+        Engine.set_wal_direct(mut e, false)
         assert Engine.lane_quota(e) == DEFAULT_LANE_QUOTA
         Engine.set_lane_quota(mut e, 3 * PAGE_SIZE)
         assert Engine.lane_quota(e) == 3 * PAGE_SIZE
@@ -1552,6 +1555,7 @@ test "checkpoint D2/D3 global WAL quota, nonzero lock-stat and disabled quota" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
         let e = Engine.open_shared(path)?
+        Engine.set_wal_direct(mut e, false)
         Engine.set_lane_quota(mut e, 3 * PAGE_SIZE)
         let q: u64 = 1
         while q <= 6 {
