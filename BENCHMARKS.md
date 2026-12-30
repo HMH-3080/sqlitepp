@@ -2523,3 +2523,45 @@ changes belonged safely to the left leaf's new range.
 Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
 soak (32-account kill/respawn + 2-account hot transfers), site build green.
+
+
+### Pass 13 (2026-12-30): route split-out-of-range dirty additions to the right sibling
+
+**Target:** remaining split-aware conflicts where dirty new keys exceed the
+left leaf's new latest parent separator and belong to the newly created right
+sibling. Pass 12 conflicted to avoid placing out-of-range keys in the left leaf.
+
+**Changes:**
+
+- **Right-sibling redirection:** `merge_leaf_parent_redirect` partitions merged
+  entries by the latest parent bounds. Keys below the lower bound conflict; keys
+  at/above the upper separator are merged into the latest immediate right
+  sibling leaf (`parent` next child / rightmost) when they fall inside that
+  sibling's own upper bound, do not duplicate existing sibling keys, and the
+  combined sibling leaf still fits `PAGE_SIZE`. The updated sibling is written
+  into the transaction's dirty map and marked `tx.merge_extra_pages`; parent
+  pages are not rewritten and split layout/allocation are unchanged.
+- **Publish accounting:** `publish_lane_tx` includes all `tx.dirty` pages and
+  recomputes CRCs only when `merge_extra_pages` is set (normal merged commits
+  keep precomputed CRCs); `np` respects `trim_pages` so VACUUM compaction is
+  unaffected (caught by the existing freelist/VACUUM test).
+- **Tests:** updated split-aware test verifies key 11 redirects into the sibling
+  and survives reopen/integrity check; new duplicate-sibling test rejects a
+  redirected duplicate key; suite **172 Blood tests**.
+
+**Results (main `1fc34de` = Pass 12 vs Pass 13, tmpfs `/dev/shm`):**
+
+- **Go direct stress (16×3000×10 s, median-of-3):** throughput 5,643 → **5,834
+  req/s (+3.4%)**, retries 5,841 → **5,276 (−9.7%)**, p95 874 → **709 ms
+  (−19%)**, p99 1,249 → **1,185 ms (−5%)**; balance/stock/order invariants exact
+  and 0 failures in all three paired runs.
+- **`mw_probe.py` (8×300×8, repeat-2):** within host noise (queue 0.04→0.05,
+  indexed 0.18→0.18, auto/autoinc/upd parity); no regressions.
+- **Limits:** sibling full/duplicate keys, keys outside the sibling's own upper
+  bound, keys below the left lower bound, root splits and `la_full` merged-page
+  overflow still conflict.
+
+**Verification:** `blood check`, `blood lint *.blood` (0 findings), **172/172
+Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
+examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
+soak (32-account kill/respawn + 2-account hot transfers), site build green.
