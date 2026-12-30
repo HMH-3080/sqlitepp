@@ -9,6 +9,16 @@ releases.
 
 ## [Unreleased]
 
+- Pass 16 (Blood 0.0.28 + Windows x64 platform support): upgraded the pinned
+  Blood toolchain and lock to 0.0.28; added path-based shared-memory mapping
+  (`sqlpp_shm_map_path`; Win32 `CreateFileMappingW`/`MapViewOfFile` on Windows),
+  Win32 PID-liveness (`OpenProcess`), `BCryptGenRandom`, QueryPerformanceCounter
+  timers, polling lock/sync waits and `Ffi.windows` `bcrypt` link config. C ABI
+  examples now use portable paths; `mw_probe.py` passes the DB path explicitly
+  to spawned Windows workers. New `.github/workflows/windows.yml` runs 174 Blood
+  tests, CLI build, differential SQL smoke, 24 Python driver tests, both C ABI
+  examples and cross-process `mw_probe queue` on Windows x64. Node/Go Windows
+  driver packaging remains pending. See BENCHMARKS.md Pass 16.
 ### Added
 
 - Pass 15 (stability correctness hardening: deferred-free page conflicts): shared
@@ -240,6 +250,15 @@ releases.
 
 ### Changed
 
+- Blood toolchain upgraded **0.0.26 → 0.0.28**: `package.blood` pins `0.0.28`,
+  `package.lock` pins `refs/tags/v0.0.28` (commit `c3b7430d`, `pkg/verify`
+  blake3 `11a28cbf…`), and CI `BLOOD_VERSION`, `CONTRIBUTING.md`, the bug
+  template and the site quickstart follow. The 0.0.27/0.0.28 releases add
+  experimental Windows x86_64 toolchain archives, per-OS FFI link configuration
+  (`Ffi.{linux,windows}`) and pinned prebuilt native archives (`Ffi.archives`)
+  for the Windows/Linux portability plan. No source migration was needed;
+  `blood check`, lint, 174 tests and cdylib build were clean in a temporary
+  worktree.
 - Blood toolchain upgraded **0.0.20 → 0.0.26**: `package.blood` pins `0.0.26`,
   `package.lock` pins `refs/tags/v0.0.26` (commit `5e39bf1d`, `pkg/verify`
   blake3 `d25cf4bb…`), and CI `BLOOD_VERSION`, `CONTRIBUTING.md`, the bug

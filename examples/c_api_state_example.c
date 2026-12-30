@@ -123,7 +123,9 @@ int main(int argc, char **argv) {
     CHECK(sqlpp_lane_bytes(conn) > 0);
     int ck = sqlpp_checkpoint(conn);
     CHECK(ck == SQLPP_OK || ck == 1);
-    const char *bak = "/tmp/sqlpp_state_example.bak";
+    char bak[1024];
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    remove(bak);
     CHECK(sqlpp_backup(conn, (const uint8_t *)bak, strlen(bak)) == SQLPP_OK);
 
     CHECK(sqlpp_close(conn) == SQLPP_OK);

@@ -2684,3 +2684,47 @@ the caller's responsibility under unbounded contention (the Go stress write loop
 still caps at 200 write attempts); no starvation condition was observed in this
 pass.
 
+
+### Pass 16 (2026-12-30): Blood 0.0.28 + Windows x64 platform support
+
+**Target:** Windows x86-64 support alongside Linux, using the experimental
+Blood 0.0.28 Windows toolchain archive.
+
+**Changes:**
+
+- **Toolchain:** `package.blood`/`package.lock` pin Blood **0.0.28**
+  (`verify` tag `v0.0.28`, commit `c3b7430d`); CI `BLOOD_VERSION`, docs and site
+  updated. Linux verification on 0.0.28: check, lint 0, 174/174 Blood tests,
+  cdylib build.
+- **Portable shm mapping:** `sqlpp_shm_map_path` maps the shm sidecar by path
+  on both platforms (POSIX `open`+`mmap`; Windows UTF-8→UTF-16 `CreateFileW` +
+  `CreateFileMappingW` + `MapViewOfFile`, `UnmapViewOfFile`); engine and shared
+  tests use `shm_map_path` because Blood's Windows raw `i32` descriptor is a
+  WinFd table index, not a Win32 HANDLE.
+- **Win32 shim:** `OpenProcess`/`GetExitCodeProcess` PID liveness,
+  `BCryptGenRandom`, `GetSystemTimePreciseAsFileTime`/`QueryPerformanceCounter`
+  clocks, `Sleep`-based polling lock/sync waits with dead-owner reclaim (no
+  futex), `YieldProcessor`; `Ffi.windows` links `bcrypt`; `Ffi.linux` keeps
+  `-pthread`.
+- **Portability fixes:** C ABI examples accept portable DB/backup paths;
+  `mw_probe.py` passes the DB path explicitly to spawned Windows workers (the
+  global `PATH` is not inherited across Windows spawn).
+
+**Windows CI results (`.github/workflows/windows.yml`, windows-latest, Clang
+20.1.8 from Blood 0.0.28 archive):**
+
+- `blood check` pass; **174/174 Blood tests** pass (with the default 30 s test
+  timeout raised to 120 s for Windows disk-heavy tests).
+- CLI `sqlpp.exe` and C ABI shared library `libsqlpp.dll` + `libsqlpp.lib` build.
+- Python driver: **24 tests** pass against `libsqlpp.dll`.
+- Differential SQL smoke seed 42 passes against `sqlpp.exe`.
+- Cross-process `mw_probe.py queue`: 4 workers × 40 txns × 4 pass.
+- C ABI examples compile with `clang` and run against the import library.
+
+**Pending for the Windows driver story:** Node addon packaging (needs Node
+headers/import library on Windows) and Go cgo linker setup (provide
+`sqlpp.lib`/MinGW or clang link-driver configuration). Linux verification for
+this pass remains the full local matrix: check, lint 0, 174/174 tests,
+differential 85 statements × 4 seeds, header identical, C examples, 24 Python
++ 10 Node + 11 Go drivers, `perf_gate` PASS, tmpfs soak, site build green.
+

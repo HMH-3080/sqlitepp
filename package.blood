@@ -10,8 +10,13 @@ Package {
         common: Link {
             c_sources: ["shm_lock.c"]
             c_flags: ["-std=c11"]
+        }
+        linux: Link {
             ld_flags: ["-pthread"]
         }
+        windows: Link {
+            libs: ["bcrypt"]
+        }
     }
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
 }

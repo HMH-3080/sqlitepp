@@ -116,9 +116,9 @@ def statements(workload: str, wid: int, i: int, per_tx: int, rnd: random.Random)
 
 
 def worker(args) -> tuple[int, int, int, str, float]:
-    workload, wid, txns, per_tx = args
+    path, workload, wid, txns, per_tx = args
     rnd = random.Random(1000 + wid)
-    c = sqlpp.connect(PATH)
+    c = sqlpp.connect(path)
     conflicts = fails = done = 0
     t0 = time.perf_counter()
     for i in range(txns):
@@ -150,7 +150,7 @@ def run(workload: str, workers: int, txns: int, per_tx: int, directory: str) -> 
     setup(PATH, workers, txns, per_tx)
     t0 = time.perf_counter()
     with CTX.Pool(workers) as pool:
-        res = pool.map(worker, [(workload, w, txns, per_tx) for w in range(workers)])
+        res = pool.map(worker, [(PATH, workload, w, txns, per_tx) for w in range(workers)])
     wall = time.perf_counter() - t0
     total = sum(r[0] for r in res)
     conflicts = sum(r[1] for r in res)
