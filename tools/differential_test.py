@@ -181,8 +181,41 @@ def main():
             "UPDATE items SET b = b + 1 WHERE id = 2 RETURNING id, b",
             "ALTER TABLE ad DROP COLUMN b",
             "SELECT * FROM ad ORDER BY id",
+            # Extended conformance coverage (Pass 19): functions, joins,
+            # CTE/compound/aggregate variants, rowid/ORDER BY ordinals and DDL.
+            "SELECT id, COALESCE(val, -1), NULLIF(grp, 2) FROM t WHERE id <= 12 ORDER BY id",
+            "SELECT id, length(name), upper(name), substr(name, 1, 3), trim(name) FROM t WHERE id <= 8 ORDER BY id",
+            "SELECT id, abs(val - 50), round(val / 3.0, 2) FROM t WHERE id <= 8 ORDER BY id",
+            "SELECT id, CAST(val AS TEXT) FROM t WHERE id <= 6 ORDER BY id",
+            "SELECT a.id, b.id FROM t AS a CROSS JOIN t AS b WHERE a.id <= 3 AND b.id <= 3 ORDER BY a.id, b.id",
+            "SELECT a.id, b.id FROM t AS a RIGHT JOIN t AS b ON a.id = b.id WHERE b.id <= 5 ORDER BY b.id",
+            "SELECT a.id, b.id FROM t AS a FULL JOIN t AS b ON a.id = b.id WHERE a.id IS NULL OR b.id IS NULL ORDER BY a.id, b.id",
+            "SELECT id, name FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id) ORDER BY id",
+            "SELECT id FROM t WHERE val IN (SELECT n FROM u) ORDER BY id",
+            "WITH c1 AS (SELECT grp, COUNT(*) AS n FROM t GROUP BY grp), c2 AS (SELECT grp, SUM(val) AS s FROM t GROUP BY grp) SELECT c1.grp, c1.n, c2.s FROM c1 JOIN c2 ON c1.grp = c2.grp ORDER BY c1.grp",
+            "WITH c(x, y) AS (SELECT id, name FROM t WHERE id <= 4) SELECT x, y FROM c ORDER BY x",
+            "SELECT grp, COUNT(DISTINCT val), SUM(DISTINCT grp) FROM t GROUP BY grp ORDER BY grp",
+            "SELECT id, val FROM t ORDER BY 2 DESC, 1 LIMIT 10",
+            "SELECT grp, COUNT(*) AS n FROM t GROUP BY grp ORDER BY 2 DESC, 1",
+            "SELECT grp, SUM(val) AS s FROM t GROUP BY grp HAVING COUNT(*) >= 2 ORDER BY 2 ASC, 1 DESC",
+            "SELECT id FROM t WHERE id <= 5 UNION ALL SELECT id FROM t WHERE id BETWEEN 4 AND 8 ORDER BY id",
+            "SELECT id, val FROM t WHERE val IS NOT NULL ORDER BY CASE WHEN val >= 50 THEN 0 ELSE 1 END, val DESC, id LIMIT 12",
+            "SELECT a.id, b.id FROM t AS a INNER JOIN t AS b USING (grp) WHERE a.id <= 4 AND b.id <= 6 ORDER BY a.id, b.id",
+            "SELECT id, a, b FROM items WHERE NOT (a = 1 AND b < 50) ORDER BY id LIMIT 10",
+            "CREATE TABLE dml_fuzz (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)",
+            "INSERT INTO dml_fuzz VALUES (1, 7, 'beta'), (2, 8, 'gamma'), (3, 9, NULL)",
+            "UPDATE dml_fuzz SET b = COALESCE(b, 'null') || '-x' WHERE id = 3",
+            "DELETE FROM dml_fuzz WHERE id = 2 RETURNING id, a, b",
+            "CREATE TABLE ddl_fuzz (id INTEGER PRIMARY KEY, x INTEGER CHECK (x >= 0), y TEXT DEFAULT 'd')",
+            "INSERT INTO ddl_fuzz (id, x) VALUES (1, 5), (2, 10)",
+            "CREATE INDEX ix_ddl_fuzz_x ON ddl_fuzz(x)",
+            "SELECT id, x, y FROM ddl_fuzz WHERE x >= 5 ORDER BY x DESC",
+            "ALTER TABLE ddl_fuzz ADD COLUMN z INTEGER",
+            "SELECT id, x, y, z FROM ddl_fuzz ORDER BY id",
+            "DROP INDEX ix_ddl_fuzz_x",
+            "DROP TABLE ddl_fuzz",
         ]
-        for _ in range(30):
+        for _ in range(40):
             queries.append(f"SELECT id, grp, name, val FROM t WHERE {build_expr(rng, 2)} ORDER BY id")
 
         # Random UPDATE/DELETE sequence; compare final table.
@@ -195,14 +228,24 @@ def main():
         queries.append("SELECT id, grp, name, val FROM t ORDER BY id")
 
         passed = 0
+        mismatches = 0
         for q in queries:
-            sp_rows = sqlpp_query(args.sqlpp, sp_db, q)
             sq_rows = sqlite_query(conn, q)
+            try:
+                sp_rows = sqlpp_query(args.sqlpp, sp_db, q)
+            except RuntimeError as exc:
+                print(f"MISMATCH for {q}\n  sqlpp error={exc}\n  sqlite={sq_rows}")
+                mismatches += 1
+                continue
             if sp_rows != sq_rows:
                 print(f"MISMATCH for {q}\n  sqlpp ={sp_rows}\n  sqlite={sq_rows}")
-                return 1
+                mismatches += 1
+                continue
             passed += 1
         conn.close()
+        if mismatches:
+            print(f"differential FAIL: seed={args.seed}, {mismatches} mismatches, {passed} matched")
+            return 1
         print(f"differential ok: seed={args.seed}, {passed} statements matched")
         return 0
     finally:

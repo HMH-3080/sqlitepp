@@ -65,7 +65,7 @@ jobs:
 
       - name: Differential SQL tests against SQLite3
         run: |
-          for seed in 1 7 42 99; do
+          for seed in 1 7 42 99 2 3 5 8; do
             python3 tools/differential_test.py --sqlpp /tmp/sqlpp --seed "$seed"
           done
 

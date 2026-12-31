@@ -114,7 +114,7 @@ blood test
 
 # CLI + differential SQL conformance against SQLite3
 blood build sqlpp.main -o /tmp/sqlpp
-for seed in 1 7 42 99; do
+for seed in 1 7 42 99 2 3 5 8; do
   python3 tools/differential_test.py --sqlpp /tmp/sqlpp --seed "$seed"
 done
 

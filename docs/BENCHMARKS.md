@@ -2761,3 +2761,34 @@ Hosted-runner single samples are noisy; the structural win is replacing fixed
 completion. Linux behavior is unchanged (174 unit tests + all benchmarks/gates
 pass); no on-disk format change.
 
+
+### Pass 19 (2026-12-31): stability and SQL conformance hardening
+
+**Target:** broaden SQLite differential coverage, close discovered ordering
+mismatches, document the supported SQL surface and verify stability across the
+crash/fault/soak suites before 0.1.0.
+
+**Changes:**
+
+- **ORDER BY ordinals:** `ORDER BY 1`/`2` integer literals now sort by the
+  projected output column (with range validation 1..N) in non-aggregate and
+  grouped/aggregate SELECTs, matching SQLite and the existing compound-query
+  path. Added a Blood regression test.
+- **Differential expansion:** `tools/differential_test.py` grows from 85 to
+  **126 statements/seed** (extra joins, CTE, compound, functions, rowid/DDL/DML
+  and randomized expressions); mismatch collection now reports all failures and
+  handles SQL errors cleanly. CI runs **8 seeds** (1/7/42/99/2/3/5/8), Windows
+  CI runs seed 42.
+- **Documentation:** new `docs/SQL_CONFORMANCE.md` feature matrix, intentional
+  semantic differences and explicit unsupported/limited syntax (recursive CTE,
+  `GLOB`, `LIKE ... ESCAPE`, `GROUP BY` ordinal, window functions, triggers,
+  FK `ON UPDATE`/deferred constraints, `ALTER ADD COLUMN DEFAULT`, etc.).
+- **Tests:** new `Pass 19 ORDER BY column ordinals resolve projected columns`
+  Blood test; suite **175 Blood tests**.
+
+**Verification:** `blood check`, `blood lint` (0 findings), **175/175 Blood
+tests**, differential **126 statements × 8 seeds**, C ABI header identical +
+examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
+soak (32-account kill/respawn + 2-account hot transfers), crash/fault/model
+suites included in Blood, site build green.
+

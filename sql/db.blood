@@ -8520,7 +8520,20 @@ priv fn cmp_sort_keys(a: Vec<Value>, b: Vec<Value>, desc: Vec<bool>) -> std.Orde
     .Equal
 }
 
-priv fn validate_nonagg_order(scope: ColumnScope, projections: Vec<ProjItem>, out_names: Vec<str>, key: OrderKey) -> () fails { Error } {
+priv fn order_expr_ordinal(expr: ScalarExpr, ncols: u64, params: Vec<Value>) -> Option<u64> fails { Error } {
+    match scalar_const_literal(expr, params)? {
+        .Some(v) => match v {
+            .Int(n) => {
+                if n < 1 || n > ncols.to_i64() { fail Error.Sql { msg: "ORDER BY column ordinal out of range" } }
+                .Some((n - 1).to_u64())
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn validate_nonagg_order(scope: ColumnScope, projections: Vec<ProjItem>, out_names: Vec<str>, key: OrderKey, params: Vec<Value>) -> () fails { Error } {
     match key {
         .Column { name } => {
             match scope_col_opt(scope, name) {
@@ -8545,6 +8558,7 @@ priv fn validate_nonagg_order(scope: ColumnScope, projections: Vec<ProjItem>, ou
         },
         .Aggregate { call: _ } => fail Error.Sql { msg: "aggregate in ORDER BY requires GROUP BY or aggregate query" },
         .Expr { expr } => {
+            if order_expr_ordinal(expr, out_names.len(), params)? is .Some(_) { return }
             validate_scalar_scope(scope, expr)?
             if scalar_has_agg(expr) { fail Error.Sql { msg: "aggregate in ORDER BY requires GROUP BY or aggregate query" } }
         },
@@ -8576,7 +8590,17 @@ priv fn nonagg_order_key_value(scope: ColumnScope, projections: Vec<ProjItem>, o
                 },
             }
         },
-        .Expr { expr } => eval_scalar_plain(scope, expr, row, key_subs, params)?,
+        .Expr { expr } => {
+            match order_expr_ordinal(expr, out_names.len(), params)? {
+                .Some(k) => match projections[k] {
+                    .Col { idx } => row[idx].clone(),
+                    .Merge { left, right } => coalesced_value(row, left, right),
+                    .Expr { expr: pexpr } => eval_scalar_plain(scope, pexpr, row, proj_subs[k], params)?,
+                    .Agg { call: _, ci: _ } => fail Error.Sql { msg: "aggregate in ORDER BY requires GROUP BY or aggregate query" },
+                },
+                .None => eval_scalar_plain(scope, expr, row, key_subs, params)?,
+            }
+        },
         .Aggregate { call: _ } => fail Error.Sql { msg: "aggregate in ORDER BY requires GROUP BY or aggregate query" },
     }
 }
@@ -8602,6 +8626,7 @@ priv fn validate_agg_order(scope: ColumnScope, out_names: Vec<str>, group_by: Ve
         },
         .Aggregate { call } => validate_agg_call_scope(scope, call)?,
         .Expr { expr } => {
+            if order_expr_ordinal(expr, out_names.len(), params)? is .Some(_) { return }
             validate_scalar_scope(scope, expr)?
             validate_grouped_scalar(scope, expr, expr.root, group_by, group_idx, params)?
         },
@@ -8656,9 +8681,14 @@ priv fn agg_order_key_value(scope: ColumnScope, matched: Vec<Vec<Value>>, grp: V
             eval_aggregate_call(scope, matched, grp, call, ci, params)?
         },
         .Expr { expr } => {
-            if grp.len() == 0 && scalar_has_column(expr) { return Value.Null }
-            let rep: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
-            eval_scalar_ctx(scope, expr, rep, matched, grp, true, expr_subs, expr.root, params)?
+            match order_expr_ordinal(expr, out_names.len(), params)? {
+                .Some(k) => out_row[k].clone(),
+                .None => {
+                    if grp.len() == 0 && scalar_has_column(expr) { return Value.Null }
+                    let rep: Vec<Value> = if grp.len() > 0 { matched[grp[0]].clone() } else { null_row(scope.cols.len()) }
+                    eval_scalar_ctx(scope, expr, rep, matched, grp, true, expr_subs, expr.root, params)?
+                },
+            }
         },
     }
 }
@@ -10708,7 +10738,7 @@ priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins:
     if !aggregate_query {
         let ot: u64 = 0
         while ot < order_by.len() {
-            validate_nonagg_order(scope, projections, out_names, order_by[ot].key)?
+            validate_nonagg_order(scope, projections, out_names, order_by[ot].key, params)?
             ot += 1
         }
         let desc_flags: Vec<bool> = []

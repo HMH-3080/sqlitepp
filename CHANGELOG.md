@@ -11,6 +11,15 @@ releases.
 
 ### Added
 
+- Pass 19 (stability/conformance hardening): fixed `ORDER BY` integer column
+  ordinals for non-aggregate and grouped aggregate SELECTs (including range
+  validation); expanded `tools/differential_test.py` to **126 statements** and
+  made mismatch reporting continue across failures; CI runs 8 seeds
+  (1/7/42/99/2/3/5/8); added deterministic ORDER BY ordinal regression test
+  (**175 Blood tests**) and `docs/SQL_CONFORMANCE.md` feature matrix/limits.
+  See BENCHMARKS.md Pass 19.
+- Pass 17 (Windows event-driven shm lock/sync waits):### Added
+
 - Pass 17 (Windows event-driven shm lock/sync waits): Windows shared engines now
   create canonical-path-hashed named auto-reset events (`Local\SqlppL_*` /
   `Local\SqlppS_*`) and use `WaitForSingleObject`/`SetEvent` for commit-lock

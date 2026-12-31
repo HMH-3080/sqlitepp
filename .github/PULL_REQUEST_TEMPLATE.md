@@ -24,7 +24,7 @@ Closes #
 - [ ] `blood check`
 - [ ] `blood lint`
 - [ ] `blood test`
-- [ ] Differential SQL tests (`tools/differential_test.py`, seeds 1/7/42/99)
+- [ ] Differential SQL tests (`tools/differential_test.py`, seeds 1/7/42/99/2/3/5/8)
 - [ ] C ABI build + generated header diff + C examples
 - [ ] Python driver tests
 - [ ] Node addon build + tests
