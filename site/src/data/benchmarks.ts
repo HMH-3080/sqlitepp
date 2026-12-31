@@ -27,6 +27,7 @@ export interface BenchPanel {
 
 export interface Highlight {
   value: string;
+  unit: string;
   label: string;
   note: string;
   bench: string;
@@ -35,28 +36,32 @@ export interface Highlight {
 
 export const highlights: Highlight[] = [
   {
-    value: '5.86×',
+    value: '5.86',
+    unit: '×',
     label: 'Go stress vs SQLite3',
     note: '60 s NVMe · higher throughput and 11.6× lower p95 latency',
     bench: 'go-stress',
     kind: 'vs-sqlite',
   },
   {
-    value: '4.5–8.1×',
-    label: 'Python + FastAPI workloads',
-    note: '4.52× Python mixed OLTP · 8.07× FastAPI + k6 vs SQLite3',
-    bench: 'python-workload',
+    value: '8.07',
+    unit: '×',
+    label: 'FastAPI + k6',
+    note: 'Also 4.52× Python mixed OLTP · both vs SQLite3 · 60 s NVMe',
+    bench: 'fastapi-stress',
     kind: 'vs-sqlite',
   },
   {
-    value: '147.6k',
+    value: '147.6',
+    unit: 'k',
     label: 'tx/s at 16 writers',
     note: '166% of one Sqlite++ writer · tmpfs scaling, not a SQLite comparison',
     bench: 'parallel-scaling',
     kind: 'engineering',
   },
   {
-    value: '1.15×',
+    value: '1.15',
+    unit: '×',
     label: 'Read-heavy mixed tmpfs',
     note: 'Honest weak spot: +15% throughput, better tail latency, slower read p50',
     bench: 'mixed-tmpfs',

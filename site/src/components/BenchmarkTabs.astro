@@ -139,8 +139,16 @@ const engineering = panels.filter((panel) => panel.group === 'engineering');
       });
     });
     document.querySelectorAll('[data-open-bench]').forEach((link) => {
-      link.addEventListener('click', () => {
-        select(link.getAttribute('data-open-bench'));
+      link.addEventListener('click', (event) => {
+        const id = link.getAttribute('data-open-bench');
+        if (!id) return;
+        event.preventDefault();
+        select(id);
+        const target = root.querySelector(`[data-bench-panel="${id}"]`);
+        if (target) {
+          const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          target.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+        }
       });
     });
     select(tabs[0].getAttribute('data-bench-tab'));

@@ -109,9 +109,22 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
 
           <div class="metric-grid" aria-label="Headline benchmark results">
             {highlights.map((card) => (
-              <a class={`metric-card is-${card.kind}`} href="#benchmarks" data-open-bench={card.bench}>
-                <span class="metric-kind">{card.kind === 'vs-sqlite' ? 'vs SQLite3' : card.kind === 'honest' ? 'honest weak spot' : 'same-engine scaling'}</span>
-                <strong class="metric-value">{card.value}</strong>
+              <a
+                class:list={['metric-card', `is-${card.kind}`]}
+                href={`#panel-${card.bench}`}
+                data-open-bench={card.bench}
+                aria-label={`${card.label}: ${card.value}${card.unit}. Open benchmark panel.`}
+              >
+                <span class="metric-top">
+                  <span class="metric-kind">
+                    {card.kind === 'vs-sqlite' ? 'vs SQLite3' : card.kind === 'honest' ? 'honest weak spot' : 'same-engine scaling'}
+                  </span>
+                  <span class="metric-go" aria-hidden="true">↗</span>
+                </span>
+                <strong class="metric-value">
+                  <span class="metric-number">{card.value}</span>
+                  <span class="metric-unit">{card.unit}</span>
+                </strong>
                 <span class="metric-label">{card.label}</span>
                 <span class="metric-note">{card.note}</span>
               </a>
