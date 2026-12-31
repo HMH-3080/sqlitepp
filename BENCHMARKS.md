@@ -2728,3 +2728,36 @@ this pass remains the full local matrix: check, lint 0, 174/174 tests,
 differential 85 statements × 4 seeds, header identical, C examples, 24 Python
 + 10 Node + 11 Go drivers, `perf_gate` PASS, tmpfs soak, site build green.
 
+
+### Pass 17 (2026-12-31): event-driven Windows shm lock/sync waits
+
+**Target:** Windows commit lock handoff and group-commit waits previously fell
+back to `Sleep(10)` / `Sleep(1)` polling after the atomic fast path; contended
+writers could wait up to a full timeout before noticing an unlock.
+
+**Changes:**
+
+- **Named auto-reset events per shm mapping:** `sqlpp_shm_map_path` hashes the
+  canonical Windows final path (`GetFinalPathNameByHandleW`) into two local
+  session events (`Local\SqlppL_<hash>` for the main commit lock and
+  `Local\SqlppS_<hash>` for group-sync sequence wakeups), registered in a
+  fixed 512-entry SRW-locked table keyed by the mapping address; unmap closes
+  and unregisters them. Event creation failure or table pressure falls back to
+  timed `Sleep` polling transparently.
+- **Wait/wake integration:** `sqlpp_shm_lock` waits on the lock event with a
+  10 ms timeout (preserving periodic dead-owner reclaim); `sqlpp_shm_unlock`
+  calls `SetEvent` after clearing `locked`/`owner`; `sqlpp_shm_sync_register`,
+  `sync_done`, `sync_fail` and `sync_complete_all` wake the sync event;
+  `sqlpp_shm_sync_wait` waits on the sync event while polling the sequence.
+  Linux keeps futex wake/wait semantics unchanged.
+- **Windows CI verification:** same Windows workflow (Blood 174 tests, CLI/DLL,
+  Python 24, differential seed 42, C examples, cross-process `mw_probe queue`).
+
+**Windows result (CI `windows-latest`, single `mw_probe queue` run, 4 workers ×
+40 txns × 4):** **305 → 633 tx/s (2.08×)** versus the Pass 16 run on the same
+workflow step (`queue conflicts/tx 0.01 → 0.07`, 0 errors, row counts exact).
+Hosted-runner single samples are noisy; the structural win is replacing fixed
+10 ms polling misses with immediate event wakeups on lock release and sync
+completion. Linux behavior is unchanged (174 unit tests + all benchmarks/gates
+pass); no on-disk format change.
+

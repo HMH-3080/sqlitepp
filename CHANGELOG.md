@@ -9,18 +9,25 @@ releases.
 
 ## [Unreleased]
 
+### Added
+
+- Pass 17 (Windows event-driven shm lock/sync waits): Windows shared engines now
+  create canonical-path-hashed named auto-reset events (`Local\SqlppL_*` /
+  `Local\SqlppS_*`) and use `WaitForSingleObject`/`SetEvent` for commit-lock
+  handoff and group-sync wakeups, falling back to timed polling only when event
+  registration is unavailable. Cross-process queue probe on Windows CI:
+  **305 → 633 tx/s (2.08×)** single sample; Linux futex paths unchanged.
+  See BENCHMARKS.md Pass 17.
 - Pass 16 (Blood 0.0.28 + Windows x64 platform support): upgraded the pinned
   Blood toolchain and lock to 0.0.28; added path-based shared-memory mapping
   (`sqlpp_shm_map_path`; Win32 `CreateFileMappingW`/`MapViewOfFile` on Windows),
   Win32 PID-liveness (`OpenProcess`), `BCryptGenRandom`, QueryPerformanceCounter
-  timers, polling lock/sync waits and `Ffi.windows` `bcrypt` link config. C ABI
+  timers, initial Sleep-based lock/sync waits (superseded by Pass 17 events) and `Ffi.windows` `bcrypt` link config. C ABI
   examples now use portable paths; `mw_probe.py` passes the DB path explicitly
   to spawned Windows workers. New `.github/workflows/windows.yml` runs 174 Blood
   tests, CLI build, differential SQL smoke, 24 Python driver tests, both C ABI
   examples and cross-process `mw_probe queue` on Windows x64. Node/Go Windows
   driver packaging remains pending. See BENCHMARKS.md Pass 16.
-### Added
-
 - Pass 15 (stability correctness hardening: deferred-free page conflicts): shared
   commits now abort with conflict when any `tx.free_pending` page changed after
   the snapshot, preventing deferred FREE stamps + stale sibling merges from
