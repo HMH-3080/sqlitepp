@@ -9,6 +9,15 @@ releases.
 
 ## [Unreleased]
 
+### Added
+
+- Pass 23 (site release page): added `/releases/` using the same ink/red
+  editorial language as the landing page — giant `v0.1.0` lockup, Linux/Windows
+  core archive and Python wheel download cards, `SHA256SUMS` verification,
+  tabbed Linux/Windows/Python/C-ABI install snippets with copy support, release
+  highlights, verification ledger, and honest scope notes. Linked from the
+  landing page navigation/footer and documented in `site/README.md`.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

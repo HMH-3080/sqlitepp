@@ -1,0 +1,142 @@
+---
+const snippets = [
+  {
+    id: 'linux',
+    label: 'linux cli',
+    title: 'download, verify, run',
+    code: `# 1. fetch the archive + checksums
+curl -fsSLO https://github.com/HMH-3080/sqlitepp/releases/download/v0.1.0/SHA256SUMS
+curl -fsSLO https://github.com/HMH-3080/sqlitepp/releases/download/v0.1.0/sqlpp-0.1.0-linux-x86_64.tar.gz
+sha256sum -c --ignore-missing SHA256SUMS
+
+# 2. extract and run your first query
+tar -xzf sqlpp-0.1.0-linux-x86_64.tar.gz
+./sqlpp-0.1.0-linux-x86_64/bin/sqlpp app.db \\
+  "CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('hello'); SELECT * FROM t;"`,
+  },
+  {
+    id: 'windows',
+    label: 'windows cli',
+    title: 'PowerShell: download, verify, run',
+    code: `$base = 'https://github.com/HMH-3080/sqlitepp/releases/download/v0.1.0'
+Invoke-WebRequest "$base/sqlpp-0.1.0-windows-x86_64.zip" -OutFile sqlpp.zip
+Invoke-WebRequest "$base/SHA256SUMS" -OutFile SHA256SUMS
+
+# compare Get-FileHash sqlpp.zip -Algorithm SHA256 with the matching line
+Expand-Archive sqlpp.zip -DestinationPath .
+.\\sqlpp-0.1.0-windows-x86_64\\bin\\sqlpp.exe app.db \`
+  "CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('hello'); SELECT * FROM t;"`,
+  },
+  {
+    id: 'python',
+    label: 'python wheel',
+    title: 'DB-API 2.0 with the native library bundled',
+    code: `# wheel name is platform-specific: linux_x86_64 or win_amd64
+python -m venv .venv
+. .venv/bin/activate        # PowerShell: .venv\\Scripts\\Activate.ps1
+python -m pip install sqlpp-0.1.0-py3-none-linux_x86_64.whl
+
+python -c "import sqlpp; c = sqlpp.connect('app.db', shared=True); c.execute('CREATE TABLE t (v TEXT)'); c.execute(\\"INSERT INTO t VALUES ('hello')\\"); print(c.execute('SELECT v FROM t').fetchall()); c.close()"`,
+  },
+  {
+    id: 'c',
+    label: 'c abi',
+    title: 'C ABI example against the packaged archive',
+    code: `# Linux
+cd sqlpp-0.1.0-linux-x86_64
+cc -std=c11 -Iinclude examples/c/c_api_example.c \\
+  -Llib -lsqlpp -Wl,-rpath,"$PWD/lib" -o c_api_example
+./c_api_example
+
+# Windows (keep libsqlpp.dll in bin/ next to your exe or on PATH)
+clang -std=c11 -Iinclude examples/c/c_api_example.c lib\\libsqlpp.lib -o c_api_example.exe
+.\\c_api_example.exe`,
+  },
+];
+---
+<div class="code-shell" data-release-code-root>
+  <div class="code-bar">
+    <div class="code-tabs" role="tablist" aria-label="Installation examples">
+      {snippets.map((snippet, index) => (
+        <button
+          type="button"
+          class="code-tab"
+          role="tab"
+          id={`rel-code-tab-${snippet.id}`}
+          data-rel-code-tab={snippet.id}
+          aria-controls={`rel-code-panel-${snippet.id}`}
+          aria-selected={index === 0 ? 'true' : 'false'}
+          tabindex={index === 0 ? 0 : -1}
+        >
+          {snippet.label}
+        </button>
+      ))}
+    </div>
+    <button type="button" class="copy-btn" data-rel-copy-code>copy</button>
+  </div>
+
+  {snippets.map((snippet, index) => (
+    <section
+      class="code-panel-wrap"
+      id={`rel-code-panel-${snippet.id}`}
+      data-rel-code-panel={snippet.id}
+      role="tabpanel"
+      aria-labelledby={`rel-code-tab-${snippet.id}`}
+      hidden={index !== 0}
+    >
+      <div class="code-title">{snippet.title}</div>
+      <pre class="code-panel"><code>{snippet.code}</code></pre>
+    </section>
+  ))}
+  <p class="copy-status" data-rel-copy-status aria-live="polite"></p>
+</div>
+
+<script>
+  const root = document.querySelector('[data-release-code-root]');
+  if (root) {
+    const tabs = Array.from(root.querySelectorAll('[data-rel-code-tab]'));
+    const panels = Array.from(root.querySelectorAll('[data-rel-code-panel]'));
+    const status = root.querySelector('[data-rel-copy-status]');
+    const copyButton = root.querySelector('[data-rel-copy-code]');
+    let activeId = tabs[0].getAttribute('data-rel-code-tab');
+    const select = (id, focus = false) => {
+      activeId = id;
+      for (const tab of tabs) {
+        const active = tab.getAttribute('data-rel-code-tab') === id;
+        tab.setAttribute('aria-selected', active ? 'true' : 'false');
+        tab.tabIndex = active ? 0 : -1;
+        if (active && focus) tab.focus();
+      }
+      for (const panel of panels) {
+        panel.hidden = panel.getAttribute('data-rel-code-panel') !== id;
+      }
+      if (status) status.textContent = '';
+    };
+    tabs.forEach((tab, index) => {
+      tab.addEventListener('click', () => select(tab.getAttribute('data-rel-code-tab')));
+      tab.addEventListener('keydown', (event) => {
+        let next = index;
+        if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = tabs.length - 1;
+        else return;
+        event.preventDefault();
+        select(tabs[next].getAttribute('data-rel-code-tab'), true);
+      });
+    });
+    if (copyButton) {
+      copyButton.addEventListener('click', async () => {
+        const panel = root.querySelector(`[data-rel-code-panel="${activeId}"] code`);
+        if (!panel) return;
+        try {
+          await navigator.clipboard.writeText(panel.textContent || '');
+          if (status) status.textContent = 'copied to clipboard';
+        } catch (_) {
+          if (status) status.textContent = 'copy unavailable, select the code manually';
+        }
+      });
+    }
+    select(activeId);
+  }
+</script>
