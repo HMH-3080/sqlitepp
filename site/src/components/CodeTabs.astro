@@ -2,7 +2,7 @@
 const snippets = [
   {
     id: 'shell',
-    label: 'shell',
+    label: 'linux shell',
     title: 'Clone, check, build, run',
     code: `git clone https://github.com/HMH-3080/sqlitepp.git
 cd sqlitepp
@@ -10,11 +10,26 @@ blood check
 blood lint
 blood test
 blood build sqlpp.main -o sqlpp
+blood build sqlpp --emit cdylib -o /tmp/libsqlpp.so
 ./sqlpp app.db "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES (1, 'Ada'); SELECT * FROM users;"`,
   },
   {
+    id: 'windows',
+    label: 'windows',
+    title: 'Windows x64 quickstart (PowerShell)',
+    code: `# install the pinned Blood 0.0.28 Windows x64 archive, then:
+blood check
+blood test
+blood build sqlpp.main -o "$env:TEMP\\sqlpp.exe"
+blood build sqlpp --emit cdylib -o "$env:TEMP\\libsqlpp.dll"
+& "$env:TEMP\\sqlpp.exe" app.db "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES (1, 'Ada'); SELECT * FROM users;"
+
+# drivers: Python uses $env:SQLPP_LIBRARY; Node uses ./node/build.ps1;
+# Go cgo uses MinGW gcc with -l:libsqlpp.lib (see driver READMEs).`,
+  },
+  {
     id: 'python',
-    label: 'Python',
+    label: 'python',
     title: 'Python DB-API driver',
     code: `import sqlpp
 
@@ -26,8 +41,19 @@ with sqlpp.connect("app.db", shared=True) as conn:
     print(conn.execute("SELECT id, body FROM notes").fetchall())`,
   },
   {
+    id: 'node',
+    label: 'node',
+    title: 'Node N-API driver',
+    code: `const sqlpp = require('./node/sqlpp.js');
+const db = sqlpp.connect('app.db', { shared: true });
+db.exec('CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)');
+db.run('INSERT INTO notes VALUES (?, ?)', [1, 'hello']);
+console.log(db.all('SELECT id, body FROM notes ORDER BY id'));
+db.close();`,
+  },
+  {
     id: 'go',
-    label: 'Go',
+    label: 'go',
     title: 'Go cgo driver',
     code: `package main
 
@@ -42,11 +68,24 @@ func main() {
         panic(err)
     }
     defer c.Close()
+    if _, err := c.Exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT)"); err != nil {
+        panic(err)
+    }
+    if _, err := c.Run("INSERT INTO users VALUES (?, ?)", 1, "Ada"); err != nil {
+        panic(err)
+    }
     rows, err := c.Query("SELECT id, name FROM users ORDER BY id")
     if err != nil {
         panic(err)
     }
-    fmt.Println(rows.Data)
+    for rows.Next() {
+        var id int64
+        var name string
+        if err := rows.Scan(&id, &name); err != nil {
+            panic(err)
+        }
+        fmt.Println(id, name)
+    }
 }`,
   },
 ];
@@ -63,23 +102,27 @@ func main() {
           data-code-tab={snippet.id}
           aria-controls={`code-panel-${snippet.id}`}
           aria-selected={index === 0 ? 'true' : 'false'}
+          tabindex={index === 0 ? 0 : -1}
         >
           {snippet.label}
         </button>
       ))}
     </div>
-    <button type="button" class="copy-btn" data-copy-code>copy example</button>
+    <button type="button" class="copy-btn" data-copy-code>copy</button>
   </div>
 
-  {snippets.map((snippet) => (
-    <pre
-      class="code-panel"
+  {snippets.map((snippet, index) => (
+    <section
+      class="code-panel-wrap"
       id={`code-panel-${snippet.id}`}
       data-code-panel={snippet.id}
       role="tabpanel"
       aria-labelledby={`code-tab-${snippet.id}`}
-      tabindex="0"
-    ><code>{snippet.code}</code></pre>
+      hidden={index !== 0}
+    >
+      <div class="code-title">{snippet.title}</div>
+      <pre class="code-panel"><code>{snippet.code}</code></pre>
+    </section>
   ))}
   <p class="copy-status" data-copy-status aria-live="polite"></p>
 </div>
