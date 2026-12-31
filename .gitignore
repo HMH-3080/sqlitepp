@@ -6,6 +6,7 @@ __pycache__/
 
 ROADMAP.md
 node/build/
+node/libsqlpp.lib
 node_modules/
 site/node_modules/
 site/dist/

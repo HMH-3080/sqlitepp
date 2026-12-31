@@ -10,6 +10,22 @@ cd go/sqlpp
 CGO_LDFLAGS="-L/tmp -Wl,-rpath,/tmp" go test ./...
 ```
 
+**Windows x64:** cgo requires a MinGW-w64 GCC toolchain on `PATH` (the Clang
+release archive used for Blood is MSVC-targeted and cannot consume Go's GNU
+linker response scripts). Build `libsqlpp.dll` and `libsqlpp.lib`, then link
+the MSVC import library explicitly or generate a GNU import library with
+`dlltool`/`gendef`:
+
+```powershell
+blood build sqlpp --emit cdylib -o $env:TEMP\libsqlpp.dll
+$env:CC = "gcc"
+$env:CGO_ENABLED = "1"
+$env:CGO_CFLAGS = "-I$((Resolve-Path include).Path -replace '\\','/')"
+$env:CGO_LDFLAGS = "-L$($env:TEMP -replace '\\','/') -l:libsqlpp.lib"
+cd go/sqlpp
+go test ./...
+```
+
 Usage:
 
 ```go

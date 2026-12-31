@@ -2721,9 +2721,8 @@ Blood 0.0.28 Windows toolchain archive.
 - Cross-process `mw_probe.py queue`: 4 workers × 40 txns × 4 pass.
 - C ABI examples compile with `clang` and run against the import library.
 
-**Pending for the Windows driver story:** Node addon packaging (needs Node
-headers/import library on Windows) and Go cgo linker setup (provide
-`sqlpp.lib`/MinGW or clang link-driver configuration). Linux verification for
+**Windows driver follow-up (completed in Pass 20):** Node addon packaging and Go
+cgo MinGW linker setup were finished in Pass 20. Linux verification for
 this pass remains the full local matrix: check, lint 0, 174/174 tests,
 differential 85 statements × 4 seeds, header identical, C examples, 24 Python
 + 10 Node + 11 Go drivers, `perf_gate` PASS, tmpfs soak, site build green.
@@ -2791,4 +2790,29 @@ tests**, differential **126 statements × 8 seeds**, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
 soak (32-account kill/respawn + 2-account hot transfers), crash/fault/model
 suites included in Blood, site build green.
+
+
+### Pass 20 (2026-12-31): Windows Node + Go driver parity
+
+**Target:** complete the Windows x64 driver matrix left pending after Pass 16.
+
+**Changes:**
+
+- **Node N-API on Windows:** added tracked `node/binding.gyp` (links the MSVC
+  import library copied to `node/libsqlpp.lib`) and `node/build.ps1` helper
+  (`node-gyp rebuild`, copies `libsqlpp.dll` beside
+  `node/build/Release/sqlpp.node`); `node/sqlpp.js` searches the Release path;
+  `node/libsqlpp.lib` is git-ignored. Windows CI installs Node 22 and runs the
+  **10** Node tests against the built addon.
+- **Go cgo on Windows:** Windows CI installs/uses MinGW-w64 `gcc` (the Clang
+  archive used by Blood is MSVC-targeted and can't consume Go's GNU linker
+  scripts), passes `CGO_CFLAGS` include path and
+  `CGO_LDFLAGS=-L... -l:libsqlpp.lib`; `go test ./...` passes **11** Go tests.
+  `go/README.md` documents the Windows setup.
+- **Windows CI** now runs Blood 174/175 tests, CLI/DLL, 24 Python, 10 Node,
+  11 Go, differential smoke, cross-process queue probe and both C ABI examples.
+
+**Verification:** Windows CI green (Node `10/10`, Go `ok sqlpp`, Python 24,
+C ABI examples, 175 Blood tests); Linux local checks/tests/drivers/header/site
+remain green; no engine/on-disk behavior changes.
 

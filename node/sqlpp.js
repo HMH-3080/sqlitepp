@@ -71,6 +71,7 @@ function loadAddon() {
   const candidates = [
     process.env.SQLPP_ADDON,
     path.join(__dirname, 'build', 'sqlpp.node'),
+    path.join(__dirname, 'build', 'Release', 'sqlpp.node'),
   ].filter(Boolean);
   let lastErr = null;
   for (const p of candidates) {

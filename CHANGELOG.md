@@ -11,6 +11,14 @@ releases.
 
 ### Added
 
+- Pass 20 (Windows Node + Go driver parity): added `node/binding.gyp` and
+  `node/build.ps1` plus Release-path loading in `node/sqlpp.js`, so the Windows
+  CI builds and tests the N-API addon (10/10 tests) with node-gyp; Go cgo on
+  Windows uses MinGW-w64 `gcc` and `-l:libsqlpp.lib` in the workflow (11/11
+  tests). Updated Node/Go READMEs, Windows CI and docs; Windows now matches
+  Linux's 24 Python + 10 Node + 11 Go driver coverage. See BENCHMARKS.md Pass 20.
+- Pass 19 (stability/conformance hardening):### Added
+
 - Pass 19 (stability/conformance hardening): fixed `ORDER BY` integer column
   ordinals for non-aggregate and grouped aggregate SELECTs (including range
   validation); expanded `tools/differential_test.py` to **126 statements** and
@@ -36,7 +44,7 @@ releases.
   to spawned Windows workers. New `.github/workflows/windows.yml` runs 174 Blood
   tests, CLI build, differential SQL smoke, 24 Python driver tests, both C ABI
   examples and cross-process `mw_probe queue` on Windows x64. Node/Go Windows
-  driver packaging remains pending. See BENCHMARKS.md Pass 16.
+  driver parity was completed in Pass 20. See BENCHMARKS.md Pass 16.
 - Pass 15 (stability correctness hardening: deferred-free page conflicts): shared
   commits now abort with conflict when any `tx.free_pending` page changed after
   the snapshot, preventing deferred FREE stamps + stale sibling merges from
