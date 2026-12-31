@@ -18,9 +18,14 @@ builds and uploads:
 |---|---|---|
 | `sqlpp-<version>-linux-x86_64.tar.gz` | Linux x86_64 | `bin/sqlpp`, `lib/libsqlpp.so`, `include/sqlpp.h`, C examples, docs, `PACKAGE.txt` |
 | `sqlpp-<version>-windows-x86_64.zip` | Windows x64 | `bin/sqlpp.exe`, `bin/libsqlpp.dll`, `lib/libsqlpp.lib`, `include/sqlpp.h`, C examples, docs, `PACKAGE.txt` |
-| `sqlpp-<version>-py3-none-linux_x86_64.whl` | Linux x86_64 | Python DB-API package with `libsqlpp.so` bundled |
-| `sqlpp-<version>-py3-none-win_amd64.whl` | Windows x64 | Python DB-API package with `libsqlpp.dll` bundled |
+| `sqlpp-<wheel_version>-py3-none-linux_x86_64.whl` | Linux x86_64 | Python DB-API package with `libsqlpp.so` bundled |
+| `sqlpp-<wheel_version>-py3-none-win_amd64.whl` | Windows x64 | Python DB-API package with `libsqlpp.dll` bundled |
 | `SHA256SUMS` | all | SHA-256 checksums for every asset above |
+
+`<wheel_version>` is the PEP 440 normalized version: for example tag
+`v0.1.0-rc.1` produces `sqlpp-0.1.0rc1-py3-none-linux_x86_64.whl` (wheel
+metadata cannot contain `-rc.1`), while the core archives keep
+`sqlpp-0.1.0-rc.1-...`.
 
 The workflow is [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 Tag pushes create a GitHub Release and attach all assets together with

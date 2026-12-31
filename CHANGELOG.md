@@ -23,6 +23,10 @@ releases.
   Documented artifact scope/limits (unsigned checksums, generic Linux wheel tag,
   Node/Go source-first, no static archives yet) and added `/dist/` + `/build/`
   to `.gitignore`. See `docs/RELEASING.md`.
+- Release candidate wheel versioning fix: `tools/build_wheel.py` normalizes
+  pre-release versions to PEP 440 for wheel metadata/filenames (`0.1.0-rc.1` →
+  `0.1.0rc1`) and the release workflow finds the platform wheel by pattern so
+  `-rc.N` tag builds smoke-test and publish correctly.
 - Pass 21 (site + benchmark refresh): redesigned `site/` with a black/red
   editorial lander inspired by blood-lang.org (giant Anton lockup, ink grain,
   stamp highlights, rail sections, mono ledger benchmark panels); centralized

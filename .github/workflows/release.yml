@@ -121,9 +121,11 @@ jobs:
 
       - name: Smoke test Python wheel
         run: |
+          wheel=$(ls dist/sqlpp-*-py3-none-linux_x86_64.whl)
+          test -f "$wheel"
+          echo "testing $wheel"
           python3 -m venv /tmp/sqlpp-wheel-venv
-          /tmp/sqlpp-wheel-venv/bin/python -m pip install --quiet \
-            "dist/sqlpp-${RELEASE_VERSION}-py3-none-linux_x86_64.whl"
+          /tmp/sqlpp-wheel-venv/bin/python -m pip install --quiet "$wheel"
           cat > /tmp/sqlpp_wheel_smoke.py <<'PY'
           import os, tempfile
           import sqlpp
@@ -264,8 +266,9 @@ jobs:
 
       - name: Smoke test Python wheel
         run: |
-          $wheel = Get-ChildItem dist -Filter "sqlpp-$env:RELEASE_VERSION-py3-none-win_amd64.whl" | Select-Object -First 1
+          $wheel = Get-ChildItem dist -Filter "sqlpp-*-py3-none-win_amd64.whl" | Select-Object -First 1
           if (-not $wheel) { throw "wheel not found" }
+          Write-Host "testing $($wheel.FullName)"
           $target = Join-Path $env:RUNNER_TEMP "sqlpp-wheel-test"
           python -m pip install --quiet --target $target $wheel.FullName
           if ($LASTEXITCODE -ne 0) { throw "wheel install failed" }
