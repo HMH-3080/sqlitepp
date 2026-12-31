@@ -1072,6 +1072,169 @@ p {
   border-left: 2px solid var(--red);
 }
 
+/* strict types comparison */
+.types-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.types-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: var(--space-lg);
+  align-items: end;
+  padding-top: var(--space-lg);
+  border-top: var(--rule-line);
+}
+
+.types-head .eyebrow {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--red-soft);
+  font-size: 0.70rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.types-head h4 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 400;
+  font-size: clamp(1.75rem, 2.8vw, 2.7rem);
+  line-height: 0.98;
+  letter-spacing: 0.01em;
+  color: var(--ink);
+  text-transform: lowercase;
+}
+
+.types-head p {
+  color: var(--muted);
+  font-size: var(--step--1);
+  line-height: 1.7;
+}
+
+.types-table-wrap {
+  overflow-x: auto;
+  border: var(--rule-line);
+  background: var(--panel);
+}
+
+.types-table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+  line-height: 1.65;
+}
+
+.types-table thead th {
+  padding: 11px 18px;
+  background: var(--bg-soft);
+  border-bottom: var(--rule-line);
+  color: var(--dim);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-align: left;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
+.types-table thead th:first-child {
+  width: 215px;
+}
+
+.col-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--dim);
+  vertical-align: 1px;
+}
+
+.col-dot.is-own {
+  background: var(--red-hot);
+  box-shadow: 0 0 8px rgb(255 64 87 / 0.5);
+}
+
+.types-table tbody tr {
+  border-bottom: var(--rule-line);
+}
+
+.types-table tbody tr:last-child {
+  border-bottom: 0;
+}
+
+.types-table tbody th {
+  width: 215px;
+  padding: 16px 18px;
+  border-left: 2px solid var(--red);
+  background: var(--panel-2);
+  font-weight: 400;
+  text-align: left;
+  vertical-align: top;
+}
+
+.type-name {
+  display: block;
+  font-family: var(--font-display);
+  font-size: 1.34rem;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  color: var(--ink);
+  text-transform: uppercase;
+}
+
+.type-tag {
+  display: inline-block;
+  margin-top: 9px;
+  padding: 2px 7px;
+  border: 1px solid var(--rule-strong);
+  color: var(--red-soft);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  line-height: 1.35;
+  text-transform: uppercase;
+}
+
+.type-syntax {
+  display: block;
+  margin-top: 9px;
+  color: var(--dim);
+  font-size: 0.69rem;
+  line-height: 1.5;
+}
+
+.types-table td {
+  padding: 16px 18px;
+  border-left: var(--rule-line);
+  color: var(--muted);
+  vertical-align: top;
+}
+
+.types-table td.is-own {
+  color: var(--ink-soft);
+  background: rgb(220 31 58 / 0.035);
+}
+
+.types-note {
+  max-width: 85ch;
+  padding: 12px 0 0 14px;
+  border-left: 2px solid var(--rule-strong);
+  color: var(--dim);
+  font-size: 0.76rem;
+  line-height: 1.7;
+}
+
+.types-note strong {
+  color: var(--ink-soft);
+}
+
 /* code tabs */
 .code-shell {
   border: var(--rule-line);
@@ -1296,6 +1459,67 @@ p {
   }
   .tab-caption {
     flex: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .types-head {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-sm);
+  }
+  .types-table-wrap {
+    overflow: visible;
+  }
+  .types-table {
+    display: block;
+    min-width: 0;
+  }
+  .types-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .types-table tbody,
+  .types-table tr,
+  .types-table th,
+  .types-table td {
+    display: block;
+    width: 100%;
+  }
+  .types-table tbody tr {
+    padding: 16px 18px;
+  }
+  .types-table tbody th {
+    width: auto;
+    padding: 0 0 12px;
+    border-left: 0;
+    background: transparent;
+  }
+  .types-table td {
+    padding: 12px 0 0;
+    border-left: 0;
+    border-top: var(--rule-line);
+  }
+  .types-table td + td {
+    margin-top: 12px;
+  }
+  .types-table td::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 4px;
+    color: var(--dim);
+    font-size: 0.64rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .types-table td.is-own {
+    background: transparent;
+  }
+  .types-table td.is-own::before {
+    color: var(--red-soft);
   }
 }
 

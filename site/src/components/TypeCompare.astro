@@ -1,0 +1,51 @@
+---
+import { typeRows } from '../data/types';
+
+const conformance = 'https://github.com/HMH-3080/sqlitepp/blob/main/docs/SQL_CONFORMANCE.md';
+---
+<section class="types-block" id="types" aria-labelledby="types-title">
+  <div class="types-head">
+    <div>
+      <span class="eyebrow">added to the SQL layer</span>
+      <h4 id="types-title">strict types, side by side with sqlite3.</h4>
+    </div>
+    <p>
+      SQLite stores values in five dynamic storage classes and treats declared types as affinity hints.
+      Sqlite++ keeps that core and adds five strict types that validate, canonicalize and index on write.
+    </p>
+  </div>
+
+  <div class="types-table-wrap">
+    <table class="types-table">
+      <thead>
+        <tr>
+          <th scope="col">sqlite++ type</th>
+          <th scope="col"><span class="col-dot" aria-hidden="true"></span>SQLite3</th>
+          <th scope="col"><span class="col-dot is-own" aria-hidden="true"></span>Sqlite++</th>
+        </tr>
+      </thead>
+      <tbody>
+        {typeRows.map((row) => (
+          <tr>
+            <th scope="row">
+              <span class="type-name">{row.name}</span>
+              <span class="type-tag">{row.tag}</span>
+              <span class="type-syntax">{row.syntax}</span>
+            </th>
+            <td data-label="SQLite3">{row.sqlite}</td>
+            <td data-label="Sqlite++" class="is-own">{row.sqlplus}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+
+  <p class="types-note">
+    <strong>Honest scope:</strong> shared core types are NULL, INTEGER, REAL, TEXT and BLOB.
+    This is not full SQLite JSON parity — Sqlite++ exposes four JSON functions on its tested surface
+    (no JSONB or table-valued json_each / json_tree yet). DECIMAL is capped at p ≤ 19 and AVG on
+    DECIMAL is rejected. Strict validation also means data SQLite's loose affinity would accept can be
+    rejected on write. See the <a class="text-link" href={conformance}>SQL conformance matrix</a> for
+    the full tested surface.
+  </p>
+</section>

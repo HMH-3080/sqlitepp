@@ -2828,5 +2828,7 @@ visible. No new benchmark numbers were invented; existing documented runs are
 labeled single-sample/median and dated. Linux + Windows support, 175/175 tests,
 45 driver tests, 126×8 differential and SQL conformance matrix are now reflected
 on the site; limits copy was corrected (Windows is supported, SQL gaps match
-`docs/SQL_CONFORMANCE.md`).
+`docs/SQL_CONFORMANCE.md`). Also added a strict-type comparison table against
+SQLite3 (`site/src/data/types.ts` + `TypeCompare.astro`) covering BOOLEAN, UUID,
+DATE/TIME/TIMESTAMP, JSON and DECIMAL with honest scope caveats.
 

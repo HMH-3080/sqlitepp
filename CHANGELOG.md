@@ -18,18 +18,17 @@ releases.
   `vs SQLite3` vs `same-engine` groups, dates/sample caveats and the honest
   mixed-tmpfs weak spot; repositioned strongest numbers (Go stress 5.86×,
   FastAPI 8.07×, Python 4.52×, 147.6k tx/s multi-writer), added Windows
-  event-wait panel, refreshed platform/SQL/limits copy and executable
-  Linux/Windows/Python/Node/Go quickstarts. See BENCHMARKS.md Pass 21.
-- Pass 20 (Windows Node + Go driver parity):### Added
-
+  event-wait panel, added a strict-type comparison table against SQLite3
+  (`site/src/data/types.ts` + `TypeCompare.astro`: BOOLEAN, UUID,
+  DATE/TIME/TIMESTAMP, JSON, DECIMAL with honest scope caveats), refreshed
+  platform/SQL/limits copy and executable Linux/Windows/Python/Node/Go
+  quickstarts. See BENCHMARKS.md Pass 21.
 - Pass 20 (Windows Node + Go driver parity): added `node/binding.gyp` and
   `node/build.ps1` plus Release-path loading in `node/sqlpp.js`, so the Windows
   CI builds and tests the N-API addon (10/10 tests) with node-gyp; Go cgo on
   Windows uses MinGW-w64 `gcc` and `-l:libsqlpp.lib` in the workflow (11/11
   tests). Updated Node/Go READMEs, Windows CI and docs; Windows now matches
   Linux's 24 Python + 10 Node + 11 Go driver coverage. See BENCHMARKS.md Pass 20.
-- Pass 19 (stability/conformance hardening):### Added
-
 - Pass 19 (stability/conformance hardening): fixed `ORDER BY` integer column
   ordinals for non-aggregate and grouped aggregate SELECTs (including range
   validation); expanded `tools/differential_test.py` to **126 statements** and
@@ -37,8 +36,6 @@ releases.
   (1/7/42/99/2/3/5/8); added deterministic ORDER BY ordinal regression test
   (**175 Blood tests**) and `docs/SQL_CONFORMANCE.md` feature matrix/limits.
   See BENCHMARKS.md Pass 19.
-- Pass 17 (Windows event-driven shm lock/sync waits):### Added
-
 - Pass 17 (Windows event-driven shm lock/sync waits): Windows shared engines now
   create canonical-path-hashed named auto-reset events (`Local\SqlppL_*` /
   `Local\SqlppS_*`) and use `WaitForSingleObject`/`SetEvent` for commit-lock
