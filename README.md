@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="Blood" src="https://img.shields.io/badge/language-Blood-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-174%20Blood%20%2B%2045%20driver%20tests-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-175%20Blood%20%2B%2045%20driver%20tests-brightgreen">
   <img alt="Drivers" src="https://img.shields.io/badge/drivers-C%20%C2%B7%20Python%20%C2%B7%20Node%20%C2%B7%20Go-informational">
   <img alt="CI" src="https://github.com/HMH-3080/sqlitepp/actions/workflows/ci.yml/badge.svg">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue">
@@ -253,6 +253,7 @@ node --test node/test/sqlpp.test.mjs
 - Optimistic multi-writer commits (`Snapshot` / `Serializable`), first-committer page validation, Snapshot leaf merge for disjoint inline row updates/inserts and dirty-side deletes on a shared leaf (including commits whose only page-0 change is the free-list head, Pass 10), and Pass 9 commutative merges: same-key inline secondary-index rowid-list additions and single-row PK-equality additive integer `UPDATE` deltas guarded by exact dirty-row bytes and simple `CHECK` bounds (`Serializable` and complex/FK/indexed cases stay conflict-strict).
 - Main-file checksum sidecar (`-sum`, per-page CRC), poisoned-handle state on IO failures, directory fsync on open.
 - Online/incremental checkpoint at the oldest active snapshot horizon, compact WAL tail + consolidated lane file, snapshot-epoch lane GC, global WAL quota with try-lock elected automatic checkpoint (default 64 MiB). Checkpoint materializes horizon pages outside the main lock (`-sum` updated incrementally from written pages, tables checksummed), then takes the lock only for the `(H0, H]` delta + fsync + WAL reset; `.stats` reports `ckpt_lock_ns`.
+- **Pass 19 stability/conformance hardening (2026-12-31):** fixed `ORDER BY` 1-based column ordinals for non-aggregate and grouped aggregate queries (previously treated as constant keys); expanded differential coverage from 85 to **126 statements** per seed and CI now runs **8 seeds** (1/7/42/99/2/3/5/8); added `docs/SQL_CONFORMANCE.md` feature matrix/known differences and **175 Blood tests**. See [BENCHMARKS.md](BENCHMARKS.md) Pass 19.
 - **Pass 17 Windows event-driven lock waits (2026-12-31):** Windows shared engines now use canonical-path-hashed named auto-reset events for commit-lock handoff (`SetEvent`/`WaitForSingleObject`) and group-sync wakeups instead of fixed 10 ms `Sleep` polling, with polling fallback when event registration is unavailable. Windows cross-process `mw_probe queue` **305 → 633 tx/s (2.08×)** single CI sample; Linux futex paths unchanged. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 17.
 - **Pass 16 Blood 0.0.28 + Windows x64 support (2026-12-30):** upgraded pinned Blood toolchain to **0.0.28** (Windows x86_64 archive, per-OS `Ffi.linux`/`Ffi.windows`); shared-memory sidecars now map by path (`sqlpp_shm_map_path`, Win32 `CreateFileMappingW`/`MapViewOfFile` on Windows), with Win32 PID-liveness (`OpenProcess`), `BCryptGenRandom`, QueryPerformanceCounter timers, polling lock/sync waits and `bcrypt` link libs. C ABI examples are portable; Windows CI runs **174/174** Blood tests, CLI build, differential SQL smoke, Python 24 tests, C examples and cross-process `mw_probe queue`. Node/Go Windows driver packaging remains next. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 16.
 - **Pass 15 stability correctness hardening (2026-12-30):** shared mode now conflicts when a transaction frees a page modified after its snapshot, closing a rare 16-writer queue lost-row/`DELETE rowcount=0` bug caused by deferred FREE stamping overwriting newer rows while the merged sibling kept stale contents. Deterministic shared regression test added (**174 Blood tests**); 16-process queue probe **150/150** runs clean (720k tx), Go stress 60 s + median-of-5 10 s **0 failures**, `mw_probe` all workloads PASS (`queue` conflicts/tx **0.06 → 0.05**), and Go stress now retries typed retryable reads plus `SQLPP_TOO_MANY_SNAPSHOTS` via `sqlpp.IsRetryable`. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 15.
@@ -384,7 +385,7 @@ sqlpp_close(conn);
 | `tools/` | differential SQL harness (`differential_test.py`) |
 | `docs/` | `DESIGN.md`, `BENCHMARKS.md`, `RELEASING.md`, release roadmap/plan docs |
 | `site/` | Astro landing page and benchmark explorer (deployed to GitHub Pages, built by `.github/workflows/deploy-pages.yml`) |
-| `engine/*_tests.blood`, `sql/*_tests.blood`, `api/*_tests.blood`, `cli/*_tests.blood` | 174 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API/prepared runtime) |
+| `engine/*_tests.blood`, `sql/*_tests.blood`, `api/*_tests.blood`, `cli/*_tests.blood` | 175 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API/prepared runtime) |
 | `.github/` | CI workflows (`ci.yml`, `windows.yml`), issue templates, pull request template, Pages deploy |
 | `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md` | License, release history, contribution workflow, vulnerability disclosure, community standards |
 
@@ -405,7 +406,8 @@ sqlpp_close(conn);
 ## 📚 Documentation
 
 - [DESIGN.md](docs/DESIGN.md) — on-disk formats, protocol, concurrency/checkpoint design, limitations.
-- [BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark methodology, raw results, SQLite3 comparisons, real-disk caveats.
+- [BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark methodology, raw results, SQLite3 comparisons, real-disk caveats.- [docs/SQL_CONFORMANCE.md](docs/SQL_CONFORMANCE.md) — SQL feature matrix, intentional semantic differences and known unsupported constructs.
+
 - [examples/README.md](examples/README.md) — walkthroughs and latest benchmark/load-test tables.
 - [examples/web/README.md](examples/web/README.md) — FastAPI/Express samples, SQLite equivalents, k6 load tests.
 - [python/README.md](python/README.md) · [node/README.md](node/README.md) · [go/README.md](go/README.md) — driver docs.
