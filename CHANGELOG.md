@@ -27,6 +27,9 @@ releases.
   pre-release versions to PEP 440 for wheel metadata/filenames (`0.1.0-rc.1` →
   `0.1.0rc1`) and the release workflow finds the platform wheel by pattern so
   `-rc.N` tag builds smoke-test and publish correctly.
+- Release publish fix: the `publish` job checks out the repository and passes
+  `--repo "$GITHUB_REPOSITORY"` to `gh release create`, fixing
+  `--generate-notes` failing outside a Git checkout.
 - Pass 21 (site + benchmark refresh): redesigned `site/` with a black/red
   editorial lander inspired by blood-lang.org (giant Anton lockup, ink grain,
   stamp highlights, rail sections, mono ledger benchmark panels); centralized
