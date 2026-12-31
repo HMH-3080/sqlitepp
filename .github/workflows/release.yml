@@ -1,0 +1,333 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "tools/package_release.py"
+      - "tools/build_wheel.py"
+      - "python/sqlpp/**"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Artifact version override (defaults to package.blood); workflow_dispatch only builds artifacts"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  linux-artifacts:
+    name: Linux x86_64 release artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang (Blood backend)
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+            sh install.sh --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Resolve release version
+        run: |
+          VERSION=""
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          fi
+          if [ -z "$VERSION" ]; then VERSION="${{ github.event.inputs.version }}"; fi
+          if [ -z "$VERSION" ]; then
+            VERSION=$(sed -n 's/^[[:space:]]*version: "\(.*\)"/\1/p' package.blood | head -1)
+          fi
+          test -n "$VERSION"
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Packaging version $VERSION"
+
+      - name: Fetch Blood dependencies and check
+        run: |
+          blood pkg fetch
+          blood check
+
+      - name: Build release CLI and shared library
+        run: |
+          mkdir -p build/release dist
+          blood build sqlpp --release --emit cdylib --emit-header build/release/sqlpp.h -o build/release/libsqlpp.so
+          diff -u include/sqlpp.h build/release/sqlpp.h
+          blood build sqlpp.main --release -o build/release/sqlpp
+          ls -lh build/release
+
+      - name: Package core archive
+        run: |
+          python3 tools/package_release.py \
+            --version "$RELEASE_VERSION" \
+            --platform linux-x86_64 \
+            --cli build/release/sqlpp \
+            --lib build/release/libsqlpp.so \
+            --header include/sqlpp.h \
+            --commit "$GITHUB_SHA" \
+            --out-dir dist
+
+      - name: Smoke test core archive
+        run: |
+          archive="dist/sqlpp-${RELEASE_VERSION}-linux-x86_64.tar.gz"
+          mkdir -p /tmp/sqlpp-release-smoke
+          tar -xzf "$archive" -C /tmp/sqlpp-release-smoke
+          root=$(find /tmp/sqlpp-release-smoke -mindepth 1 -maxdepth 1 -type d | head -1)
+          rm -f /tmp/sqlpp_release_cli.db*
+          "$root/bin/sqlpp" /tmp/sqlpp_release_cli.db \
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'ok'); SELECT v FROM t ORDER BY id;" \
+            | tee /tmp/sqlpp_release_cli.out
+          grep -q "^ok$" /tmp/sqlpp_release_cli.out
+          cc -std=c11 -I"$root/include" "$root/examples/c/c_api_example.c" \
+            -L"$root/lib" -lsqlpp -Wl,-rpath,"$root/lib" -o /tmp/sqlpp_release_c_example
+          /tmp/sqlpp_release_c_example /tmp/sqlpp_release_c_example.db
+
+      - name: Build Python wheel
+        run: |
+          python3 tools/build_wheel.py \
+            --version "$RELEASE_VERSION" \
+            --platform linux-x86_64 \
+            --lib build/release/libsqlpp.so \
+            --out-dir dist
+
+      - name: Smoke test Python wheel
+        run: |
+          python3 -m venv /tmp/sqlpp-wheel-venv
+          /tmp/sqlpp-wheel-venv/bin/python -m pip install --quiet \
+            "dist/sqlpp-${RELEASE_VERSION}-py3-none-linux_x86_64.whl"
+          cat > /tmp/sqlpp_wheel_smoke.py <<'PY'
+          import os, tempfile
+          import sqlpp
+
+          db = os.path.join(tempfile.mkdtemp(prefix="sqlpp-wheel-smoke-"), "main.db")
+          conn = sqlpp.connect(db, shared=True)
+          try:
+              conn.execute("CREATE TABLE t (v TEXT)")
+              conn.execute("INSERT INTO t VALUES ('ok')")
+              rows = conn.execute("SELECT v FROM t").fetchall()
+              assert rows == [("ok",)], rows
+              print("wheel smoke OK; abi_version=", sqlpp.abi_version())
+          finally:
+              conn.close()
+          PY
+          /tmp/sqlpp-wheel-venv/bin/python /tmp/sqlpp_wheel_smoke.py
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlpp-release-linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows-artifacts:
+    name: Windows x64 release artifacts
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.28
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:BLOOD_VERSION
+          $zip = Join-Path $env:RUNNER_TEMP "blood-$ver-windows-x86_64.zip"
+          curl.exe -fsSL -o $zip "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-windows-x86_64.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "blood-$ver"
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $bin = Join-Path $dir "bin"
+          if (!(Test-Path (Join-Path $bin "blood.exe"))) {
+            throw "blood.exe not found under $bin"
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $bin "blood.exe") --version
+          clang --version
+
+      - name: Resolve release version
+        run: |
+          $version = ""
+          if ($env:GITHUB_REF -like "refs/tags/v*") { $version = $env:GITHUB_REF.Substring(11) }
+          if (-not $version -and "${{ github.event.inputs.version }}") { $version = "${{ github.event.inputs.version }}" }
+          if (-not $version) {
+            $hit = Select-String -Path package.blood -Pattern 'version:\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $hit) { throw "version not found in package.blood" }
+            $version = $hit.Matches[0].Groups[1].Value
+          }
+          if (-not $version) { throw "empty release version" }
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Packaging version $version"
+
+      - name: Fetch Blood dependencies and check
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed" }
+          blood check
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed" }
+
+      - name: Build release CLI and shared library
+        run: |
+          New-Item -ItemType Directory -Force -Path build\release, dist | Out-Null
+          blood build sqlpp --release --emit cdylib --emit-header build\release\sqlpp.h -o build\release\libsqlpp.dll
+          if ($LASTEXITCODE -ne 0) { throw "cdylib build failed" }
+          python -c "import pathlib,sys; a=pathlib.Path('include/sqlpp.h').read_bytes(); b=pathlib.Path('build/release/sqlpp.h').read_bytes(); sys.exit(0 if a == b else 'include/sqlpp.h is out of date')"
+          if ($LASTEXITCODE -ne 0) { throw "header mismatch" }
+          blood build sqlpp.main --release -o build\release\sqlpp.exe
+          if ($LASTEXITCODE -ne 0) { throw "CLI build failed" }
+          Get-ChildItem build\release | Format-Table Name, Length
+          $lib = Get-ChildItem build\release -Filter *.lib | Select-Object -First 1
+          if (-not $lib) { throw "import library not found in build\release" }
+          $dll = Get-ChildItem build\release -Filter *sqlpp*.dll | Select-Object -First 1
+          if (-not $dll) { throw "DLL not found in build\release" }
+
+      - name: Package core archive
+        run: |
+          $imp = (Get-ChildItem build\release -Filter *.lib | Select-Object -First 1).FullName
+          $dll = (Get-ChildItem build\release -Filter *sqlpp*.dll | Select-Object -First 1).FullName
+          python tools/package_release.py `
+            --version "$env:RELEASE_VERSION" `
+            --platform windows-x86_64 `
+            --cli "build\release\sqlpp.exe" `
+            --lib "$dll" `
+            --import-lib "$imp" `
+            --header "include\sqlpp.h" `
+            --commit "$env:GITHUB_SHA" `
+            --out-dir dist
+          if ($LASTEXITCODE -ne 0) { throw "package_release failed" }
+
+      - name: Smoke test core archive
+        run: |
+          $archive = Get-ChildItem dist -Filter "sqlpp-$env:RELEASE_VERSION-windows-x86_64.zip" | Select-Object -First 1
+          if (-not $archive) { throw "archive not found" }
+          $smoke = Join-Path $env:RUNNER_TEMP "sqlpp-release-smoke"
+          Remove-Item -Recurse -Force $smoke -ErrorAction SilentlyContinue
+          Expand-Archive -Path $archive.FullName -DestinationPath $smoke -Force
+          $root = Get-ChildItem $smoke -Directory | Select-Object -First 1
+          $env:PATH = "$($root.FullName)\bin;$env:PATH"
+          $db = Join-Path $env:RUNNER_TEMP "sqlpp_release_cli.db"
+          $out = & "$($root.FullName)\bin\sqlpp.exe" $db "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'ok'); SELECT v FROM t ORDER BY id;"
+          if ($LASTEXITCODE -ne 0) { throw "CLI smoke failed" }
+          $out | Set-Content (Join-Path $env:RUNNER_TEMP "sqlpp_release_cli.out")
+          if (-not (Select-String -Path (Join-Path $env:RUNNER_TEMP "sqlpp_release_cli.out") -Pattern '^ok$')) { throw "CLI output mismatch" }
+          $lib = Get-ChildItem (Join-Path $root.FullName "lib") -Filter *.lib | Select-Object -First 1
+          if (-not $lib) { throw "packaged import library not found" }
+          clang -std=c11 -I"$($root.FullName)\include" "$($root.FullName)\examples\c\c_api_example.c" $lib.FullName -o "$env:RUNNER_TEMP\sqlpp_release_c_example.exe"
+          if ($LASTEXITCODE -ne 0) { throw "C example build failed" }
+          & "$env:RUNNER_TEMP\sqlpp_release_c_example.exe" (Join-Path $env:RUNNER_TEMP "sqlpp_release_c_example.db")
+          if ($LASTEXITCODE -ne 0) { throw "C example failed" }
+
+      - name: Build Python wheel
+        run: |
+          $dll = (Get-ChildItem build\release -Filter *sqlpp*.dll | Select-Object -First 1).FullName
+          python tools/build_wheel.py `
+            --version "$env:RELEASE_VERSION" `
+            --platform windows-x86_64 `
+            --lib "$dll" `
+            --out-dir dist
+          if ($LASTEXITCODE -ne 0) { throw "build_wheel failed" }
+
+      - name: Smoke test Python wheel
+        run: |
+          $wheel = Get-ChildItem dist -Filter "sqlpp-$env:RELEASE_VERSION-py3-none-win_amd64.whl" | Select-Object -First 1
+          if (-not $wheel) { throw "wheel not found" }
+          $target = Join-Path $env:RUNNER_TEMP "sqlpp-wheel-test"
+          python -m pip install --quiet --target $target $wheel.FullName
+          if ($LASTEXITCODE -ne 0) { throw "wheel install failed" }
+          $script = Join-Path $env:RUNNER_TEMP "sqlpp_wheel_smoke.py"
+          $wheelCode = @'
+          import os, tempfile
+          import sqlpp
+
+          db = os.path.join(tempfile.mkdtemp(prefix="sqlpp-wheel-smoke-"), "main.db")
+          conn = sqlpp.connect(db, shared=True)
+          try:
+              conn.execute("CREATE TABLE t (v TEXT)")
+              conn.execute("INSERT INTO t VALUES ('ok')")
+              rows = conn.execute("SELECT v FROM t").fetchall()
+              assert rows == [("ok",)], rows
+              print("wheel smoke OK; abi_version=", sqlpp.abi_version())
+          finally:
+              conn.close()
+          '@
+          $wheelCode | Set-Content -Path $script -Encoding utf8
+          $env:PYTHONPATH = $target
+          python $script
+          if ($LASTEXITCODE -ne 0) { throw "wheel smoke failed" }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlpp-release-windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-artifacts, windows-artifacts]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sqlpp-release-linux
+          path: dist
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sqlpp-release-windows
+          path: dist
+
+      - name: Generate and verify checksums
+        run: |
+          cd dist
+          ls -lh
+          sha256sum sqlpp-*.tar.gz sqlpp-*.zip sqlpp-*.whl > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          args=(release create "$TAG" dist/* --title "Sqlite++ $TAG" --generate-notes)
+          if [[ "$TAG" == *-* ]]; then args+=(--prerelease); fi
+          gh "${args[@]}"
