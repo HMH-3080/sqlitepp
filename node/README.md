@@ -11,6 +11,20 @@ SQLPP_LIBRARY=/tmp/libsqlpp.so ./node/build.sh
 linking `libsqlpp.so` with an rpath to its directory. If you move `libsqlpp.so`,
 set `SQLPP_ADDON` to the `.node` path and/or `LD_LIBRARY_PATH`.
 
+**Windows x64:** build the DLL + import lib with Blood, then use the node-gyp
+binding (`node/binding.gyp`) and helper script:
+
+```powershell
+blood build sqlpp --emit cdylib -o $env:TEMP\libsqlpp.dll
+$env:SQLPP_LIB_DIR = $env:TEMP
+./node/build.ps1
+node --test node/test/sqlpp.test.mjs
+```
+
+The script copies `libsqlpp.lib` into `node/` for the binding link, runs
+`node-gyp rebuild` (Node 22 N-API), and copies `libsqlpp.dll` beside
+`node/build/Release/sqlpp.node`; `sqlpp.js` loads the Release path automatically.
+
 Usage (synchronous API, CommonJS or ESM via createRequire):
 
 ```js

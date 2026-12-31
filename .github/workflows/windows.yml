@@ -74,6 +74,19 @@ jobs:
           $env:SQLPP_LIBRARY = Join-Path $env:RUNNER_TEMP "libsqlpp.dll"
           python -m unittest discover -s python/tests -v
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Node driver tests
+        run: |
+          $env:SQLPP_LIB_DIR = $env:RUNNER_TEMP
+          & ./node/build.ps1
+          if ($LASTEXITCODE -ne 0) { throw "node build failed" }
+          node --test node/test/sqlpp.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw "node tests failed" }
+
       - name: Differential SQL smoke
         run: |
           python tools/differential_test.py --sqlpp "$env:RUNNER_TEMP\sqlpp.exe" --seed 42
@@ -84,6 +97,31 @@ jobs:
         run: |
           $env:SQLPP_LIBRARY = Join-Path $env:RUNNER_TEMP "libsqlpp.dll"
           python benchmarks/mw_probe.py --workload queue --workers 4 --txns 40 --per-tx 4 --repeat 1 --dir "$env:RUNNER_TEMP"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/sqlpp/go.mod
+          cache: false
+
+      - name: Ensure MinGW gcc for cgo
+        run: |
+          if (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue)) {
+            choco install mingw -y --no-progress
+          }
+          gcc --version
+
+      - name: Go driver tests
+        working-directory: go/sqlpp
+        run: |
+          $ldir = ($env:RUNNER_TEMP -replace '\\','/')
+          $inc = ((Resolve-Path (Join-Path $env:GITHUB_WORKSPACE 'include')).Path -replace '\\','/')
+          $env:PATH = "$env:RUNNER_TEMP;$env:PATH"
+          $env:CGO_ENABLED = "1"
+          $env:CC = "gcc"
+          $env:CGO_CFLAGS = "-I$inc"
+          $env:CGO_LDFLAGS = "-L$ldir -l:libsqlpp.lib"
+          go test ./...
 
       - name: C ABI examples
         run: |
