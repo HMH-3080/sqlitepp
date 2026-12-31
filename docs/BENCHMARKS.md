@@ -2816,3 +2816,17 @@ suites included in Blood, site build green.
 C ABI examples, 175 Blood tests); Linux local checks/tests/drivers/header/site
 remain green; no engine/on-disk behavior changes.
 
+
+### Pass 21 (2026-12-31): site + benchmark presentation refresh
+
+Reworked the Astro landing site around the same black/red typographic language
+as blood-lang.org (Anton lockup, ink grain, stamped highlights, rail-sectioned
+ledger layout). Benchmark metadata now lives in `site/src/data/benchmarks.ts`
+with explicit `vs SQLite3` and `same-engine` groups, recorded dates, sample
+caveats, strongest numbers first and the honest 1.15× mixed-tmpfs weak spot kept
+visible. No new benchmark numbers were invented; existing documented runs are
+labeled single-sample/median and dated. Linux + Windows support, 175/175 tests,
+45 driver tests, 126×8 differential and SQL conformance matrix are now reflected
+on the site; limits copy was corrected (Windows is supported, SQL gaps match
+`docs/SQL_CONFORMANCE.md`).
+

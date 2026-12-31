@@ -3,6 +3,7 @@ import Base from '../layouts/Base.astro';
 import BenchmarkTabs from '../components/BenchmarkTabs.astro';
 import CodeTabs from '../components/CodeTabs.astro';
 import ArchitectureDiagram from '../components/ArchitectureDiagram.astro';
+import { highlights } from '../data/benchmarks';
 
 const rawBase = import.meta.env.BASE_URL;
 const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
@@ -11,6 +12,7 @@ const docs = {
   readme: `${repo}/blob/main/README.md`,
   benchmarks: `${repo}/blob/main/docs/BENCHMARKS.md`,
   design: `${repo}/blob/main/docs/DESIGN.md`,
+  conformance: `${repo}/blob/main/docs/SQL_CONFORMANCE.md`,
   examples: `${repo}/blob/main/examples/README.md`,
   issues: `${repo}/issues`,
   blood: 'https://blood-lang.org/',
@@ -18,20 +20,22 @@ const docs = {
 ---
 <Base>
   <a class="skip-link" href="#main">skip to content</a>
+  <div class="ink-grain" aria-hidden="true"></div>
 
   <header class="site-header">
     <div class="container">
       <nav class="nav" aria-label="Primary">
         <a class="brand" href="#top" aria-label="Sqlite++ home">
-          <img src={`${base}mark.svg`} width="34" height="34" alt="" />
+          <img src={`${base}mark.svg`} width="28" height="28" alt="" />
           <span>sqlite++</span>
         </a>
         <div class="nav-links">
-          <a href="#why">why</a>
           <a href="#benchmarks">benchmarks</a>
-          <a href="#stack">inside</a>
-          <a href="#start">quickstart</a>
-          <a class="nav-ext" href={repo}>github</a>
+          <a href="#why">why</a>
+          <a href="#inside">inside</a>
+          <a href="#start">start</a>
+          <a href="#limits">limits</a>
+          <a class="nav-ext" href={repo}>github ↗</a>
         </div>
       </nav>
     </div>
@@ -40,10 +44,29 @@ const docs = {
   <main id="main">
     <section class="hero" id="top">
       <div class="container">
+        <div class="hero-kicker">
+          <span class="kicker-dot" aria-hidden="true"></span>
+          <span>built in Blood</span>
+          <span class="kicker-rule" aria-hidden="true"></span>
+          <span>optimistic multi-writer SQL</span>
+          <span class="kicker-rule" aria-hidden="true"></span>
+          <span>early preview · 0.1.0</span>
+        </div>
+        <h1 class="hero-wordmark" aria-label="sqlite++">
+          <img class="hero-mark" src={`${base}mark.svg`} width="120" height="120" alt="" />
+          <span>sqlite<span class="hero-plus">++</span></span>
+        </h1>
         <div class="hero-grid">
           <div class="hero-copy">
-            <h1>many writers. <span class="stamp-word">one file.</span></h1>
-            <p class="lede">An embedded database built in Blood where concurrent transactions commit optimistically.</p>
+            <p class="hero-lead">
+              an embedded sql database where concurrent transactions
+              <span class="stamp">commit optimistically</span>.<br />
+              many writers. <span class="stamp">one file.</span> no single-writer bottleneck.
+            </p>
+            <p class="hero-warning">
+              <strong>early preview, not production software.</strong>
+              Linux x86_64 + Windows x64 CI is green for the core, C ABI and all three drivers.
+            </p>
             <div class="actions">
               <a class="btn btn-primary" href={repo}>read the source</a>
               <a class="btn btn-ghost" href="#benchmarks">see the benchmarks</a>
@@ -65,142 +88,177 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
               <p><span class="plan-n">2</span><span>SEARCH products USING INTEGER PRIMARY KEY (rowid=?)</span></p>
               <p><span class="plan-n">3</span><span>USE INDEX idx_orders_account FOR ORDER BY</span></p>
             </div>
-            <figcaption>Verified in the test suite. With the ordered composite index and read-path pass, this benchmark join read fell from 520 µs to 51 µs at 10k orders.</figcaption>
+            <figcaption>Verified by the SQL test suite. With the ordered composite index and read-path work, this join read fell from 520 µs to 51 µs at 10k orders.</figcaption>
           </figure>
         </div>
       </div>
     </section>
 
-    <section class="section" id="why">
-      <div class="container">
-        <div class="section-head">
-          <h2>sqlite has one writer. we made room for more.</h2>
-          <p>Writes in SQLite serialize behind one writer lock. Sqlite++ lets writers run against a snapshot, then validates pages at commit so disjoint work survives together.</p>
+    <section class="band" id="benchmarks">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">01</span>
+          <h2>benchmarks</h2>
+          <p>what the harness measured. strongest numbers first, weak spots included.</p>
         </div>
-
-        <div class="why-grid">
-          <div>
-            <ol class="pipeline">
-              <li>
-                <strong>snapshot</strong>
-                <span>each writer begins from the latest committed snapshot; readers pin a snapshot and never block writers.</span>
-              </li>
-              <li>
-                <strong>execute</strong>
-                <span>SQL runs against local dirty pages. No global writer lock is held while the transaction works.</span>
-              </li>
-              <li>
-                <strong>validate</strong>
-                <span>commit checks page versions. Disjoint leaf updates and inserts merge three ways; overlapping keys conflict and retry.</span>
-              </li>
-              <li>
-                <strong>sync</strong>
-                <span>WAL records or compact lane references append under one short publish lock. One leader fsync covers concurrent writers as a group; memory-backed filesystems stage lanes outside the lock.</span>
-              </li>
-            </ol>
-            <p class="why-note">This is a local, single node engine. It does not read SQLite files and it is not distributed.</p>
+        <div class="band-body">
+          <div class="section-head">
+            <h3 class="band-title">really fast where it counts.</h3>
+            <p>No hand picked demos: the same workload runs on both engines, with balance, stock and final-table invariants checked. Every panel carries its date, sample kind and caveat.</p>
           </div>
-          <ArchitectureDiagram />
+
+          <div class="metric-grid" aria-label="Headline benchmark results">
+            {highlights.map((card) => (
+              <a class={`metric-card is-${card.kind}`} href="#benchmarks" data-open-bench={card.bench}>
+                <span class="metric-kind">{card.kind === 'vs-sqlite' ? 'vs SQLite3' : card.kind === 'honest' ? 'honest weak spot' : 'same-engine scaling'}</span>
+                <strong class="metric-value">{card.value}</strong>
+                <span class="metric-label">{card.label}</span>
+                <span class="metric-note">{card.note}</span>
+              </a>
+            ))}
+          </div>
+
+          <BenchmarkTabs />
+
+          <p class="method-line">
+            Recorded on a 12-core local host with NVMe / tmpfs; single-run panels are marked. The mixed tmpfs panel is our honest weak spot: +15% throughput, better max latency, slower read p50.
+            Full methodology and raw runs live in <a class="text-link" href={docs.benchmarks}>BENCHMARKS.md</a>.
+          </p>
         </div>
       </div>
     </section>
 
-    <section class="section section-surface" id="benchmarks">
-      <div class="container">
-        <div class="section-head">
-          <h2>what the harness measured.</h2>
-          <p>No hand picked demos. The same workload runs on both engines, and the benchmark checks balances, stock and final tables.</p>
+    <section class="band" id="why">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">02</span>
+          <h2>why</h2>
+          <p>sqlite has one writer. we made room for more.</p>
         </div>
-        <p class="why-note"><strong>Latest Pass 7 phase 2 (tmpfs 60 s mixed):</strong> <strong>2,604 vs 2,266 req/s (1.15× SQLite3 WAL)</strong> with max latency <strong>29.4 vs 66.3 ms</strong> (pre-Pass-7 was 127.5 ms). Phase 1 fixed allocator sparse gaps, global lane quota and deferred lane GC (60 s main <strong>38 MB vs 518 MB</strong>); phase 2 adds framed RLE page compression for lane/WAL-direct payloads (10 s lane bytes <strong>~4× smaller</strong>, run dir ~1.8× smaller). <strong>Pass 6 read caches:</strong> parsed-statement/catalog caches + streaming GROUP BY (0.66×→1.15×). <strong>Pass 5 scaling:</strong> 16 workers <strong>147,575 tx/s (166% of one writer)</strong>, commit critical section <strong>4 µs</strong>. <strong>60 s app panels (2026-12-30 post-Pass-7/8):</strong> Python NVMe <strong>1,552 vs 343 req/s (4.52×)</strong>, Go <strong>1,706 vs 291 (5.86×)</strong>, FastAPI <strong>2,351 vs 291 (8.07×)</strong>. <strong>Pass 9 hot-key commutative merges:</strong> 8-worker hot-account transfers <strong>20.9k → 101.5k commits / 3 s (4.85×)</strong> with conflicts <strong>17,122 → 0</strong>; hot-row delta p99 <strong>15.7 → 8.3 ms</strong> (71k → 0 conflicts). <strong>Pass 10 page-0 freelist relaxation:</strong> indexed-insert conflicts/tx <strong>0.32 → 0.18</strong>, hot-mixed retries <strong>−42%</strong>. <strong>Pass 11 delete-aware leaf merge:</strong> queue conflicts/tx <strong>0.22 → 0.06 (−72%)</strong>, throughput <strong>+16–50%</strong>. <strong>Pass 12 split-aware leaf merge:</strong> queue conflicts <strong>−16%</strong>, indexed <strong>−4%</strong>, page layout unchanged. <strong>Pass 13 right-sibling redirect:</strong> Go stress retries <strong>−9.7%</strong>, p95 <strong>−19%</strong>, throughput <strong>+3.4%</strong>. <strong>Pass 14 experimental trade-off:</strong> retries −63% but throughput −7% (split inside commit lock). <strong>Pass 15 stability:</strong> deferred-free page conflicts stop rare queue lost rows (150/150 probe runs clean, 0 lost); queue conflicts/tx 0.06→0.05; Go stress 0 failures. <strong>Pass 16 Windows:</strong> Blood 0.0.28 + Windows x64 core/CLI/C/Python CI (174/174 tests, differential smoke, cross-process queue probe). <strong>Pass 17 Windows perf:</strong> event-driven lock/sync wakeups; cross-process queue probe 305→633 tx/s (2.08×, single CI sample). <strong>Pass 19 SQL conformance:</strong> ORDER BY column ordinals fixed; differential expanded to 126 statements × 8 seeds; feature matrix documented. <strong>Pass 20 Windows drivers:</strong> Node 10 + Go 11 + Python 24 + C ABI built and tested on Windows x64. Full breakdown in the tabs and <a class="text-link" href={docs.benchmarks}>BENCHMARKS.md</a>.</p>
-        <BenchmarkTabs />
+        <div class="band-body">
+          <div class="why-grid">
+            <div class="why-copy">
+              <p class="lede">Writes in SQLite serialize behind one writer lock. Sqlite++ lets writers run against a snapshot, then validates pages at commit so disjoint work survives together.</p>
+              <ol class="pipeline">
+                <li>
+                  <strong>snapshot</strong>
+                  <span>each writer begins from the latest committed snapshot; readers pin a snapshot and never block writers.</span>
+                </li>
+                <li>
+                  <strong>execute</strong>
+                  <span>SQL runs against local dirty pages. No global writer lock is held while the transaction works.</span>
+                </li>
+                <li>
+                  <strong>validate</strong>
+                  <span>commit checks page versions. Disjoint leaf updates and inserts merge three ways; overlapping keys conflict and retry.</span>
+                </li>
+                <li>
+                  <strong>sync</strong>
+                  <span>WAL records or compact lane references append under one short publish lock. One leader fsync covers concurrent writers as a group; memory-backed filesystems stage lanes outside the lock.</span>
+                </li>
+              </ol>
+              <p class="side-note">This is a local, single-node engine. It does not read SQLite files and it is not distributed. Windows lock/sync handoff uses named events; Linux keeps futex wakeups.</p>
+            </div>
+            <ArchitectureDiagram />
+          </div>
+        </div>
       </div>
     </section>
 
-    <section class="section" id="stack">
-      <div class="container">
-        <div class="section-head">
-          <h2>a small engine with sharp tools.</h2>
-          <p>The repository is a working engine, SQL layer, CLI, C ABI and three language drivers. These are the pieces that exist today.</p>
+    <section class="band" id="inside">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">03</span>
+          <h2>inside</h2>
+          <p>a small engine with sharp tools.</p>
         </div>
-
-        <div class="stack-layout">
-          <div class="stack-aside">
-            <img src={`${base}mark.svg`} width="112" height="112" alt="Sqlite++ mark" />
-            <p>Written in Blood. Tested with model checks, crash injection, fault sweeps and differential SQL runs against SQLite3.</p>
+        <div class="band-body">
+          <div class="section-head">
+            <h3 class="band-title">engine, SQL, drivers, durability.</h3>
+            <p>Written in Blood, tested with model checks, crash injection, fault sweeps and differential SQL against SQLite3.</p>
           </div>
-
           <dl class="spec-list">
             <div class="spec-row">
               <dt>engine</dt>
-              <dd>4 KiB pages, WAL format v2 with CRC-32 and framed RLE-compressed/raw page records (LANE v3 frames on memory-backed staging), snapshot isolation, lock-free 16,384-slot shm snapshot registry (1,024-slot file fallback), shm v8 layout with commit ring + seqlock-published frontier, shared freelist/return stacks, persistent 512-page version-validated LRU page cache, split/online checkpoint with incremental CRC sidecar and global WAL quota, adaptive lane/WAL-direct staging with explicit group WAL commit batching, consistent snapshot binary backups and configurable transaction/database page quotas.</dd>
+              <dd>4 KiB pages, WAL format v2 with CRC-32 and framed RLE-compressed/raw page records (LANE v3 on memory-backed staging), snapshot isolation, lock-free 16,384-slot shm snapshot registry (1,024-slot file fallback), shared freelist/return stacks, persistent 512-page version-validated LRU page cache, split/online checkpoint with incremental CRC sidecar, global WAL quota and adaptive lane/WAL-direct staging.</dd>
             </div>
             <div class="spec-row">
               <dt>indexes</dt>
-              <dd>Ordered B+ tree indexes. Composite indexes nest one level per indexed column for prefix and range scans, full tuple uniqueness and ordered reads; B-tree point/leaf/insert fast paths, correlated outer-column index planning and ordered PK-join LIMIT early stop. EXPLAIN QUERY PLAN is built into the shell and drivers.</dd>
+              <dd>Ordered B+ tree indexes. Composite indexes nest one level per indexed column for prefix/range scans, full-tuple uniqueness and ordered reads; B-tree point/leaf/insert fast paths, correlated outer-column index planning and ordered PK-join LIMIT early stop. EXPLAIN QUERY PLAN is built into the shell and drivers.</dd>
             </div>
             <div class="spec-row">
               <dt>types</dt>
-              <dd>Strict <code>BOOLEAN</code>, <code>UUID</code> (16-byte canonical BLOB, <code>uuidv4()</code>/<code>uuidv7()</code>), <code>DATE</code>/<code>TIME</code>/<code>TIMESTAMP</code> (validated UTC text + date functions), <code>JSON</code> (RFC 8259 validation + JSON functions) and exact <code>DECIMAL(p,s)</code>, plus dynamic defaults (<code>DEFAULT (uuidv7())</code>, <code>CURRENT_TIMESTAMP</code>) and driver adapters where available.</dd>
+              <dd>Strict BOOLEAN, UUID (16-byte canonical BLOB, uuidv4()/uuidv7()), DATE/TIME/TIMESTAMP (validated UTC text + date functions), JSON (RFC 8259 validation + functions) and exact DECIMAL(p,s), plus dynamic defaults and driver adapters where available.</dd>
             </div>
             <div class="spec-row">
               <dt>sql</dt>
-              <dd>Joins including right and full outer, USING, CTEs, views, correlated subqueries, UNION and set operations, virtual rowid/<code>last_insert_rowid()</code>, UPSERT, RETURNING, INSERT OR IGNORE/REPLACE/SELECT, immediate ON DELETE CASCADE/SET NULL/RESTRICT, SAVEPOINT/RELEASE/ROLLBACK TO, ALTER DROP COLUMN, CHECK, AUTOINCREMENT, aggregates over expressions, scalar expressions and prepared bindings.</dd>
+              <dd>Joins including RIGHT/FULL/USING, CTEs, views, correlated subqueries, UNION/INTERSECT/EXCEPT, virtual rowid and last_insert_rowid(), UPSERT, RETURNING, INSERT OR IGNORE/REPLACE/SELECT, immediate ON DELETE CASCADE/SET NULL/RESTRICT, SAVEPOINT/RELEASE/ROLLBACK TO, ALTER DROP COLUMN, CHECK, AUTOINCREMENT, aggregates over expressions and prepared bindings. <a class="text-link" href={docs.conformance}>SQL conformance matrix ↗</a></dd>
             </div>
             <div class="spec-row">
               <dt>drivers</dt>
-              <dd>Stateful C ABI (including <code>sqlpp_schema_version</code>, packed <code>sqlpp_fetch_row_pack</code>, typed quota/backpressure errors and quota setters), Python DB-API with prepared-statement/schema-versioned metadata caches + packed row fetch, Node addon, Go cgo package, interactive CLI and REPL, online consistent snapshot binary backup and atomic restore.</dd>
+              <dd>Stateful C ABI (sqlpp_schema_version, packed row fetch, typed quota/backpressure errors), Python DB-API, Node N-API addon, Go cgo package, interactive CLI/REPL, online consistent snapshot binary backup and atomic restore. All three drivers + C ABI + CLI are exercised in Linux and Windows CI.</dd>
             </div>
             <div class="spec-row">
               <dt>durability</dt>
-              <dd>Per-page checksums, checksum sidecars, torn-tail and torn-header recovery, poisoned handles on IO faults, online checkpoint, pinned-snapshot binary backup under active traffic, configurable resource quotas with typed backpressure errors and atomic restore. FULL sync is the default.</dd>
+              <dd>Per-page checksums, checksum sidecars, torn-tail and torn-header recovery, poisoned handles on IO faults, online checkpoint, pinned-snapshot binary backup under active traffic, configurable resource quotas with typed errors and atomic restore. FULL sync is the default.</dd>
             </div>
-            <div class="spec-row">
+            <div class="spec-row spec-proof">
               <dt>proof</dt>
-              <dd>175 Blood tests, 45 driver tests (24 Python + 10 Node + 11 Go), 126 differential SQL statements across 8 seeds, C stateful example and zero lint findings.</dd>
+              <dd><strong>175 Blood tests</strong>, <strong>45 driver tests</strong> (24 Python + 10 Node + 11 Go), <strong>126 differential SQL statements × 8 seeds</strong> against SQLite3, C ABI examples, and zero lint findings — on Linux and Windows CI.</dd>
             </div>
           </dl>
         </div>
       </div>
     </section>
 
-    <section class="section section-tight" id="start">
-      <div class="container">
-        <div class="section-head">
-          <h2>start in one shell.</h2>
-          <p>Build with Blood 0.0.28, then drive the engine from the CLI or a driver. The repository holds the full build notes and API details.</p>
+    <section class="band" id="start">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">04</span>
+          <h2>start</h2>
+          <p>build with Blood 0.0.28, then drive it from the CLI or a driver.</p>
         </div>
-        <CodeTabs />
-        <div class="quick-foot">
-          <a class="text-link" href={docs.readme}>README</a>
-          <a class="text-link" href={docs.design}>design and file formats</a>
-          <a class="text-link" href={docs.benchmarks}>raw benchmark runs</a>
-          <a class="text-link" href={docs.examples}>examples and web stress tests</a>
+        <div class="band-body">
+          <div class="section-head">
+            <h3 class="band-title">start in one shell.</h3>
+            <p>Blood 0.0.28 is pinned by the repository. Linux needs Clang 16+; Windows uses the Blood 0.0.28 x64 archive; Node uses node-gyp and Go cgo uses MinGW-w64, documented in the driver READMEs.</p>
+          </div>
+          <CodeTabs />
+          <div class="quick-foot">
+            <a class="text-link" href={docs.readme}>README</a>
+            <a class="text-link" href={docs.design}>design + file formats</a>
+            <a class="text-link" href={docs.conformance}>SQL conformance</a>
+            <a class="text-link" href={docs.examples}>examples + stress tests</a>
+          </div>
         </div>
       </div>
     </section>
 
-    <section class="section limits" id="limits">
-      <div class="container">
-        <div class="limits-grid">
-          <div>
-            <div class="section-head">
-              <h2>what it does not do yet.</h2>
+    <section class="band band-limits" id="limits">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">05</span>
+          <h2>limits</h2>
+          <p>what it does not do yet. honest scope before 0.1.0.</p>
+        </div>
+        <div class="band-body">
+          <div class="limits-grid">
+            <p class="lede">An early preview. These are the gaps we are tracking before v1.0.</p>
+            <ul class="limits-list">
+              <li><strong>page cache and plans.</strong> Each connection keeps a persistent 512-page version-validated LRU cache, but there is no cross-process shared page cache or full prepared-plan cache yet.</li>
+              <li><strong>WAL and writes.</strong> Page payloads are framed RLE-compressed pages (raw fallback) in lane staging and WAL-direct format 2. Read-heavy tmpfs mixed is only <strong>1.15× SQLite3 WAL</strong> (2,604 vs 2,266 req/s, max 29.4 vs 66.3 ms); write-heavy B-tree/catalog work and NVMe fsync tuning remain optimization targets.</li>
+              <li><strong>hot keys.</strong> Same-row non-commutative conflicts retry. One hot transaction can stretch tail latency even when disjoint work commits in parallel.</li>
+              <li><strong>planner.</strong> No cost model; general joins materialize and nested-loop (only ordered PK joins with LIMIT use an early-stop path), and index ordered reads are limited to integer columns in one direction.</li>
+              <li><strong>SQL.</strong> Recursive CTEs, GLOB, LIKE ... ESCAPE, GROUP BY ordinals, window functions, triggers, deferred/ON UPDATE FKs, ALTER ADD COLUMN DEFAULT and partial/expression indexes are not yet supported. See the <a class="text-link" href={docs.conformance}>SQL conformance matrix</a> for the exact surface and intentional differences.</li>
+              <li><strong>platform and format.</strong> Linux x86_64 and Windows x64 are the tested targets (macOS is not yet supported). Locking/liveness are native on both; CAT9 has no migration from older formats. Binary backup streams a pinned snapshot so other connections may remain active; snapshot capacity is 16,384 shm slots (1,024-file fallback) with typed TooManySnapshots/Quota errors and configurable quotas.</li>
+              <li><strong>release.</strong> CI covers checks, lint, Linux/Windows driver tests, differential SQL, C examples, perf gate and site build; automated publishing, metrics and tracing are still future work.</li>
+            </ul>
+            <div class="limits-actions">
+              <a class="btn btn-primary" href={docs.benchmarks}>read the benchmarks</a>
+              <a class="btn btn-ghost" href={docs.design}>read the design</a>
+              <a class="btn btn-ghost" href={docs.conformance}>SQL matrix</a>
+              <a class="btn btn-ghost" href={docs.issues}>open issues</a>
             </div>
-            <p class="lede">An early preview. These are the gaps tracked before v1.0.</p>
-          </div>
-          <ul class="limits-list">
-            <li><strong>page cache and plans.</strong> Each connection keeps a persistent 512-page version-validated LRU cache, but there is no cross-process shared page cache or full prepared-plan cache yet.</li>
-            <li><strong>WAL and writes.</strong> Page payloads are stored as framed RLE-compressed pages (raw fallback for incompressible pages) in lane staging and WAL-direct format 2. Latest 60 s paired tmpfs mixed workload is <strong>1.15× SQLite3 WAL</strong> (2,604 vs 2,266 req/s, max 29.4 vs 66.3 ms), while write-heavy B-tree/catalog work and NVMe group-commit tuning remain optimization targets.</li>
-            <li><strong>hot keys.</strong> Same row conflicts retry. One hot transaction can stretch tail latency even when disjoint work commits in parallel.</li>
-            <li><strong>planner.</strong> No cost model; general joins materialize and nested loop (only ordered PK joins with LIMIT use an early-stop path), and index ordered reads are limited to integer columns in one direction.</li>
-            <li><strong>SQL.</strong> Recursive CTEs, CREATE VIEW column lists, deferred FKs and ON UPDATE actions, table-level composite UNIQUE/PRIMARY KEY declarations, alias.*, joins in UPDATE/DELETE, LIKE ESCAPE and DROP COLUMN on indexed/checked/FK columns are not in yet.</li>
-            <li><strong>platform and format.</strong> Locking and process liveness are Linux only. CAT9 has no migration from older formats. Binary backup now streams a pinned snapshot so other connections may remain active; snapshot capacity is 16,384 shm slots (1,024-file fallback) with typed TooManySnapshots/Quota backpressure errors and configurable transaction/database page quotas.</li>
-            <li><strong>release.</strong> CI covers checks, lint, driver tests, differential SQL, C examples, the perf gate and the site build; automated release publishing, metrics and tracing are still future work.</li>
-          </ul>
-          <div class="limits-actions">
-            <a class="btn btn-primary" href={docs.benchmarks}>read the benchmarks</a>
-            <a class="btn btn-ghost" href={docs.design}>read the design</a>
-            <a class="btn btn-ghost" href={docs.issues}>open issues</a>
           </div>
         </div>
       </div>
@@ -209,20 +267,24 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
 
   <footer class="site-footer">
     <div class="container">
+      <div class="footer-mast">
+        <span>sqlite<span class="hero-plus">++</span></span>
+      </div>
       <div class="footer-grid">
         <div class="footer-brand">
-          <img src={`${base}mark.svg`} width="48" height="48" alt="Sqlite++ mark" />
-          <span class="footer-wordmark">sqlite++</span>
+          <img src={`${base}mark.svg`} width="34" height="34" alt="" />
+          <span>many writers. one file.</span>
         </div>
         <div class="footer-links">
           <a href={repo}>source</a>
           <a href={docs.readme}>readme</a>
           <a href={docs.benchmarks}>benchmarks</a>
           <a href={docs.design}>design</a>
+          <a href={docs.conformance}>SQL matrix</a>
           <a href={docs.examples}>examples</a>
           <a href={docs.blood}>blood language</a>
         </div>
-        <p class="footer-fine">Early preview, not production software. Benchmarks run on local encrypted-btrfs NVMe and tmpfs volumes; host variance is documented in BENCHMARKS.md. This site is built with Astro and lives in the repository under site/.</p>
+        <p class="footer-fine">Early preview, not production software. Benchmarks were recorded on local encrypted-btrfs NVMe and tmpfs volumes; host variance and single-run caveats are documented in BENCHMARKS.md. This site is built with Astro and lives in the repository under site/.</p>
       </div>
     </div>
   </footer>

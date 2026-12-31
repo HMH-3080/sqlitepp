@@ -16,8 +16,10 @@ npm run preview
 
 The site uses `base: '/sqlitepp/'` so links and assets resolve on the project
 Pages URL. Source files live in `src/`, static assets (mark, favicon, official
-logo) in `public/`, and the Hallmark design tokens/stylesheet in
-`src/styles/global.css`.
+logo) in `public/`, benchmark numbers/metadata in `src/data/benchmarks.ts`, and
+the black/red ink-print stylesheet in `src/styles/global.css`. Keep benchmark
+panel dates, sample kind and caveats in sync with `docs/BENCHMARKS.md`; the
+mixed-tmpfs 1.15× result is intentionally shown as an honest weak spot.
 
 ## Deployment
 

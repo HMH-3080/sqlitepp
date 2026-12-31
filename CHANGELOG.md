@@ -11,6 +11,17 @@ releases.
 
 ### Added
 
+- Pass 21 (site + benchmark refresh): redesigned `site/` with a black/red
+  editorial lander inspired by blood-lang.org (giant Anton lockup, ink grain,
+  stamp highlights, rail sections, mono ledger benchmark panels); centralized
+  benchmark metadata in `site/src/data/benchmarks.ts` with explicit
+  `vs SQLite3` vs `same-engine` groups, dates/sample caveats and the honest
+  mixed-tmpfs weak spot; repositioned strongest numbers (Go stress 5.86×,
+  FastAPI 8.07×, Python 4.52×, 147.6k tx/s multi-writer), added Windows
+  event-wait panel, refreshed platform/SQL/limits copy and executable
+  Linux/Windows/Python/Node/Go quickstarts. See BENCHMARKS.md Pass 21.
+- Pass 20 (Windows Node + Go driver parity):### Added
+
 - Pass 20 (Windows Node + Go driver parity): added `node/binding.gyp` and
   `node/build.ps1` plus Release-path loading in `node/sqlpp.js`, so the Windows
   CI builds and tests the N-API addon (10/10 tests) with node-gyp; Go cgo on
