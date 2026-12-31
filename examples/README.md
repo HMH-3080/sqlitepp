@@ -11,7 +11,7 @@ blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.s
 
 ```sh
 rm -f demo.db demo.db-*
-/tmp/sqlpp demo.db < examples/demo.sql
+/tmp/sqlpp demo.db < examples/sql/demo.sql
 ```
 
 Creates an accounts/products/orders/order_items shop schema using `AUTOINCREMENT`,
@@ -26,7 +26,7 @@ EXCEPT result and final summary rows.
 
 ```sh
 rm -f notes.db notes.db-* demo_dump.sql demo_backup.db
-/tmp/sqlpp --repl notes.db < examples/repl_demo.txt
+/tmp/sqlpp --repl notes.db < examples/sql/repl_demo.txt
 ```
 
 Exercises `AUTOINCREMENT`, `DEFAULT`, `CHECK`, `UPSERT`, explicit transaction,
@@ -37,7 +37,7 @@ sync mode and WAL-direct flag; `.integrity_check` scans tables/indexes and print
 
 ## 3) Realistic mixed OLTP + analytics workload benchmark
 
-`examples/real_workload_bench.py` runs the same explicit schema + dataset on Sqlite++
+`benchmarks/real_workload_bench.py` runs the same explicit schema + dataset on Sqlite++
 and SQLite3 with separate worker processes. Default dataset: **5,000 accounts,
 1,000 products, 5,000 seeded orders** (override with `--accounts`, `--products`,
 `--seed-orders`). Mix: point lookups, joins, correlated subqueries, grouped
@@ -59,7 +59,7 @@ machine-readable summary; `--dir` controls where temporary databases live.
 
 ```sh
 PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-python3 examples/real_workload_bench.py --workers 4 --requests 5000 --warmup 20 \
+python3 benchmarks/real_workload_bench.py --workers 4 --requests 5000 --warmup 20 \
   --seed 42 --repeat 2 --order alternate --dir /tmp --json-out /tmp/bench.json
 ```
 
@@ -87,13 +87,13 @@ global and moved lane GC off the main lock (max latency 131→31 ms, main file
 518→38 MB); phase 2 added framed RLE page compression for lane and WAL-direct
 payloads (10 s lane bytes ~4× smaller), holding **1.15× SQLite3 WAL** at
 **2,604 vs 2,266 req/s** and max **29.4 vs 66.3 ms**; see
-[../BENCHMARKS.md](../BENCHMARKS.md).
+[../docs/BENCHMARKS.md](../docs/BENCHMARKS.md).
 
 In fixed-request mode cross-engine final `accounts`/`products`/`orders` tables
 are compared row-for-row after every repeat and must be identical (all passed);
 duration mode verifies each engine's balance/stock/order invariants instead.
 Older numbers produced by the pre-fix harness (which included spawn time and ran on
-encrypted btrfs NVMe) are marked historical in [../BENCHMARKS.md](../BENCHMARKS.md)
+encrypted btrfs NVMe) are marked historical in [../docs/BENCHMARKS.md](../docs/BENCHMARKS.md)
 and are not directly comparable to the startup-excluded results above.
 
 Caveat: this is Python driver-level (ctypes vs native sqlite3): on tmpfs with tiny
@@ -103,10 +103,10 @@ wins throughput and tail max latency (though its per-request p50/p95 include Pyt
 ctypes/optimistic-retry overhead). Shared hosts are noisy: treat single runs as
 directional, not SLOs.
 
-### Performance gate (`examples/perf_gate.py`)
+### Performance gate (`benchmarks/perf_gate.py`)
 
 ```sh
-PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so python3 examples/perf_gate.py \
+PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so python3 benchmarks/perf_gate.py \
   --min-rate 600 --workers 4 --requests 5000 --warmup 20
 ```
 
@@ -127,11 +127,11 @@ Same `disjoint`/`ranges`/`hot` explicit transactions (`?` prepared, values bound
 `SQLITE_BUSY`.
 
 ```sh
-python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 /tmp/sqlpp --bench-scaling 300
 ```
 
-Latest exact workload on local **NVMe** (explained in [../BENCHMARKS.md](../BENCHMARKS.md)):
+Latest exact workload on local **NVMe** (explained in [../docs/BENCHMARKS.md](../docs/BENCHMARKS.md)):
 
 | phase | Sqlite++ | SQLite3 WAL | ratio | Sqlite++ conflicts | SQLite3 busy retries |
 |---|---:|---:|---:|---:|---:|
@@ -141,7 +141,7 @@ Latest exact workload on local **NVMe** (explained in [../BENCHMARKS.md](../BENC
 
 Tmpfs historical headline (`16 × 2000` on `/tmp`): 39,279 / 42,118 / 33,043 tx/s vs
 SQLite3 26,220 / 24,738 / 23,118 (1.50×/1.70×/1.43×); full history/caveats in
-[../BENCHMARKS.md](../BENCHMARKS.md).
+[../docs/BENCHMARKS.md](../docs/BENCHMARKS.md).
 
 Pass 5 phase 2 tmpfs (`--bench-scaling 2000`, median-of-3, adaptive lane staging
 default on tmpfs): 1 writer **89.0k tx/s**, 16 writers **147.6k tx/s** (**1.66×**
@@ -165,8 +165,8 @@ writers sharing the global lock with readers:
 
 ```sh
 /tmp/sqlpp --bench-mw2 16 300        # ids / auto / indexed / queue / mixed phases
-python3 examples/mw_probe.py --workers 16 --txns 300 --per-tx 8
-python3 examples/ckpt_probe.py       # checkpoint ms vs database size
+python3 benchmarks/mw_probe.py --workers 16 --txns 300 --per-tx 8
+python3 benchmarks/ckpt_probe.py       # checkpoint ms vs database size
 ```
 
 `mw_probe.py` runs explicit transactions per worker process and retries a
@@ -175,7 +175,7 @@ throughput, and a row-count check per workload (`upd_disjoint`, `ins_explicit`,
 `ins_auto`, `ins_autoinc`, `ins_indexed`, `queue`); a writer that loses
 `RETRY_LIMIT` (1000) commits in a row on one transaction is reported as
 `FAIL errors=['too many conflicts']` (writer starvation, see the Pass 4
-baseline in [../BENCHMARKS.md](../BENCHMARKS.md)). `--max-conflicts RATE` turns
+baseline in [../docs/BENCHMARKS.md](../docs/BENCHMARKS.md)). `--max-conflicts RATE` turns
 it into a gate (exit 1 above that median conflicts/tx). Pass 10 (freelist-only page-0 relaxation): `ins_indexed` conflicts/tx drops **0.32 → 0.18 (−44%)** in `mw_probe` (8×300×8, repeat-2 median vs base `bbcca71`); other workloads within noise. Pass 14 (experimental la_full table-leaf split): Go stress retries −63% and p99 −7%, but throughput −7% (split work inside commit lock); trade-off only. Pass 13 (right-sibling redirect): Go stress median-of-3 conflicts/retries −9.7%, p95 −19%, throughput +3.4% vs Pass 12 (`1fc34de`); mw_probe parity. Pass 12 (split-aware leaf merge within latest parent bounds): `mw_probe queue` conflicts 148 → 125 (−16%), indexed 457 → 438 (−4%); Go stress parity. Pass 11 (dirty-side delete merging): `mw_probe queue` conflicts/tx drops **0.22 → 0.06 (−72%)** with +16–50% throughput (8×300×8, repeat-2, vs Pass10 `32e6293`); `--bench-mw2 16 300` queue conflicts 362 → 312 and throughput +6%. Pass 15 deferred-free conflict guard: rare 16-writer queue lost rows eliminated (`150/150` probe runs clean, 720k tx), `mw_probe queue` conflicts/tx 0.06 → 0.05, Go stress 0 failures (60 s + 10 s median-of-5), harness retries safe read statuses and `SQLPP_TOO_MANY_SNAPSHOTS` via `sqlpp.IsRetryable`. Pass 16 Windows: `.github/workflows/windows.yml` runs Blood 174 tests, CLI/C ABI/Python drivers, differential smoke and cross-process `mw_probe queue` on Windows x64; `mw_probe.py` now passes the DB path to spawned workers. Pass 17 Windows event waits: lock/sync handoff now wakes immediately via named auto-reset events; Windows cross-process `mw_probe queue` **305 → 633 tx/s (2.08×)** single CI sample, Linux unchanged. `ckpt_probe.py` grows
 one table in batches and times an explicit checkpoint after every second
 batch, showing whether checkpoint time tracks database size or only the pages
@@ -191,7 +191,7 @@ and verifies no lost updates. SQLite3 uses `BEGIN IMMEDIATE`, `busy_timeout=5000
 
 ```sh
 /tmp/sqlpp --bench-app 8 50 2000
-python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 ```
 
 Latest local NVMe run (8 writers × 100 tx, 1,000 µs think inside transaction, 16
@@ -203,7 +203,7 @@ Tmpfs historical (`8 × 50 × 2000 µs`): 3,593 vs 294 tx/s (12.22×), avg 2.18 
 
 ```sh
 /tmp/sqlpp --bench-heavy 16 300 32
-python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
 ```
 
 16 workers × 300 tx × 32 rows/tx on tmpfs historical: `batch_tables` 29,268 vs 24,980 tx/s
@@ -211,7 +211,7 @@ python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tm
 On local NVMe the same harness with `4 × 100 × 16` gave 242/293/247 vs SQLite3
 251/229/220 tx/s (0.96×/1.28×/1.12×) in lane mode; WAL-direct shared default on durable filesystems (introduced
 later; tmpfs now defaults to compact lane staging) measured `--bench-heavy 4 60 16` at **410/433/427 tx/s** vs lane 250/282/249 tx/s.
-See [../BENCHMARKS.md](../BENCHMARKS.md) for raw outputs and caveats.
+See [../docs/BENCHMARKS.md](../docs/BENCHMARKS.md) for raw outputs and caveats.
 
 ## 7) Web samples + k6 load tests vs ordinary SQLite
 
@@ -297,7 +297,7 @@ Details/caveats: [go_stress_bench/README.md](go_stress_bench/README.md).
 ## 8) Differential SQL check
 
 ```sh
-python3 examples/differential_test.py --seed 42 --sqlpp /tmp/sqlpp
+python3 tools/differential_test.py --seed 42 --sqlpp /tmp/sqlpp
 ```
 
 Random deterministic rows/WHERE expressions (including scalar arithmetic/function/CASE
@@ -308,7 +308,7 @@ correlated scalar subqueries, DEFAULT and UPSERT statements compared against SQL
 ## 9) Multi-process durability soak (kill/respawn workers)
 
 ```sh
-SQLPP_LIBRARY=/tmp/libsqlpp.so python3 examples/soak_test.py --workers 8 --seconds 5 --accounts 32 --kill-every 0.4
+SQLPP_LIBRARY=/tmp/libsqlpp.so python3 benchmarks/soak_test.py --workers 8 --seconds 5 --accounts 32 --kill-every 0.4
 ```
 
 Spawns shared-connection workers doing explicit atomic balance transfers with conflict
@@ -326,8 +326,8 @@ soak still passes with exact sum 32,000.
 
 ```sh
 blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
-cc -Iinclude examples/c_api_example.c /tmp/libsqlpp.so -Wl,-rpath,/tmp -o /tmp/c_api_example
-cc -Iinclude examples/c_api_state_example.c /tmp/libsqlpp.so -Wl,-rpath,/tmp -o /tmp/c_api_state_example
+cc -Iinclude examples/c/c_api_example.c /tmp/libsqlpp.so -Wl,-rpath,/tmp -o /tmp/c_api_example
+cc -Iinclude examples/c/c_api_state_example.c /tmp/libsqlpp.so -Wl,-rpath,/tmp -o /tmp/c_api_state_example
 /tmp/c_api_example
 /tmp/c_api_state_example /tmp/sqlpp_state_example.db
 ```
@@ -341,4 +341,4 @@ cc -Iinclude examples/c_api_state_example.c /tmp/libsqlpp.so -Wl,-rpath,/tmp -o 
 - `python/README.md` — Python DB-API 2.0 driver (`python/sqlpp`).
 - `node/README.md` — Node N-API addon + `node/sqlpp.js`.
 - `go/README.md` — Go cgo package `go/sqlpp`.
-- `../BENCHMARKS.md` — full methodology, raw outputs, NVMe/NVMe-encrypted caveats.
+- `../docs/BENCHMARKS.md` — full methodology, raw outputs, NVMe/NVMe-encrypted caveats.

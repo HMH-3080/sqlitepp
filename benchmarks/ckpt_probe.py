@@ -6,7 +6,7 @@ batch, so the output shows whether checkpoint time tracks the database size or
 only the pages changed since the previous checkpoint.
 
 Usage:
-  python3 examples/ckpt_probe.py [--batches 10] [--batch 20000] [--dir DIR]
+  python3 benchmarks/ckpt_probe.py [--batches 10] [--batch 20000] [--dir DIR]
                                  [--row-bytes 190]
 
 On tmpfs the sync calls are nearly free, so the numbers isolate the CPU and

@@ -584,7 +584,7 @@ priv fn shm_publish(e: view Engine) needs { ShmLockSys } {
     }
 }
 
-/// Shared freelist stack capacity (must match `SQLPP_FREE_CAP` in shm_lock.c).
+/// Shared freelist stack capacity (must match `SQLPP_FREE_CAP` in engine/native/shm_lock.c).
 priv const SHM_FREE_CAP: u64 = 65536
 
 /// Returns freelist pages claimed by a transaction that is being rolled back

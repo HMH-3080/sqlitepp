@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Performance and correctness gate for Sqlite++ (stdlib only).
 
-Runs examples/real_workload_bench.py in a fresh temporary directory and fails if:
+Runs benchmarks/real_workload_bench.py in a fresh temporary directory and fails if:
   * the benchmark exits non-zero,
   * Sqlite++ or SQLite3 invariants fail,
   * any worker reports failures,
@@ -18,7 +18,7 @@ passes. Re-calibrate if the workload or CI hardware changes.
 
 Usage:
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-    python3 examples/perf_gate.py --min-rate 600
+    python3 benchmarks/perf_gate.py --min-rate 600
 """
 import argparse
 import json
@@ -29,7 +29,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BENCH = os.path.join(ROOT, "examples", "real_workload_bench.py")
+BENCH = os.path.join(ROOT, "benchmarks", "real_workload_bench.py")
 
 
 def default_dir() -> str:

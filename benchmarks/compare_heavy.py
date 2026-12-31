@@ -10,7 +10,7 @@ SQLite3 uses WAL, synchronous=FULL, wal_autocheckpoint=0, busy_timeout=0 and
 retries immediately on SQLITE_BUSY; forked worker processes mirror Sqlite++'s
 cross-process workers. Parent wall includes worker startup/reap.
 
-Usage: python3 examples/compare_heavy.py [--workers N] [--txns T] [--batch B]
+Usage: python3 benchmarks/compare_heavy.py [--workers N] [--txns T] [--batch B]
     [--sqlpp /tmp/sqlpp]
 """
 import argparse

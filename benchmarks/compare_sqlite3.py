@@ -2,7 +2,7 @@
 """Compare the Sqlite++ multi-writer benchmark with SQLite3 in WAL mode.
 
 Usage:
-    python3 examples/compare_sqlite3.py [--workers N] [--txns T] [--sqlpp PATH]
+    python3 benchmarks/compare_sqlite3.py [--workers N] [--txns T] [--sqlpp PATH]
 
 For each phase (disjoint, ranges, hot) it runs the same schema, seed rows and
 prepared/parameterized `UPDATE ... SET val = ? WHERE id = ?` explicit

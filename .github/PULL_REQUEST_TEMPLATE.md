@@ -22,9 +22,9 @@ Closes #
 
 - [ ] `blood pkg fetch`
 - [ ] `blood check`
-- [ ] `blood lint *.blood`
+- [ ] `blood lint`
 - [ ] `blood test`
-- [ ] Differential SQL tests (`examples/differential_test.py`, seeds 1/7/42/99)
+- [ ] Differential SQL tests (`tools/differential_test.py`, seeds 1/7/42/99)
 - [ ] C ABI build + generated header diff + C examples
 - [ ] Python driver tests
 - [ ] Node addon build + tests
@@ -38,7 +38,7 @@ Notes / benchmark methodology (if applicable):
 - [ ] Focused change with tests added/updated where needed.
 - [ ] Documentation updated (README/DESIGN/BENCHMARKS/ROADMAP/driver docs) if behavior or limits changed.
 - [ ] Entry added to `CHANGELOG.md` under `[Unreleased]` for user-facing changes.
-- [ ] On-disk format changes bump magic/version, update `DESIGN.md`, and include rejection/migration tests.
+- [ ] On-disk format changes bump magic/version, update `docs/DESIGN.md`, and include rejection/migration tests.
 - [ ] No build artifacts, secrets, or unrelated changes committed.
 - [ ] Commits are signed off under the DCO (`git commit -s`).
 - [ ] I have read `CONTRIBUTING.md` and follow the `CODE_OF_CONDUCT.md`.

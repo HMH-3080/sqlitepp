@@ -170,12 +170,12 @@ releases.
   `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md` (private vulnerability
   reporting to hasanmo3080vr@gmail.com), `RELEASING.md`, and GitHub issue/PR
   templates.
-- Performance gate (`examples/perf_gate.py`) and `Performance gate` CI job:
+- Performance gate (`benchmarks/perf_gate.py`) and `Performance gate` CI job:
   stdlib-only catastrophic-regression and invariant guard around the fixed,
   steady-state 20,000-request benchmark with a conservative `--min-rate 600`
   floor (~31% of observed `ubuntu-latest` CI rate, no tight latency SLO).
 - Machine-readable `--json-out` summary and read/write latency split in
-  `examples/real_workload_bench.py`.
+  `benchmarks/real_workload_bench.py`.
 - `main` branch protection: direct pushes and force pushes blocked for everyone
   including admins, PR required with resolved conversations, and all four CI
   checks required (`strict` up-to-date checks, 0 approvals for solo maintainer).
@@ -184,11 +184,11 @@ releases.
   inserts, automatic-rowid inserts with a secondary index, a steady-state
   insert+delete queue, and a mixed run of writers plus point-select readers
   (with a writers-only variant for comparison).
-- `examples/mw_probe.py` (conflicts per transaction for the same workloads plus
+- `benchmarks/mw_probe.py` (conflicts per transaction for the same workloads plus
   `AUTOINCREMENT`, row-count verification, optional `--max-conflicts` gate) and
-  `examples/ckpt_probe.py` (checkpoint time versus database size).
-- `--busy-timeout MS` option for `examples/compare_sqlite3.py` and
-  `examples/compare_heavy.py`; the default `0` keeps the behavior behind the
+  `benchmarks/ckpt_probe.py` (checkpoint time versus database size).
+- `--busy-timeout MS` option for `benchmarks/compare_sqlite3.py` and
+  `benchmarks/compare_heavy.py`; the default `0` keeps the behavior behind the
   recorded results.
 - `--bench-profile` commit breakdown reports `crc`, `wal_write` and `idx_write`
   time spent inside the publish lock (WAL batch checksum/assembly, WAL append,

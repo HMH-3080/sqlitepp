@@ -7,7 +7,7 @@ final account count and balance sum must match the initial state exactly.
 
 Usage:
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-    python3 examples/soak_test.py --workers 8 --seconds 5 --accounts 16
+    python3 benchmarks/soak_test.py --workers 8 --seconds 5 --accounts 16
 """
 import argparse
 import json

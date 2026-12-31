@@ -1,6 +1,6 @@
 /* Minimal C use of the embedded Sqlite++ cdylib:
    blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o libsqlpp.so
-   cc -Iinclude examples/c_api_example.c -L. -lsqlpp -Wl,-rpath,. -o c_api_example
+   cc -Iinclude examples/c/c_api_example.c -L. -lsqlpp -Wl,-rpath,. -o c_api_example
 */
 #include "sqlpp.h"
 #include <stdio.h>

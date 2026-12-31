@@ -43,7 +43,7 @@ Sqlite++ takes the optimistic route:
 
 ## 🚀 Performance highlights
 
-Latest paired benchmarks on one Linux host (12 logical cores, 13 GiB RAM, temp files on `/tmp` tmpfs; full history and methodology in [BENCHMARKS.md](BENCHMARKS.md)).
+Latest paired benchmarks on one Linux host (12 logical cores, 13 GiB RAM, temp files on `/tmp` tmpfs; full history and methodology in [BENCHMARKS.md](docs/BENCHMARKS.md)).
 
 ### Parallel scaling — tmpfs, Pass 5 phase 2 (median-of-3)
 
@@ -74,7 +74,7 @@ Pass 9 lets Snapshot transactions merge same-key secondary-index rowid-list addi
 | ranges (disjoint rows in shared table) | **42,118 tx/s** | 24,738 tx/s | **1.70×** | 0 | 531,797 |
 | hot leaf (different rows, same page) | **33,043 tx/s** | 23,118 tx/s | **1.43×** | 0 | 641,965 |
 
-> **Real-disk check:** repeating this exact `16 × 2000` workload on the local NVMe (encrypted btrfs, full fsync) measured **788 / 668 / 698 tx/s** vs SQLite3 **158 / 159 / 156 tx/s** (**4.20–4.99×**), 0 conflicts; see [BENCHMARKS.md](BENCHMARKS.md) for environment and caveats.
+> **Real-disk check:** repeating this exact `16 × 2000` workload on the local NVMe (encrypted btrfs, full fsync) measured **788 / 668 / 698 tx/s** vs SQLite3 **158 / 159 / 156 tx/s** (**4.20–4.99×**), 0 conflicts; see [BENCHMARKS.md](docs/BENCHMARKS.md) for environment and caveats.
 
 ### Realistic read-modify-write app — 8 workers × 50 tx, 2 ms work inside transaction
 
@@ -110,15 +110,15 @@ SQLite3 holds its single writer lock for the whole transaction including applica
 
 Latest NVMe run (2026-12-30, post-Pass-7/8): FastAPI 16 workers × 3,000 VUs × **60 s** with 10,000 accounts, measured **145,045 requests / 2,351 req/s vs 21,545 / 291 req/s (8.07×)**, avg/p95/max **1.24/2.26/4.74 s vs 9.32/24.18/48.37 s**, 29,382 vs 4,814 orders, 0 failed checks, balance/checkpoint/backup PASS. Express row is the earlier 5 s recorded NVMe run.
 
-Balance conserved (`10,000,000,000` for the 10,000-account FastAPI run), checkpoint during load and backup/restore PASS; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host (this is a contention stress example). Full tables/caveats in [BENCHMARKS.md](BENCHMARKS.md).
+Balance conserved (`10,000,000,000` for the 10,000-account FastAPI run), checkpoint during load and backup/restore PASS; high VU load exceeds the p95<1.5s k6 threshold on the 12-core host (this is a contention stress example). Full tables/caveats in [BENCHMARKS.md](docs/BENCHMARKS.md).
 
-**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, 5,000 accounts / 1,000 products / 5,000 seed orders, mixed reads/order transactions on local NVMe, **60-second window** per engine. Latest NVMe run (2026-12-30, post-Pass-7/8): Sqlite++ **1,706 req/s** (106,123 requests), p50 1.69 s, p95 **2.40 s**, p99 3.72 s, max 5.18 s, retries 4,231, 0 failures, invariants OK vs SQLite3 Go 291 req/s (20,255 requests), p50 7.13 s, p95 27.88 s, p99 40.56 s, max 67.97 s = **5.86× throughput / 11.62× lower p95 / 13.11× lower max**. Previous 2026-12-28 run recorded 857 vs 322 (2.67×); earlier 2026-12-27 975 vs 325 (3.00×); run-to-run NVMe spread is ~±7–15% on this noisy encrypted host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised paired 20k tmpfs mixed throughput ~2.0× (on the earlier 100/100/500 dataset). See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](BENCHMARKS.md).
+**Go direct stress (no HTTP layer):** 16 writers × 3,000 client goroutines, 5,000 accounts / 1,000 products / 5,000 seed orders, mixed reads/order transactions on local NVMe, **60-second window** per engine. Latest NVMe run (2026-12-30, post-Pass-7/8): Sqlite++ **1,706 req/s** (106,123 requests), p50 1.69 s, p95 **2.40 s**, p99 3.72 s, max 5.18 s, retries 4,231, 0 failures, invariants OK vs SQLite3 Go 291 req/s (20,255 requests), p50 7.13 s, p95 27.88 s, p99 40.56 s, max 67.97 s = **5.86× throughput / 11.62× lower p95 / 13.11× lower max**. Previous 2026-12-28 run recorded 857 vs 322 (2.67×); earlier 2026-12-27 975 vs 325 (3.00×); run-to-run NVMe spread is ~±7–15% on this noisy encrypted host. Composite prefix join micro read dropped 151 µs → **17.7 µs**; the later read-path pass (`perf/read-gap`) cut the benchmark join query from 520→51 µs at 10k orders and raised paired 20k tmpfs mixed throughput ~2.0× (on the earlier 100/100/500 dataset). See [examples/go_stress_bench/README.md](examples/go_stress_bench/README.md) and [BENCHMARKS.md](docs/BENCHMARKS.md).
 
 **Python mixed OLTP (NVMe, 12 workers × 60 s, startup-excluded):** latest 2026-12-30 run measured Sqlite++ **1,552 vs 343 req/s (4.52×)** (93,208 vs 20,684 requests), combined p50/p95 7.93/16.72 ms vs 3.74/95.46 ms, write p95 16.95 ms vs 432.97 ms, retries 91 vs 0, failures 0, invariants OK; previous 2026-12-28 was 1,074 vs 276 (3.89×), P1c 1,104 vs 306 (3.61×). See [examples/README.md](examples/README.md).
 
 ### Realistic mixed OLTP + analytics workload — `/tmp` tmpfs (steady-state, startup-excluded)
 
-`examples/real_workload_bench.py`: 4 worker processes for **60 seconds** each
+`benchmarks/real_workload_bench.py`: 4 worker processes for **60 seconds** each
 (55% point/join/correlated-subquery/grouped-scan reads, 45% explicit order
 transactions with balance+stock updates and insert; 5,000 accounts / 1,000
 products / 5,000 seeded orders; the orders table grows during the run),
@@ -150,8 +150,8 @@ moved tmpfs mixed to 1.15× SQLite3 (max latency still shows checkpoint spikes,
 127.5 ms vs 64.4 ms). On durable
 NVMe FULL-fsync workloads Sqlite++ wins throughput and tail latency (historical
 pre-fix NVMe numbers: 924 vs 383 req/s / 2.41×, startup time included — see
-[BENCHMARKS.md](BENCHMARKS.md) for full methodology and caveats).
-CI enforces a catastrophic-regression guard via `examples/perf_gate.py
+[BENCHMARKS.md](docs/BENCHMARKS.md) for full methodology and caveats).
+CI enforces a catastrophic-regression guard via `benchmarks/perf_gate.py
 --min-rate 600` (the enlarged default dataset measured ~3,100 req/s locally on a
 single gate run; the threshold remains a conservative noise-tolerant floor).
 
@@ -184,9 +184,9 @@ All runs: **0 HTTP failures**, balance conserved, checkpoint during traffic `Don
 blood build sqlpp.main -o /tmp/sqlpp
 
 # Engine-level paired comparisons
-python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
-python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
-python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
 
 # Web samples (Sqlite++ and ordinary SQLite equivalents)
 blood build sqlpp --emit cdylib -o /tmp/libsqlpp.so
@@ -199,7 +199,7 @@ python3 examples/web/loadtest.py --app fastapi --python /path/to/venv/bin/python
 
 - Numbers are tmpfs, single sample, 16 workers on 12 logical cores; includes process spawn/HTTP overhead.
 - SQLite3 runs `synchronous=FULL`, `wal_autocheckpoint=0` (engine tests) and `busy_timeout=0` with immediate retry; SQLite's "conflicts" are lock retries, not Sqlite++ stale-snapshot conflicts.
-- Web load-test servers use synchronous Python/Node handlers and app-level retry loops; SQLite apps use `busy_timeout=5000`. Real-disk results (fsync-dominated, noisy on this host) are recorded in [BENCHMARKS.md](BENCHMARKS.md).
+- Web load-test servers use synchronous Python/Node handlers and app-level retry loops; SQLite apps use `busy_timeout=5000`. Real-disk results (fsync-dominated, noisy on this host) are recorded in [BENCHMARKS.md](docs/BENCHMARKS.md).
 
 </details>
 
@@ -212,8 +212,8 @@ python3 examples/web/loadtest.py --app fastapi --python /path/to/venv/bin/python
 blood build sqlpp.main -o sqlpp
 
 ./sqlpp app.db "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES (1, 'Alice'); SELECT * FROM users;"
-./sqlpp app.db < examples/demo.sql          # schema/indexes/joins/aggregates/subqueries/VACUUM
-./sqlpp --repl notes.db < examples/repl_demo.txt
+./sqlpp app.db < examples/sql/demo.sql          # schema/indexes/joins/aggregates/subqueries/VACUUM
+./sqlpp --repl notes.db < examples/sql/repl_demo.txt
 ./sqlpp --bench                            # single-process timed stages
 ./sqlpp --bench-writers 16 2000            # cross-process optimistic writers
 ```
@@ -221,7 +221,7 @@ blood build sqlpp.main -o sqlpp
 ```sh
 # Run all checks
 blood check
-blood lint *.blood
+blood lint
 blood test          # 135 Blood tests
 
 # Stateful C ABI library + header
@@ -253,21 +253,21 @@ node --test node/test/sqlpp.test.mjs
 - Optimistic multi-writer commits (`Snapshot` / `Serializable`), first-committer page validation, Snapshot leaf merge for disjoint inline row updates/inserts and dirty-side deletes on a shared leaf (including commits whose only page-0 change is the free-list head, Pass 10), and Pass 9 commutative merges: same-key inline secondary-index rowid-list additions and single-row PK-equality additive integer `UPDATE` deltas guarded by exact dirty-row bytes and simple `CHECK` bounds (`Serializable` and complex/FK/indexed cases stay conflict-strict).
 - Main-file checksum sidecar (`-sum`, per-page CRC), poisoned-handle state on IO failures, directory fsync on open.
 - Online/incremental checkpoint at the oldest active snapshot horizon, compact WAL tail + consolidated lane file, snapshot-epoch lane GC, global WAL quota with try-lock elected automatic checkpoint (default 64 MiB). Checkpoint materializes horizon pages outside the main lock (`-sum` updated incrementally from written pages, tables checksummed), then takes the lock only for the `(H0, H]` delta + fsync + WAL reset; `.stats` reports `ckpt_lock_ns`.
-- **Pass 17 Windows event-driven lock waits (2026-12-31):** Windows shared engines now use canonical-path-hashed named auto-reset events for commit-lock handoff (`SetEvent`/`WaitForSingleObject`) and group-sync wakeups instead of fixed 10 ms `Sleep` polling, with polling fallback when event registration is unavailable. Windows cross-process `mw_probe queue` **305 → 633 tx/s (2.08×)** single CI sample; Linux futex paths unchanged. See [BENCHMARKS.md](BENCHMARKS.md) Pass 17.
-- **Pass 16 Blood 0.0.28 + Windows x64 support (2026-12-30):** upgraded pinned Blood toolchain to **0.0.28** (Windows x86_64 archive, per-OS `Ffi.linux`/`Ffi.windows`); shared-memory sidecars now map by path (`sqlpp_shm_map_path`, Win32 `CreateFileMappingW`/`MapViewOfFile` on Windows), with Win32 PID-liveness (`OpenProcess`), `BCryptGenRandom`, QueryPerformanceCounter timers, polling lock/sync waits and `bcrypt` link libs. C ABI examples are portable; Windows CI runs **174/174** Blood tests, CLI build, differential SQL smoke, Python 24 tests, C examples and cross-process `mw_probe queue`. Node/Go Windows driver packaging remains next. See [BENCHMARKS.md](BENCHMARKS.md) Pass 16.
-- **Pass 15 stability correctness hardening (2026-12-30):** shared mode now conflicts when a transaction frees a page modified after its snapshot, closing a rare 16-writer queue lost-row/`DELETE rowcount=0` bug caused by deferred FREE stamping overwriting newer rows while the merged sibling kept stale contents. Deterministic shared regression test added (**174 Blood tests**); 16-process queue probe **150/150** runs clean (720k tx), Go stress 60 s + median-of-5 10 s **0 failures**, `mw_probe` all workloads PASS (`queue` conflicts/tx **0.06 → 0.05**), and Go stress now retries typed retryable reads plus `SQLPP_TOO_MANY_SNAPSHOTS` via `sqlpp.IsRetryable`. See [BENCHMARKS.md](BENCHMARKS.md) Pass 15.
-- **Pass 14 experimental trade-off (2026-12-30):** table-leaf `la_full` overflow split merge cuts Go stress retries **63%** and p99 **7%** but costs ~7% throughput (split work inside commit lock); kept experimental, not a default throughput win. 173 Blood tests. See [BENCHMARKS.md](BENCHMARKS.md) Pass 14.
-- **Pass 13 right-sibling redirect (2026-12-30):** when dirty additions exceed the left leaf's new parent separator after a competing split, merge routes them into the latest right sibling leaf (bounds/duplicate/fit checked) without rewriting the parent or changing page layout; publish includes the extra page only for redirected merges. Go stress (median-of-3): throughput **+3.4%**, retries **−9.7%**, p95 **−19%**, p99 **−5%**, 0 failures. 172 Blood tests. See [BENCHMARKS.md](BENCHMARKS.md) Pass 13.
-- **Pass 12 split-aware leaf merge (2026-12-30):** `insert_rec` records parent hints; when a competing commit splits a leaf, unchanged dirty base keys that moved to the new sibling are dropped as long as every merged key stays inside the latest parent separator range (root splits and out-of-range additions still conflict; page layout unchanged). `mw_probe queue` conflicts **148 → 125 (−16%)**, indexed −4%; Go stress parity with invariants exact. 171 Blood tests. See [BENCHMARKS.md](BENCHMARKS.md) Pass 12.
-- **Pass 11 dirty-side delete merging (2026-12-30):** `btree_delete` records per-leaf delete intents so a transaction deleting old queue rows can merge with concurrent disjoint inserts/updates on the same leaf when latest still has those keys unchanged; delete/update races, latest-side deletes and split-moved keys still conflict. `mw_probe queue` conflicts/tx **0.22 → 0.06 (−72%)** with **+16–50%** throughput; `--bench-mw2 16 300` queue conflicts **362 → 312 (−14%)**, throughput **+6%**. 169 Blood tests. See [BENCHMARKS.md](BENCHMARKS.md) Pass 11.
-- **Pass 10 freelist-only page-0 merge relaxation (2026-12-30):** leaf merge is no longer blocked when a competing commit rewrote catalog page 0 *only* in its free-list head (bytes 8..16); DDL/VACUUM/structural page-0 rewrites still conflict (VACUUM bumps a trailing page-0 marker when catalog padding allows). `mw_probe` ins_indexed conflicts/tx **0.32 → 0.18 (−44%)**; hot Python mixed retries **−42%** (+5–6% req/s); Go stress/bench-mw2 parity. Split-shape/coalescing prototypes were reverted after intermittent queue row loss. 167 Blood tests. See [BENCHMARKS.md](BENCHMARKS.md) Pass 10.
-- **Pass 9 hot-key commutative merges/retry observability (2026-12-30):** `btree_merge_leaf_values` same-key merge now union-adds sorted inline secondary-index rowid lists (pure additions, disjoint rowids; removals/overlap/overflow conflict) and applies recorded additive integer row deltas (`SET c = c ± ? WHERE pk = ?`, non-indexed integer column, no FKs, simple CHECK bounds intersected, exact dirty-row equality) for Snapshot transactions; savepoint rollback restores delta/index-leaf state and Serializable stays page-level. Hot delta bench (`--bench-writers 16 2000 delta`) conflicts **71,241 → 0**, attempts **103,241 → 32,000**, p99 **15.7 → 8.3 ms**; hot-account transfer soak (8×3 s, 2 accounts) **20.9k → 101.5k commits (4.85×)**, **17,122 → 0 conflicts**, exact sum. `--bench-writers` now prints per-tx p50/p99 and includes `delta`. 166 Blood tests. See [BENCHMARKS.md](BENCHMARKS.md) Pass 9.
+- **Pass 17 Windows event-driven lock waits (2026-12-31):** Windows shared engines now use canonical-path-hashed named auto-reset events for commit-lock handoff (`SetEvent`/`WaitForSingleObject`) and group-sync wakeups instead of fixed 10 ms `Sleep` polling, with polling fallback when event registration is unavailable. Windows cross-process `mw_probe queue` **305 → 633 tx/s (2.08×)** single CI sample; Linux futex paths unchanged. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 17.
+- **Pass 16 Blood 0.0.28 + Windows x64 support (2026-12-30):** upgraded pinned Blood toolchain to **0.0.28** (Windows x86_64 archive, per-OS `Ffi.linux`/`Ffi.windows`); shared-memory sidecars now map by path (`sqlpp_shm_map_path`, Win32 `CreateFileMappingW`/`MapViewOfFile` on Windows), with Win32 PID-liveness (`OpenProcess`), `BCryptGenRandom`, QueryPerformanceCounter timers, polling lock/sync waits and `bcrypt` link libs. C ABI examples are portable; Windows CI runs **174/174** Blood tests, CLI build, differential SQL smoke, Python 24 tests, C examples and cross-process `mw_probe queue`. Node/Go Windows driver packaging remains next. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 16.
+- **Pass 15 stability correctness hardening (2026-12-30):** shared mode now conflicts when a transaction frees a page modified after its snapshot, closing a rare 16-writer queue lost-row/`DELETE rowcount=0` bug caused by deferred FREE stamping overwriting newer rows while the merged sibling kept stale contents. Deterministic shared regression test added (**174 Blood tests**); 16-process queue probe **150/150** runs clean (720k tx), Go stress 60 s + median-of-5 10 s **0 failures**, `mw_probe` all workloads PASS (`queue` conflicts/tx **0.06 → 0.05**), and Go stress now retries typed retryable reads plus `SQLPP_TOO_MANY_SNAPSHOTS` via `sqlpp.IsRetryable`. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 15.
+- **Pass 14 experimental trade-off (2026-12-30):** table-leaf `la_full` overflow split merge cuts Go stress retries **63%** and p99 **7%** but costs ~7% throughput (split work inside commit lock); kept experimental, not a default throughput win. 173 Blood tests. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 14.
+- **Pass 13 right-sibling redirect (2026-12-30):** when dirty additions exceed the left leaf's new parent separator after a competing split, merge routes them into the latest right sibling leaf (bounds/duplicate/fit checked) without rewriting the parent or changing page layout; publish includes the extra page only for redirected merges. Go stress (median-of-3): throughput **+3.4%**, retries **−9.7%**, p95 **−19%**, p99 **−5%**, 0 failures. 172 Blood tests. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 13.
+- **Pass 12 split-aware leaf merge (2026-12-30):** `insert_rec` records parent hints; when a competing commit splits a leaf, unchanged dirty base keys that moved to the new sibling are dropped as long as every merged key stays inside the latest parent separator range (root splits and out-of-range additions still conflict; page layout unchanged). `mw_probe queue` conflicts **148 → 125 (−16%)**, indexed −4%; Go stress parity with invariants exact. 171 Blood tests. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 12.
+- **Pass 11 dirty-side delete merging (2026-12-30):** `btree_delete` records per-leaf delete intents so a transaction deleting old queue rows can merge with concurrent disjoint inserts/updates on the same leaf when latest still has those keys unchanged; delete/update races, latest-side deletes and split-moved keys still conflict. `mw_probe queue` conflicts/tx **0.22 → 0.06 (−72%)** with **+16–50%** throughput; `--bench-mw2 16 300` queue conflicts **362 → 312 (−14%)**, throughput **+6%**. 169 Blood tests. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 11.
+- **Pass 10 freelist-only page-0 merge relaxation (2026-12-30):** leaf merge is no longer blocked when a competing commit rewrote catalog page 0 *only* in its free-list head (bytes 8..16); DDL/VACUUM/structural page-0 rewrites still conflict (VACUUM bumps a trailing page-0 marker when catalog padding allows). `mw_probe` ins_indexed conflicts/tx **0.32 → 0.18 (−44%)**; hot Python mixed retries **−42%** (+5–6% req/s); Go stress/bench-mw2 parity. Split-shape/coalescing prototypes were reverted after intermittent queue row loss. 167 Blood tests. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 10.
+- **Pass 9 hot-key commutative merges/retry observability (2026-12-30):** `btree_merge_leaf_values` same-key merge now union-adds sorted inline secondary-index rowid lists (pure additions, disjoint rowids; removals/overlap/overflow conflict) and applies recorded additive integer row deltas (`SET c = c ± ? WHERE pk = ?`, non-indexed integer column, no FKs, simple CHECK bounds intersected, exact dirty-row equality) for Snapshot transactions; savepoint rollback restores delta/index-leaf state and Serializable stays page-level. Hot delta bench (`--bench-writers 16 2000 delta`) conflicts **71,241 → 0**, attempts **103,241 → 32,000**, p99 **15.7 → 8.3 ms**; hot-account transfer soak (8×3 s, 2 accounts) **20.9k → 101.5k commits (4.85×)**, **17,122 → 0 conflicts**, exact sum. `--bench-writers` now prints per-tx p50/p99 and includes `delta`. 166 Blood tests. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 9.
 - **Pass 8 phase 2 resource limits/backpressure:** snapshot registry expanded to 16,384 shm slots (1,024 file fallback) with `Error.TooManySnapshots`; configurable transaction dirty-page and database page quotas (`set_tx_quota_pages`/`set_page_quota_pages`, C ABI/Python/Node/Go) reject over-quota commits with `Error.Quota`/`SQLPP_QUOTA` after clean snapshot/free-claim release; `.stats` exposes quota settings and `snapshot_capacity`.
 - **Pass 8 phase 1 online backup:** `Db.backup_to`/C ABI/driver `backup()` pins a read snapshot and streams pages + checksum sidecar to temporary files then atomically renames them, so backup works while other connections have active read/write transactions (no checkpoint/idle-horizon requirement).
-- **Pass 7 phase 2 framed page compression:** PackBits RLE page frames (raw fallback) now back lane staging (`LANE_VERSION` 3; logical quota/API bytes preserved separately) and WAL-direct format-2 `KIND_PAGE` payloads (legacy format 0/1 raw WAL still replays). tmpfs 10 s lane bytes **49→13 MB**, run dir **~73→41 MB** (~3% short-run CPU cost); paired 60 s mixed **2,604 vs 2,266 req/s = 1.15× SQLite3 WAL**, max latency **29.4 vs 66.3 ms**. See [BENCHMARKS.md](BENCHMARKS.md) Pass 7 phase 2.
-- **Pass 7 phase 1 checkpoint/allocator/lane GC:** connection-local reuse of shared page-id batches removes 32-id sparse gaps (60 s main file 518→38 MB), global lane-byte footprint in shm makes the auto-checkpoint quota global across writers, and lane GC runs lock-free/deferred instead of truncating ~50 MB lanes under the main lock (60 s max latency 131→31 ms; paired vs SQLite3 1.13× with max 39.6 vs 49.0 ms). See [BENCHMARKS.md](BENCHMARKS.md) Pass 7 phase 1.
-- **Pass 6 read/CPU caches:** connection-local parsed-statement ring cache for `Db.exec`/`exec_script`, version-validated catalog cache reused across session and explicit transactions (no per-transaction catalog decode/CHECK re-parse), and streaming single-table GROUP BY aggregation over raw B-tree leaf pages with a reusable selected-column row decoder; mixed tmpfs 60 s **1.15×** SQLite3 WAL (was 0.66×). See [BENCHMARKS.md](BENCHMARKS.md) Pass 6.
-- **Lock-free snapshots + shortened commit hull (Pass 5):** CAS snapshot slots with epoch/checkpoint guards, lock-free `begin_read`/`begin_write` fast paths when current, a 256-entry shm commit ring + seqlock-published `(last_txid, wal_end)` frontier, prebuilt WAL page batches outside the publish lock, and a best-effort deferred WAL-index sidecar (WAL is authoritative on recovery). See [BENCHMARKS.md](BENCHMARKS.md) Pass 5 for G2 numbers.
+- **Pass 7 phase 2 framed page compression:** PackBits RLE page frames (raw fallback) now back lane staging (`LANE_VERSION` 3; logical quota/API bytes preserved separately) and WAL-direct format-2 `KIND_PAGE` payloads (legacy format 0/1 raw WAL still replays). tmpfs 10 s lane bytes **49→13 MB**, run dir **~73→41 MB** (~3% short-run CPU cost); paired 60 s mixed **2,604 vs 2,266 req/s = 1.15× SQLite3 WAL**, max latency **29.4 vs 66.3 ms**. See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 7 phase 2.
+- **Pass 7 phase 1 checkpoint/allocator/lane GC:** connection-local reuse of shared page-id batches removes 32-id sparse gaps (60 s main file 518→38 MB), global lane-byte footprint in shm makes the auto-checkpoint quota global across writers, and lane GC runs lock-free/deferred instead of truncating ~50 MB lanes under the main lock (60 s max latency 131→31 ms; paired vs SQLite3 1.13× with max 39.6 vs 49.0 ms). See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 7 phase 1.
+- **Pass 6 read/CPU caches:** connection-local parsed-statement ring cache for `Db.exec`/`exec_script`, version-validated catalog cache reused across session and explicit transactions (no per-transaction catalog decode/CHECK re-parse), and streaming single-table GROUP BY aggregation over raw B-tree leaf pages with a reusable selected-column row decoder; mixed tmpfs 60 s **1.15×** SQLite3 WAL (was 0.66×). See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 6.
+- **Lock-free snapshots + shortened commit hull (Pass 5):** CAS snapshot slots with epoch/checkpoint guards, lock-free `begin_read`/`begin_write` fast paths when current, a 256-entry shm commit ring + seqlock-published `(last_txid, wal_end)` frontier, prebuilt WAL page batches outside the publish lock, and a best-effort deferred WAL-index sidecar (WAL is authoritative on recovery). See [BENCHMARKS.md](docs/BENCHMARKS.md) Pass 5 for G2 numbers.
 - **Shared commit staging (adaptive default):** on durable filesystems shared commits default to WAL-direct framed page records (PackBits RLE-compressed with 8-byte frame header when smaller, raw fallback; `WAL_FORMAT_VERSION` 2 still reads legacy format 0/1 raw records) covered by one group WAL fsync; on memory-backed filesystems (tmpfs/ramfs) they default to compact lane staging (`LANE_VERSION` 3 frames, logical quota accounting preserved, 56-byte WAL lane records) to minimize lock hold time. `Engine.set_wal_direct` / `SQLPP_WAL_DIRECT=1|0` overrides. Recent commits are mirrored in a shm ring and the published frontier is seqlock-protected, so refresh/begin paths avoid file syscalls; WAL-index sidecar writes are deferred outside the publish lock and WAL is authoritative on recovery. Process-shared hybrid spin/futex lock (`-shm` expanded snapshot registry 16,384 slots + 1,024-slot file fallback, shared freelist/returned-page stacks, lane-bytes counter, commit ring/checkpoint state; shm layout magic bumped, 1,260,000 bytes) with flock fallback on virtual FS; shared freed pages are linked and published under the commit lock instead of as validated page-0 writes.
 - **Explicit cross-process leader/follower WAL group commit**: writers register WAL ends under the publish lock; one elected process fsyncs for all pending writers and wakes followers via a shm futex; sync failures poison callers; checkpoints flush pending WAL durability before rotating the WAL inode. Dead-owner recovery treats zombie PIDs as dead (`/proc/<pid>/stat` state `Z`). Sync modes are configurable via Engine/Db/C ABI/Python (`FULL` default, `NORMAL` skips per-commit WAL fsync, `OFF` skips commit fsyncs; checkpoints still sync main/WAL/sum); `--bench-profile` reports per-stage commit breakdown (lane write/sync, lock, refresh, publish, WAL sync).
 
@@ -287,7 +287,7 @@ node --test node/test/sqlpp.test.mjs
 - **Node** N-API addon + synchronous wrapper (`node/sqlpp.js`): `connect`, prepared statements, transactions, backup/checkpoint, `lastInsertRowid()`, `Date` parameter adapter, error classes.
 - **Go** cgo package (`go/sqlpp`): `Open/Run/Query/Prepare`, transactions, materialized `Rows`/`Scan`, `LastInsertRowid()`, `time.Time` bind/scan adapters, typed errors.
 - Interactive CLI/REPL with `.tables`, `.schema`, `.stats`, `.integrity_check`, `.dump`, `.backup`, `.restore`, `.checkpoint`.
-- Benchmark harnesses + differential SQL test + web samples with k6 + multi-process kill/respawn soak harness (`examples/soak_test.py`).
+- Benchmark harnesses + differential SQL test + web samples with k6 + multi-process kill/respawn soak harness (`benchmarks/soak_test.py`).
 
 <details>
 <summary><b>Detailed limits & roadmap gaps</b></summary>
@@ -296,7 +296,7 @@ node --test node/test/sqlpp.test.mjs
 - **Not supported yet:** recursive CTEs; `CREATE VIEW` column lists; binary CAT8 and earlier databases (CAT9 magic bumped for FK delete actions + strict type catalog metadata; no migration yet); deferred FKs and `ON UPDATE` FK actions; table-level composite `UNIQUE(...)`/`PRIMARY KEY(...)` declarations (use `CREATE UNIQUE INDEX` / single-column PK); correlated compound/set-operation subqueries; `alias.*`; `ALTER TABLE DROP COLUMN` on PK/indexed/FK/CHECK-referenced columns; placeholders in identifiers/DDL; SQLite byte-format compatibility; multi-node/distributed.
 - **Driver limits:** rows materialized on first step; synchronous Python/Node/Go APIs; Python/Node/Go drivers cache prepared statements (64 per connection/db; explicit prepared statements also available). Type adapters are driver-specific: Python binds `uuid.UUID`/`decimal.Decimal`/`datetime`/`date`/`time`, Node binds `Date`, and Go binds/scans `time.Time`; other strict types (BOOLEAN/UUID/date-time/JSON/DECIMAL) pass as canonical text unless a native adapter exists, and the C ABI keeps the five basic value types with documented canonical-text handling for the new types. UPDATE/aggregate expression rules follow the SQL subset above.
 - **Durability/performance:** benchmarks include tmpfs and cautious local encrypted-btrfs NVMe (single-sample); `NORMAL`/`OFF` sync modes trade power-loss durability for speed (only `FULL` is power-loss-safe; checkpoints still sync), and WAL-direct shared commits grow the WAL by framed page records until checkpoint (64 MiB default quota); memory-backed filesystems default to compact lane records while durable disks keep WAL-direct. `backup_to` pins a read snapshot and streams the latest committed state to a standalone binary main file plus `<dest>-sum` sidecar at that snapshot, so other connections may keep reading and writing while the backup runs (only the calling connection must be outside a session transaction). `.integrity_check` verifies catalog/table-row/index-tree consistency including nested composite indexes but is not a full page-fault/checkpoint staleness audit; snapshot capacity is 16,384 slots in shm (1,024-slot file fallback) with a typed `TooManySnapshots` error at exhaustion; per-transaction dirty-page and logical database-page quotas are configurable (`set_tx_quota_pages`/`set_page_quota_pages`, 0 disables) and reject over-quota commits with typed `Quota`/`SQLPP_QUOTA` while releasing the transaction cleanly. Each connection keeps a persistent 512-page version-validated LRU cache across statements/transactions, a bounded parsed-statement cache for `Db.exec`/`exec_script`, and a version-validated catalog cache reused across transactions (no cross-process shared page cache or deeper cost-based plan cache yet). Commutative same-key merge is deliberately narrow: Snapshot only, inline index rowid lists (no removals/overlap/overflow) and additive integer single-assignment PK-equality UPDATEs with no FK constraints, an unindexed target column, no RETURNING, and only simple CHECK bounds; structural leaf/root splits, catalog/freelist/DDL writes, DELETE, non-additive assignments, complex CHECKs and Serializable transactions still conflict and retry. Read-path work adds correlated outer-column index planning, ordered PK-join LIMIT early stop, single-INT hash GROUP BY/simple-column aggregate fast paths with raw leaf-page streaming, simple single-table SELECT fast path, B-tree leaf point/scan/insert fast paths, unchanged-index UPDATE skipping, selected-column row decoding, and Python driver schema-version metadata caching + packed row fetch. On the read-heavy mixed workload Pass 7 phase 2 holds **1.15× SQLite3 WAL on 60 s tmpfs** (2,604 vs 2,266 req/s), with max latency **29.4 vs 66.3 ms** (previously 127 ms vs 64 ms) and the 60 s main file **38 MB** (was 518 MB before phase 1) via allocator batch reuse, global lane quota accounting, deferred lock-free lane GC and framed RLE page compression for lane/WAL-direct payloads (10 s lane bytes ~4× smaller, run dir ~1.8× smaller).
-- **Scope:** single-server embedded database. See [DESIGN.md](DESIGN.md) for architecture, file formats, protocol and detailed limitations; [BENCHMARKS.md](BENCHMARKS.md) for full results and caveats.
+- **Scope:** single-server embedded database. See [DESIGN.md](docs/DESIGN.md) for architecture, file formats, protocol and detailed limitations; [BENCHMARKS.md](docs/BENCHMARKS.md) for full results and caveats.
 
 </details>
 
@@ -373,18 +373,20 @@ sqlpp_close(conn);
 
 | Path | What it contains |
 |---|---|
-| `engine.blood`, `wal.blood` | page store, versions/snapshots, optimistic commit, checkpoint/GC, locks, lane staging, WAL v2 codec |
-| `storage.blood`, `btree.blood` | row/catalog/overflow codecs, `CAT9`/`TMET`, ordered B+tree |
-| `sql.blood`, `db.blood` | SQL lexer/parser/prepared AST, execution, transactions, drivers-facing `Db` |
-| `main.blood`, `bench.blood` | CLI/REPL and benchmark harnesses |
-| `c_api.blood`, `c_api_state.blood` | one-shot `sqlpp_query` + stateful C ABI |
+| `engine/` | page store, versions/snapshots, optimistic commit, checkpoint/GC, locks, lane staging, WAL v2 codec, row/catalog/overflow codecs, B+tree; `engine/native/shm_lock.c` portable Linux/Windows shim |
+| `sql/` | SQL lexer/parser/prepared AST, execution, transactions, drivers-facing `Db`, temporal/JSON/decimal helpers |
+| `api/` | one-shot `sqlpp_query` + stateful C ABI |
+| `cli/` | CLI/REPL and benchmark harnesses |
 | `python/`, `node/`, `go/sqlpp/` | Python DB-API, Node N-API/addon JS wrapper, Go cgo package |
-| `examples/`, `examples/web/` | CLI/demo scripts, comparison harnesses, FastAPI/Express samples, k6 load tests + SQLite equivalents |
+| `include/sqlpp.h` | generated stable C ABI header |
+| `examples/` | C ABI examples (`examples/c/`), SQL demos (`examples/sql/`), web samples (`examples/web/`), Go stress bench (`examples/go_stress_bench/`) |
+| `benchmarks/` | performance/invariant harnesses (`perf_gate.py`, `real_workload_bench.py`, comparisons, `mw_probe.py`, `ckpt_probe.py`, `soak_test.py`) |
+| `tools/` | differential SQL harness (`differential_test.py`) |
+| `docs/` | `DESIGN.md`, `BENCHMARKS.md`, `RELEASING.md`, release roadmap/plan docs |
 | `site/` | Astro landing page and benchmark explorer (deployed to GitHub Pages, built by `.github/workflows/deploy-pages.yml`) |
-| `*_tests.blood` | 135 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API/prepared runtime) |
-| `.github/` | CI workflow (`ci.yml`), issue templates, pull request template, Pages deploy |
-| `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `RELEASING.md`, `CODE_OF_CONDUCT.md` | License, release history, contribution workflow, vulnerability disclosure, release process, community standards |
-| `DESIGN.md`, `BENCHMARKS.md` | architecture/file formats/limits and full benchmark history/methodology |
+| `engine/*_tests.blood`, `sql/*_tests.blood`, `api/*_tests.blood`, `cli/*_tests.blood` | 174 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API/prepared runtime) |
+| `.github/` | CI workflows (`ci.yml`, `windows.yml`), issue templates, pull request template, Pages deploy |
+| `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md` | License, release history, contribution workflow, vulnerability disclosure, community standards |
 
 ### CLI commands
 
@@ -402,14 +404,14 @@ sqlpp_close(conn);
 
 ## 📚 Documentation
 
-- [DESIGN.md](DESIGN.md) — on-disk formats, protocol, concurrency/checkpoint design, limitations.
-- [BENCHMARKS.md](BENCHMARKS.md) — full benchmark methodology, raw results, SQLite3 comparisons, real-disk caveats.
+- [DESIGN.md](docs/DESIGN.md) — on-disk formats, protocol, concurrency/checkpoint design, limitations.
+- [BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark methodology, raw results, SQLite3 comparisons, real-disk caveats.
 - [examples/README.md](examples/README.md) — walkthroughs and latest benchmark/load-test tables.
 - [examples/web/README.md](examples/web/README.md) — FastAPI/Express samples, SQLite equivalents, k6 load tests.
 - [python/README.md](python/README.md) · [node/README.md](node/README.md) · [go/README.md](go/README.md) — driver docs.
 - [CHANGELOG.md](CHANGELOG.md) — release history and notable changes.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — branch/PR workflow, development setup, testing, and commit rules.
-- [RELEASING.md](RELEASING.md) — versioning policy and release checklist.
+- [RELEASING.md](docs/RELEASING.md) — versioning policy and release checklist.
 - [SECURITY.md](SECURITY.md) — private vulnerability reporting and disclosure policy.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — community standards.
 

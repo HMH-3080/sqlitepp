@@ -8,7 +8,7 @@ Package {
     ffi: Ffi {
         symbols: ["sqlpp_*", "SQLPP_*"]
         common: Link {
-            c_sources: ["shm_lock.c"]
+            c_sources: ["engine/native/shm_lock.c"]
             c_flags: ["-std=c11"]
         }
         linux: Link {

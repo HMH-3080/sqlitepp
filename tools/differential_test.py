@@ -2,7 +2,7 @@
 """Differential SQL test: run identical schema/data/queries against Sqlite++
 and SQLite3 and compare result rows.
 
-Usage: python3 examples/differential_test.py [--seed N] [--sqlpp /tmp/sqlpp]
+Usage: python3 tools/differential_test.py [--seed N] [--sqlpp /tmp/sqlpp]
 """
 import argparse
 import os
