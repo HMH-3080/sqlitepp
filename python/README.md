@@ -1,10 +1,14 @@
 # Sqlite++ Python driver (DB-API 2.0)
 
-Build the native library, then point `SQLPP_LIBRARY` at it:
+Release wheels (`sqlpp-<version>-py3-none-linux_x86_64.whl` /
+`sqlpp-<version>-py3-none-win_amd64.whl`) bundle the native library; install
+one with `python -m pip install <wheel>` (generic Linux tag, not on PyPI yet).
+
+For a source checkout, build the native library and point `SQLPP_LIBRARY` at it:
 
 ```sh
 blood build sqlpp --emit cdylib -o /tmp/libsqlpp.so
-PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so python3 ... 
+PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so python3 ...
 ```
 
 Example:

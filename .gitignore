@@ -1,5 +1,7 @@
 .blood/
 /sqlpp
+/dist/
+/build/
 
 __pycache__/
 *.pyc

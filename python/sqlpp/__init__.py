@@ -133,15 +133,23 @@ def _find_library() -> str:
         return env
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
-        os.path.join(here, "libsqlpp.so"),
-        os.path.join(here, "sqlpp", "libsqlpp.so"),
-        os.path.abspath(os.path.join(here, "..", "..", "libsqlpp.so")),
-        "/tmp/libsqlpp.so",
+        os.path.join(here, name)
+        for name in ("libsqlpp.so", "libsqlpp.dylib", "libsqlpp.dll", "sqlpp.dll")
     ]
+    candidates.extend(
+        [
+            os.path.join(here, "sqlpp", "libsqlpp.so"),
+            os.path.abspath(os.path.join(here, "..", "..", "libsqlpp.so")),
+            "/tmp/libsqlpp.so",
+        ]
+    )
     for path in candidates:
         if os.path.exists(path):
             return path
-    raise InterfaceError("libsqlpp.so not found; build it or set SQLPP_LIBRARY")
+    raise InterfaceError(
+        "Sqlite++ native library not found (looked for libsqlpp.so / libsqlpp.dll); "
+        "install a wheel or set SQLPP_LIBRARY"
+    )
 
 
 def _get_lib() -> ctypes.CDLL:

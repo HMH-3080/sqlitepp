@@ -11,6 +11,18 @@ releases.
 
 ### Added
 
+- Pass 22 (release packaging + distribution workflow): added
+  `.github/workflows/release.yml` to build release-mode Linux x86_64 and
+  Windows x64 CLI/shared-library archives plus Python wheels, smoke-test each
+  artifact, generate `SHA256SUMS`, and publish a GitHub Release on `v*` tags
+  (`-rc.N` tags marked pre-release). Added `tools/package_release.py`
+  (self-contained archives with CLI, library/import lib, header, C examples and
+  docs), `tools/build_wheel.py` (platform-specific `py3-none` wheels bundling
+  the native library), Windows library discovery in the Python driver, and
+  rewrote `docs/RELEASING.md` for the current CAT9/Windows release process.
+  Documented artifact scope/limits (unsigned checksums, generic Linux wheel tag,
+  Node/Go source-first, no static archives yet) and added `/dist/` + `/build/`
+  to `.gitignore`. See `docs/RELEASING.md`.
 - Pass 21 (site + benchmark refresh): redesigned `site/` with a black/red
   editorial lander inspired by blood-lang.org (giant Anton lockup, ink grain,
   stamp highlights, rail sections, mono ledger benchmark panels); centralized

@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Sqlite++ is currently a pre-release prototype (`0.1.x`). Security fixes are
+Sqlite++ is currently a pre-1.0 early release (`0.1.x`). Security fixes are
 applied to the `main` branch and included in the next release; there are no
 long-term support branches yet.
 
@@ -79,12 +79,13 @@ Out of scope:
   the database files, sidecars (`-wal`, `-shm`, `-sum`, `-meta`, lanes), or the
   process memory, unless the project explicitly claims to defend against that
   attacker.
-- Documented prototype limitations, including but not limited to: no network
-  server or authentication layer, no resource isolation for untrusted SQL,
-  Linux-only locking/liveness, no migration from CAT7 and earlier formats,
-  backup requiring no active transaction, and the durability trade-offs of
-  `NORMAL`/`OFF` sync modes (see [README.md](README.md) and
-  [DESIGN.md](docs/DESIGN.md)).
+- Documented limitations, including but not limited to: no network server or
+  authentication layer, no resource isolation for untrusted SQL, supported
+  platforms limited to Linux x86_64 and Windows x64 (macOS not yet supported),
+  no migration from CAT8 and earlier formats, backup requiring no active
+  transaction, release artifacts carrying checksums but no code signature yet,
+  and the durability trade-offs of `NORMAL`/`OFF` sync modes (see
+  [README.md](README.md) and [DESIGN.md](docs/DESIGN.md)).
 - Denial of service caused by a trusted local caller deliberately issuing
   expensive queries or writing unbounded data.
 - Reports produced solely by automated scanners without a demonstrated,

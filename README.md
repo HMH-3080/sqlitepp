@@ -222,7 +222,7 @@ blood build sqlpp.main -o sqlpp
 # Run all checks
 blood check
 blood lint
-blood test          # 135 Blood tests
+blood test          # 175 Blood tests
 
 # Stateful C ABI library + header
 blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
@@ -243,6 +243,21 @@ node --test node/test/sqlpp.test.mjs
 ```
 
 **Web samples + k6 load tests:** [examples/web/README.md](examples/web/README.md) (`FastAPI`, `Express`, ordinary SQLite equivalents, `loadtest.py` runner).
+
+## 📦 Release artifacts
+
+Tagged `v*` releases are built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
+with release-mode binaries and smoke-tested before publishing:
+
+- `sqlpp-<version>-linux-x86_64.tar.gz` — `bin/sqlpp`, `lib/libsqlpp.so`, `include/sqlpp.h`, C examples, docs.
+- `sqlpp-<version>-windows-x86_64.zip` — `bin/sqlpp.exe`, `bin/libsqlpp.dll`, `lib/libsqlpp.lib`, header, C examples, docs.
+- `sqlpp-<version>-py3-none-linux_x86_64.whl` / `sqlpp-<version>-py3-none-win_amd64.whl` — Python DB-API wheels with the native library bundled (`python -m pip install <wheel>`).
+- `SHA256SUMS` — verify with `sha256sum -c SHA256SUMS`.
+
+Release candidates use tags such as `v0.1.0-rc.1` (marked pre-release); the
+packaging policy, local dry-run commands and limits (unsigned artifacts,
+generic Linux wheel tag, Node/Go source-first) are in
+[docs/RELEASING.md](docs/RELEASING.md).
 
 ---
 
@@ -384,11 +399,11 @@ sqlpp_close(conn);
 | `include/sqlpp.h` | generated stable C ABI header |
 | `examples/` | C ABI examples (`examples/c/`), SQL demos (`examples/sql/`), web samples (`examples/web/`), Go stress bench (`examples/go_stress_bench/`) |
 | `benchmarks/` | performance/invariant harnesses (`perf_gate.py`, `real_workload_bench.py`, comparisons, `mw_probe.py`, `ckpt_probe.py`, `soak_test.py`) |
-| `tools/` | differential SQL harness (`differential_test.py`) |
-| `docs/` | `DESIGN.md`, `BENCHMARKS.md`, `RELEASING.md`, release roadmap/plan docs |
+| `tools/` | differential SQL harness (`differential_test.py`) and release packaging/wheel builders (`package_release.py`, `build_wheel.py`) |
+| `docs/` | `DESIGN.md`, `BENCHMARKS.md`, `SQL_CONFORMANCE.md`, `RELEASING.md`, release roadmap/plan docs |
 | `site/` | Astro landing page and benchmark explorer (deployed to GitHub Pages, built by `.github/workflows/deploy-pages.yml`) |
 | `engine/*_tests.blood`, `sql/*_tests.blood`, `api/*_tests.blood`, `cli/*_tests.blood` | 175 Blood tests (engine/SQL/B-tree/storage/cache/shared/crash/fault/model/CLI/C API/prepared runtime) |
-| `.github/` | CI workflows (`ci.yml`, `windows.yml`), issue templates, pull request template, Pages deploy |
+| `.github/` | CI workflows (`ci.yml`, `windows.yml`, `release.yml`), issue templates, pull request template, Pages deploy |
 | `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md` | License, release history, contribution workflow, vulnerability disclosure, community standards |
 
 ### CLI commands
@@ -408,8 +423,8 @@ sqlpp_close(conn);
 ## 📚 Documentation
 
 - [DESIGN.md](docs/DESIGN.md) — on-disk formats, protocol, concurrency/checkpoint design, limitations.
-- [BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark methodology, raw results, SQLite3 comparisons, real-disk caveats.- [docs/SQL_CONFORMANCE.md](docs/SQL_CONFORMANCE.md) — SQL feature matrix, intentional semantic differences and known unsupported constructs.
-
+- [BENCHMARKS.md](docs/BENCHMARKS.md) — full benchmark methodology, raw results, SQLite3 comparisons, real-disk caveats.
+- [SQL_CONFORMANCE.md](docs/SQL_CONFORMANCE.md) — SQL feature matrix, intentional semantic differences and known unsupported constructs.
 - [examples/README.md](examples/README.md) — walkthroughs and latest benchmark/load-test tables.
 - [examples/web/README.md](examples/web/README.md) — FastAPI/Express samples, SQLite equivalents, k6 load tests.
 - [python/README.md](python/README.md) · [node/README.md](node/README.md) · [go/README.md](go/README.md) — driver docs.
