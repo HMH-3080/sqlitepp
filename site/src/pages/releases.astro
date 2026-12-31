@@ -1,0 +1,299 @@
+---
+import Base from '../layouts/Base.astro';
+import ReleaseInstallTabs from '../components/ReleaseInstallTabs.astro';
+import {
+  release,
+  assets,
+  checksumsUrl,
+  releaseHighlights,
+  releaseFeatures,
+  verificationRows,
+  honestNotes,
+} from '../data/releases';
+import '../styles/release.css';
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+---
+<Base
+  title={`sqlite++ ${release.version} release | Linux + Windows downloads`}
+  description={`Sqlite++ ${release.version} release: optimistic multi-writer embedded SQL for Linux x86_64 and Windows x64. CLI, C ABI, Python wheels, checksums and release notes.`}
+  path="releases/"
+>
+  <a class="skip-link" href="#main">skip to content</a>
+  <div class="ink-grain" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <div class="container">
+      <nav class="nav" aria-label="Primary">
+        <a class="brand" href={`${base}`} aria-label="Sqlite++ home">
+          <img src={`${base}mark.svg`} width="28" height="28" alt="" />
+          <span>sqlite++</span>
+        </a>
+        <div class="nav-links">
+          <a href={`${base}`}>home</a>
+          <a href={`${base}#benchmarks`}>benchmarks</a>
+          <a href={`${base}#types`}>types</a>
+          <a class="is-current" href={`${base}releases/`} aria-current="page">releases</a>
+          <a class="nav-ext" href={release.repo}>github ↗</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="rel-hero">
+      <div class="container">
+        <div class="hero-kicker rel-kicker">
+          <span class="kicker-dot" aria-hidden="true"></span>
+          <span>release {release.version}</span>
+          <span class="kicker-rule" aria-hidden="true"></span>
+          <span>{release.date}</span>
+          <span class="kicker-rule" aria-hidden="true"></span>
+          <span>linux x86_64 + windows x64</span>
+        </div>
+
+        <h1 class="rel-wordmark" aria-label={`sqlite++ ${release.version}`}>
+          <span class="rel-word">sqlite<span class="hero-plus">++</span></span>
+          <span class="rel-version"><span class="rel-v">v</span>{release.version}</span>
+        </h1>
+
+        <div class="rel-hero-grid">
+          <div class="hero-copy">
+            <p class="rel-lead">
+              the first public release of the optimistic multi-writer SQL engine.
+              <span class="stamp">many writers.</span> <span class="stamp">one file.</span>
+              real artifacts for Linux and Windows.
+            </p>
+            <p class="hero-warning">
+              <strong>early preview, not production software.</strong>
+              Every artifact is built from the release tag and smoke-tested on Linux x86_64 and Windows x64.
+              macOS is not supported yet.
+            </p>
+            <div class="actions">
+              <a class="btn btn-primary" href="#downloads">download {release.tag}</a>
+              <a class="btn btn-ghost" href={release.releaseUrl}>github release ↗</a>
+              <a class="btn btn-ghost" href={release.changelogUrl}>release notes</a>
+            </div>
+          </div>
+
+          <aside class="rel-meta-card" aria-label="Release facts">
+            <div class="panel-head">
+              <span class="panel-file">release.txt</span>
+              <span>verified build</span>
+            </div>
+            <dl class="rel-meta-list">
+              <div><dt>version</dt><dd>{release.version}</dd></div>
+              <div><dt>tag</dt><dd>{release.tag}</dd></div>
+              <div><dt>released</dt><dd>{release.date}</dd></div>
+              <div><dt>targets</dt><dd>linux x86_64 · windows x64</dd></div>
+              <div><dt>formats</dt><dd>tar.gz · zip · wheels · SHA256SUMS</dd></div>
+              <div><dt>status</dt><dd><span class="rel-status">early preview</span></dd></div>
+            </dl>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="downloads">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">01</span>
+          <h2>downloads</h2>
+          <p>core archives, python wheels and checksums for {release.tag}.</p>
+        </div>
+        <div class="band-body">
+          <div class="section-head">
+            <h3 class="band-title">pick your platform. verify it.</h3>
+            <p>Linux and Windows archives carry the CLI, the shared C ABI library, the header and C examples. Python wheels bundle the native library so <code>pip install</code> is enough.</p>
+          </div>
+
+          <div class="rel-download-grid" aria-label={`${release.tag} download assets`}>
+            {assets.map((asset) => (
+              <a class:list={['rel-download', { 'is-core': asset.featured }]} href={asset.href}>
+                <span class="rel-dl-top">
+                  <span class="rel-dl-os">{asset.os}</span>
+                  <span class="rel-dl-ext">{asset.ext}</span>
+                </span>
+                <span class="rel-dl-title">{asset.title}</span>
+                <span class="rel-dl-desc">{asset.desc}</span>
+                <code class="rel-dl-file">{asset.file}</code>
+                <span class="rel-dl-cta">{asset.cta} <span aria-hidden="true">↓</span></span>
+              </a>
+            ))}
+          </div>
+
+          <div class="rel-verify">
+            <div>
+              <span class="eyebrow">checksums</span>
+              <h3>verify before you run.</h3>
+              <p>Every asset is listed in <code>SHA256SUMS</code>. Artifacts carry checksums only — no code signing or provenance attestation yet.</p>
+            </div>
+            <div class="rel-verify-side">
+              <a class="btn btn-primary" href={checksumsUrl}>download SHA256SUMS</a>
+              <pre><code>sha256sum -c --ignore-missing SHA256SUMS</code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="install">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">02</span>
+          <h2>install</h2>
+          <p>from archive to first query in one shell.</p>
+        </div>
+        <div class="band-body">
+          <div class="section-head">
+            <h3 class="band-title">no global install required.</h3>
+            <p>Extract the archive wherever you want it, or install the wheel into a virtual environment. Node and Go drivers remain source-first in 0.1.0; build them against the packaged library.</p>
+          </div>
+          <ReleaseInstallTabs />
+          <p class="method-line">
+            prefer source? <code>blood pkg fetch &amp;&amp; blood build sqlpp.main --release -o sqlpp</code> and
+            <code>blood build sqlpp --release --emit cdylib --emit-header include/sqlpp.h -o libsqlpp.so</code>.
+            Full packaging limits live in <a class="text-link" href={release.changelogUrl}>CHANGELOG.md</a> and the repository's <code>docs/RELEASING.md</code>.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="highlights">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">03</span>
+          <h2>what landed</h2>
+          <p>one release. many writers. honest numbers.</p>
+        </div>
+        <div class="band-body">
+          <div class="section-head">
+            <h3 class="band-title">built for write contention.</h3>
+            <p>0.1.0 brings optimistic multi-writer SQL to Linux and Windows with strict types, three drivers, a stable C ABI and release artifacts that are actually checked before you download them.</p>
+          </div>
+
+          <div class="rel-feature-grid" aria-label="Release highlights">
+            {releaseHighlights.map((item) => (
+              <a class="rel-feature-card" href={item.href}>
+                <strong class="rel-feature-value">
+                  {item.value}<span class="rel-feature-unit">{item.unit}</span>
+                </strong>
+                <span class="rel-feature-title">{item.title}</span>
+                <span class="rel-feature-note">{item.note}</span>
+              </a>
+            ))}
+          </div>
+
+          <dl class="spec-list">
+            {releaseFeatures.map((feature) => (
+              <div class="spec-row">
+                <dt>{feature.label}</dt>
+                <dd>{feature.text}</dd>
+              </div>
+            ))}
+          </dl>
+
+          <div class="quick-foot">
+            <a class="text-link" href={`${base}#benchmarks`}>benchmark explorer</a>
+            <a class="text-link" href={`${base}#types`}>strict types vs SQLite3</a>
+            <a class="text-link" href={release.changelogUrl}>full changelog</a>
+            <a class="text-link" href={release.conformanceUrl}>SQL conformance matrix</a>
+            <a class="text-link" href={release.benchmarksUrl}>raw benchmark runs</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="verification">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">04</span>
+          <h2>verification</h2>
+          <p>what was green before the tag went up.</p>
+        </div>
+        <div class="band-body">
+          <div class="section-head">
+            <h3 class="band-title">tested on two native targets.</h3>
+            <p>Three consecutive full verification cycles ran on the release source line before the candidate tag. The release workflow then rebuilt and smoke-tested every artifact on Linux x86_64 and Windows x64.</p>
+          </div>
+
+          <div class="types-table-wrap">
+            <table class="types-table rel-proof-table">
+              <thead>
+                <tr>
+                  <th scope="col">gate</th>
+                  <th scope="col">result</th>
+                  <th scope="col">evidence</th>
+                </tr>
+              </thead>
+              <tbody>
+                {verificationRows.map((row) => (
+                  <tr>
+                    <th scope="row"><span class="type-name">{row.gate}</span></th>
+                    <td data-label="result"><span class="rel-result">{row.result}</span></td>
+                    <td data-label="evidence">{row.detail}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band band-limits" id="notes">
+      <div class="container band-grid">
+        <div class="rail">
+          <span class="rail-num">05</span>
+          <h2>honest scope</h2>
+          <p>read this before you ship anything on top of 0.1.0.</p>
+        </div>
+        <div class="band-body">
+          <div class="limits-grid">
+            <p class="lede">An early preview with real artifacts. These limits are part of the release, not fine print.</p>
+            <ul class="limits-list">
+              {honestNotes.map((note) => (
+                <li>{note}</li>
+              ))}
+            </ul>
+            <div class="limits-actions">
+              <a class="btn btn-primary" href={release.releaseUrl}>download {release.tag}</a>
+              <a class="btn btn-ghost" href={release.conformanceUrl}>SQL matrix</a>
+              <a class="btn btn-ghost" href={release.benchmarksUrl}>benchmarks + caveats</a>
+              <a class="btn btn-ghost" href={`${base}`}>back to landing page</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-mast">
+        <span>sqlite<span class="hero-plus">++</span></span>
+      </div>
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <img src={`${base}mark.svg`} width="34" height="34" alt="" />
+          <span>many writers. one file.</span>
+        </div>
+        <div class="footer-links">
+          <a href={`${base}`}>home</a>
+          <a href={`${base}#benchmarks`}>benchmarks</a>
+          <a href={release.repo}>source</a>
+          <a href={release.changelogUrl}>changelog</a>
+          <a href={release.conformanceUrl}>SQL matrix</a>
+          <a href={release.benchmarksUrl}>benchmarks doc</a>
+          <a href={release.rcUrl}>rc.1 archive</a>
+        </div>
+        <p class="footer-fine">
+          Sqlite++ {release.version} · released {release.date} · Linux x86_64 + Windows x64.
+          Early preview, not production software. Checksums only — artifacts are not code-signed yet.
+          Built with Blood 0.0.28; site built with Astro.
+        </p>
+      </div>
+    </div>
+  </footer>
+</Base>
