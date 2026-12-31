@@ -20,11 +20,11 @@ split/online checkpoint.
 ```sh
 blood build sqlpp.main -o /tmp/sqlpp
 blood check
-blood lint *.blood
+blood lint
 blood test
 ```
 
-Verification at this snapshot: `blood check` ok, `blood lint *.blood` **0
+Verification at this snapshot: `blood check` ok, `blood lint` **0
 findings**, **151 Blood tests + 44 driver tests passing** (23 Python, 10 Node,
 11 Go), differential 85 statements × 4 seeds, soak and perf gate green. All benchmark databases are temporary and
 removed before/after phases.
@@ -37,7 +37,7 @@ removed before/after phases.
 
 # Heavy batched write benchmark (16 workers x 300 tx x 32 rows per tx)
 /tmp/sqlpp --bench-heavy 16 300 32
-python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
 
 # Cross-process optimistic multi-writer benchmark:
 #   sqlpp --bench-writers [WORKERS] [TXNS]
@@ -53,18 +53,18 @@ python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tm
 /tmp/sqlpp --bench-profile 1 500
 /tmp/sqlpp --bench-profile 16 300
 /tmp/sqlpp --bench-heavy 16 300 32
-python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
-python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
 
 # Compare the same short multi-writer phases against SQLite3 WAL
 # (--busy-timeout MS changes only SQLite's busy_timeout; 0 = recorded behavior)
-python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 
 # Multi-writer workloads that do produce conflicts (16 workers x 300 tx):
 #   ids / auto / indexed / queue / mixed (writers + point-select readers)
 /tmp/sqlpp --bench-mw2 16 300
-python3 examples/mw_probe.py --workers 16 --txns 300   # conflicts per tx
-python3 examples/ckpt_probe.py                        # checkpoint time vs size
+python3 benchmarks/mw_probe.py --workers 16 --txns 300   # conflicts per tx
+python3 benchmarks/ckpt_probe.py                        # checkpoint time vs size
 ```
 
 ## 3. Single-process benchmark (`sqlpp --bench`)
@@ -274,7 +274,7 @@ Observations:
 ## 5. Realistic read-modify-write app test (`--bench-app`)
 
 Scripts: built-in `sqlpp --bench-app [WORKERS] [TXNS] [THINK_US]` (defaults 8,
-50, 2000) and `examples/compare_real_app.py`.
+50, 2000) and `benchmarks/compare_real_app.py`.
 
 ### Workload
 
@@ -366,7 +366,7 @@ sample; SQLite3 `BEGIN IMMEDIATE` best practice vs optimistic snapshot
 transaction; row count per worker=1 with shared leaf; forked Python startup vs
 CLI exec; not measuring RSS or disk I/O.
 
-## 6. Heavy batched write test (`--bench-heavy` / `examples/compare_heavy.py`)
+## 6. Heavy batched write test (`--bench-heavy` / `benchmarks/compare_heavy.py`)
 
 This second stress workload writes `B` rows per explicit transaction with
 `W` worker processes and `T` transactions per worker (default `16 × 300 × 32` =
@@ -379,7 +379,7 @@ This second stress workload writes `B` rows per explicit transaction with
 - `batch_insert`: each worker inserts `B` new rows into its own
   `bench_hi_w{w}` table per tx (one prepared INSERT per row inside one tx).
 
-`examples/compare_heavy.py` runs the same phases against SQLite3 WAL
+`benchmarks/compare_heavy.py` runs the same phases against SQLite3 WAL
 (`synchronous=FULL`, `wal_autocheckpoint=0`, `busy_timeout=0`, retry on
 `SQLITE_BUSY`, forked workers). `--bench-heavy` also runs the Sqlite++ side
 alone.
@@ -482,14 +482,14 @@ shared-memory/futex lock and/or WAL lanes remains future work.
 
 ## 8. SQLite3 WAL comparison
 
-Harness: `examples/compare_sqlite3.py`. Same three phases, table names, seed
+Harness: `benchmarks/compare_sqlite3.py`. Same three phases, table names, seed
 rows and transaction counts against SQLite 3.53.4 via Python stdlib `sqlite3`;
 both sides use constant parameterized `UPDATE` SQL with `?` placeholders bound
 per transaction (Sqlite++ prepares once per worker; Python `sqlite3` reuses its
 connection statement cache for the constant SQL text).
 
 ```sh
-python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 ```
 
 ### SQLite3 configuration
@@ -556,7 +556,7 @@ leads `disjoint`/`ranges` by ~5–6%.
 
 ### Realistic mixed OLTP + analytics workload (latest: `/tmp` tmpfs, startup-excluded)
 
-`examples/real_workload_bench.py` creates an accounts/products/orders schema
+`benchmarks/real_workload_bench.py` creates an accounts/products/orders schema
 (default **5,000 accounts, 1,000 products, 5,000 seeded orders**; configurable
 via `--accounts/--products/--seed-orders`; CHECK/UNIQUE/secondary indexes) and
 runs separate worker processes with a deterministic mix: 55% read-only
@@ -596,7 +596,7 @@ per-statement overhead vs native SQLite3. On durable NVMe FULL-fsync workloads
 Sqlite++ wins throughput and tail latency (historical table below). Shared hosts
 are noisy: treat single runs as directional, not SLOs.
 
-**Performance gate (`examples/perf_gate.py`):** stdlib-only CI regression guard
+**Performance gate (`benchmarks/perf_gate.py`):** stdlib-only CI regression guard
 around the fixed steady-state harness. Runs `--workers 4 --requests 5000
 --warmup 20` (20,000 requests) in a fresh temp dir (`/dev/shm` if writable with
 >64 MiB free, else system temp), requires exit 0, `sqlpp.ok`/`sqlite.ok`,
@@ -653,7 +653,7 @@ Honest variance: baseline spread 2725–3044 req/s (~12%), branch spread
 2820–2898 req/s (~2.8%); the ~3.4% median difference is within shared-host
 noise and is **not** a claimed real-workload speedup. This workload is dominated
 by Python ctypes calls, page reads and optimistic retries rather than AST binding.
-Local `examples/perf_gate.py --min-rate 600 --workers 4 --requests 5000
+Local `benchmarks/perf_gate.py --min-rate 600 --workers 4 --requests 5000
 --warmup 20` passed: `sqlpp=2,804 req/s`, `sqlite=12,477 req/s`, invariants OK,
 final tables identical.
 
@@ -726,7 +726,7 @@ writers-only 37,344 tx/s — concurrent readers roughly halve writer throughput.
 At 8 writers: `ids` 25,975 / `auto` 4,270 (3.72) / `indexed` 3,182 (4.29) /
 `queue` 11,486 (0.33).
 
-**`examples/mw_probe.py` like-for-like rerun (median of 5, conflicts/tx; tx/s):**
+**`benchmarks/mw_probe.py` like-for-like rerun (median of 5, conflicts/tx; tx/s):**
 16 writers — `upd_disjoint` 0.00 (12,107 base / 12,827 branch), `ins_explicit`
 0.33 (13,236 / 13,277), `ins_auto` 6.38/6.44 (1,949 / 1,929), `ins_autoinc`
 8.73/8.26 (2,100 / 2,093), `ins_indexed` 7.16/6.52 (1,326 / 1,278), `queue`
@@ -736,7 +736,7 @@ At 8 writers: `ids` 25,975 / `auto` 4,270 (3.72) / `indexed` 3,182 (4.29) /
 upd_disjoint 12,799 / ins_explicit 13,772 / ins_auto 1,959 / ins_autoinc 2,071 /
 ins_indexed 1,256 / queue 5,788 tx/s at 16 writers — same conclusions.)
 
-**`examples/ckpt_probe.py` like-for-like (median of 5, checkpoint ms at
+**`benchmarks/ckpt_probe.py` like-for-like (median of 5, checkpoint ms at
 40k/80k/120k/160k/200k rows):** baseline 28.9 / 34.7 / 39.5 / 45.2 / 49.6;
 branch (measured earlier in the same session) 34.6 / 44.2 / 45.6 / 52.7 / 58.3.
 Checkpoint time grows with main-file size (≈20 MB WAL tail each time); the
@@ -1037,7 +1037,7 @@ checkpoints: horizon H0 pages are materialized outside the main lock, then the
 lock is held only for the `(H0, H]` delta, main fsync, incremental `-sum`
 update, and WAL reset/compaction; `ckpt_lock_ns` is exposed in `.stats`.
 
-`examples/ckpt_probe.py` (tmpfs, 10 batches x 20,000 rows, single run on this host):
+`benchmarks/ckpt_probe.py` (tmpfs, 10 batches x 20,000 rows, single run on this host):
 
 | rows | main | checkpoint before D | checkpoint after D |
 |---:|---:|---:|---:|
@@ -1112,7 +1112,7 @@ Heavy writes `--bench-heavy 4 60 16` (240 tx × 16 rows per phase, NVMe):
 WAL-direct **410 / 433 / 427 tx/s** (batch_tables/shared/insert) vs lane mode
 250 / 282 / 249 tx/s, 0 conflicts.
 
-Longer kill/respawn soak (`examples/soak_test.py`):
+Longer kill/respawn soak (`benchmarks/soak_test.py`):
 - tmpfs 16 workers × 15 s (32 accounts, kill every 0.5 s, checkpoint every
   0.1 s): **33,016 commits**, 10,110 conflicts, 29 kills, 145 checkpoints done,
   exact balance sum `32000`.
@@ -1171,7 +1171,7 @@ Heavy batched writes (`compare_heavy.py`, 4 workers × 100 tx × 16 rows):
 | batch_shared | 293 | 229 | 1.28× | 4,694 | 3,666 | 0 / 801,837 |
 | batch_insert | 247 | 220 | 1.12× | 3,963 | 3,522 | 0 / 890,580 |
 
-The real-disk kill/respawn soak (`examples/soak_test.py`, 4 workers × 3 s, 16
+The real-disk kill/respawn soak (`benchmarks/soak_test.py`, 4 workers × 3 s, 16
 accounts, kill every 0.5 s, checkpoint every 0.1 s, on the same btrfs NVMe)
 completed **87 commits**, 18 retried conflicts, 5 kills, 28 checkpoints, and
 exact balance invariant (`sum=16000`, `min=993`).
@@ -1188,7 +1188,7 @@ local setup, not a general NVMe guarantee.
 Shared commits now use explicit cross-process leader/follower WAL group commit
 (one elected writer fsyncs the WAL for all writers that registered pending WAL
 ends; followers wait through the shm futex; checkpoints flush pending WAL sync
-before rotating). `examples/soak_test.py` exercises concurrent explicit
+before rotating). `benchmarks/soak_test.py` exercises concurrent explicit
 transactions with periodic checkpoints and SIGKILL/respawn while verifying
 `COUNT(*)`, exact balance sum and non-negative balances on reopen.
 
@@ -1312,7 +1312,7 @@ Control 300 clients post-pass median of 3: Sqlite++ 2,332 req/s, p95 146 ms,
 max 2.13 s (single hot-key retry tail) vs SQLite3 Go 326 req/s, p95 1.73 s,
 max 3.54 s. Retry count after pass is 274 (per-repeat 273/274/278).
 
-**Python mixed OLTP + analytics (`examples/real_workload_bench.py`, pre-fix
+**Python mixed OLTP + analytics (`benchmarks/real_workload_bench.py`, pre-fix
 harness, NVMe 8×150, median of 3 — historical, startup time included):** Sqlite++
 **921 req/s** (921/919/1003), p50 1.72 ms, p95 10.93 ms, max 632 ms,
 retries 14 vs SQLite3 WAL 408 req/s (408/439/401), p50 0.31 ms, p95 5.23 ms,
@@ -1432,7 +1432,7 @@ fairness (max tail), plus CI perf thresholds.
 
 ### Differential and portability checks
 
-`examples/differential_test.py` generates random data/WHERE expressions (including
+`tools/differential_test.py` generates random data/WHERE expressions (including
 scalar arithmetic/function/CASE predicates as of M7a-4) and runs 61 identical
 SELECT/INSERT/UPDATE/DELETE statements against Sqlite++ CLI and SQLite3 (seeds
 1/7/42/99 matched), including CTE, UNION/INTERSECT/EXCEPT, views, correlated
@@ -1538,7 +1538,7 @@ Added active-snapshot online checkpoint (main materialized at oldest snapshot ho
 
 Re-benchmark after changes (same tmpfs host, paired runs):
 
-`examples/compare_sqlite3.py --workers 16 --txns 1000`:
+`benchmarks/compare_sqlite3.py --workers 16 --txns 1000`:
 
 | phase | Sqlite++ now | Sqlite++ M4zm prior | SQLite3 now | ratio now | ratio prior | conflicts |
 |---|---:|---:|---:|---:|---:|---:|
@@ -1546,7 +1546,7 @@ Re-benchmark after changes (same tmpfs host, paired runs):
 | ranges | 46,016 | 41,898 | 27,201 | 1.69× | 1.62× | 0 |
 | hot | 38,365 | 37,089 | 26,171 | 1.47× | 1.48× | 0 |
 
-`examples/compare_heavy.py --workers 16 --txns 300 --batch 32` vs M4zm/previous build:
+`benchmarks/compare_heavy.py --workers 16 --txns 300 --batch 32` vs M4zm/previous build:
 
 | phase | Sqlite++ now | SQLite3 now | ratio now | conflicts |
 |---|---:|---:|---:|---:|
@@ -1564,7 +1564,7 @@ Each open shared Engine now appends to its own `<path>-lane-<id>` file (id from 
 
 `--bench-writers 16 4500` (72,000 tx; ~18 MiB staged per worker, beyond the old 16 MiB limit): disjoint **39,565 tx/s**, ranges **42,959**, hot **37,632**, 0 conflicts, 0 failures. `--bench-scaling 300`: 1w 48.2k, 2w 56.6k (117%), 4w 59.8k (123%), 8w 47.8k (99%), 16w 37.5k (77%). Profile 16×300: 38.6k tx/s; begin 62 µs (21%), exec 28 µs (9%), commit 196 µs (68%).
 
-Paired 16×1000 (`examples/compare_sqlite3.py`):
+Paired 16×1000 (`benchmarks/compare_sqlite3.py`):
 
 | phase | Sqlite++ tx/s | SQLite3 tx/s | ratio | Sqlite++ conflicts | SQLite3 busy |
 |---|---:|---:|---:|---:|---:|
@@ -1578,7 +1578,7 @@ Caveats: lane files grow until a quiescent checkpoint (no quota/auto-checkpoint 
 
 Shared engines now stage dirty page payloads into per-engine sparse slots in `<path>-lanes` *outside* the main lock (parallel writes + per-file sync), then append only compact 48-byte kind-3 lane references + commit metadata to the WAL under a process-shared hybrid spin/futex lock in mmap'd `<path>-shm` (flock fallback on virtual filesystems). Commit critical sections are tiny metadata publishes instead of full 4 KiB page appends, and the shared lock avoids flock wake-all convoying.
 
-Paired 16 workers × 1000 tx (`examples/compare_sqlite3.py --workers 16 --txns 1000`):
+Paired 16 workers × 1000 tx (`benchmarks/compare_sqlite3.py --workers 16 --txns 1000`):
 
 | phase | Sqlite++ tx/s | SQLite3 tx/s | ratio | Sqlite++ conflicts | SQLite3 busy |
 |---|---:|---:|---:|---:|---:|
@@ -1586,7 +1586,7 @@ Paired 16 workers × 1000 tx (`examples/compare_sqlite3.py --workers 16 --txns 1
 | ranges | 40,328 | 27,250 | 1.48× | 0 | 239,338 |
 | hot | 36,501 | 26,747 | 1.36× | 0 | 252,314 |
 
-Paired heavy batches 16 × 300 × 32 (`examples/compare_heavy.py`):
+Paired heavy batches 16 × 300 × 32 (`benchmarks/compare_heavy.py`):
 
 | phase | Sqlite++ tx/s | SQLite3 tx/s | ratio | Sqlite++ conflicts | SQLite3 busy |
 |---|---:|---:|---:|---:|---:|
@@ -1602,7 +1602,7 @@ Caveats: each engine lane slot is bounded at 16 MiB before a quiescent checkpoin
 
 ```sh
 blood check
-blood lint *.blood
+blood lint
 blood test
 
 blood build sqlpp.main -o /tmp/sqlpp
@@ -1615,13 +1615,13 @@ blood build sqlpp.main -o /tmp/sqlpp
 /tmp/sqlpp --bench-profile 1 500
 /tmp/sqlpp --bench-profile 16 300
 /tmp/sqlpp --bench-heavy 16 300 32
-python3 examples/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
-python3 examples/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
-python3 examples/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_heavy.py --workers 16 --txns 300 --batch 32 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_real_app.py --workers 8 --txns 50 --think-us 2000 --sqlpp /tmp/sqlpp
+python3 benchmarks/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp
 
 /tmp/sqlpp --bench-mw2 16 300
-python3 examples/mw_probe.py --workers 16 --txns 300
-python3 examples/ckpt_probe.py
+python3 benchmarks/mw_probe.py --workers 16 --txns 300
+python3 benchmarks/ckpt_probe.py
 ```
 
 Recommended next measurements after engine changes: repeat runs for
@@ -1632,9 +1632,9 @@ RSS/WAL-size tracking.
 
 The verification protocol used for the multi-writer passes (L0–L5) adds on top
 of the commands above: 11 differential seeds
-(`for s in 1 7 42 99 2 3 5 8 13 21 34; do python3 examples/differential_test.py
+(`for s in 1 7 42 99 2 3 5 8 13 21 34; do python3 tools/differential_test.py
 --sqlpp /tmp/sqlpp --seed $s; done`), the Python/Node/Go driver suites, both C
-examples, `examples/soak_test.py` on tmpfs and on NVMe, and the benchmark
+examples, `benchmarks/soak_test.py` on tmpfs and on NVMe, and the benchmark
 matrix as median of 5 runs on tmpfs and 3 on NVMe. A metric counts as a
 regression only when it moves by more than max(5%, baseline spread) on tmpfs
 or 15% on NVMe.
@@ -1668,7 +1668,7 @@ Same-host measurements (tmpfs, `/dev/shm`):
   6,564 us (~9% faster)**; other stages within run-to-run noise
   (`ipk_point_select` 988→1,002 us, `text_index_equality` 1,903→1,955 us,
   `text_index_range` 13,062→13,263 us, `join_group_aggregate` 2,525→2,529 us).
-- `examples/perf_gate.py` 4 workers × 3,000 requests (3 runs each):
+- `benchmarks/perf_gate.py` 4 workers × 3,000 requests (3 runs each):
   Sqlite++ 3,821 median req/s (base) vs 3,797 (current), within noise; read
   p50 **0.54 → 0.50 ms**, write p50 **0.35 → 0.33 ms**. Full 20k gate PASS
   (~2,955 req/s on this run, host-tuned floor 600).
@@ -1708,7 +1708,7 @@ SQLite3 in parentheses):** q0 3,716→173 (25); q1 39→17.6 (4.5); q2 520→51
 on the four read shapes**, now ~1.4× SQLite3 on the aggregate scan and ~5–7×
 on point/correlated shapes.
 
-**Mixed workload (`examples/real_workload_bench.py`; before = `ccf6aef`
+**Mixed workload (`benchmarks/real_workload_bench.py`; before = `ccf6aef`
 baseline; same host; 4 workers × 5,000 requests = 20k, warmup 20, median of 3
 alternating runs):**
 
@@ -1796,7 +1796,7 @@ core host (local encrypted btrfs for NVMe, `/dev/shm` for tmpfs), with every
 panel rerun for an exact **60-second measurement window per engine**, seed 42,
 single post-change run each, and all temp files cleaned to 0 leftover:
 
-- **Python harness defaults** (`examples/real_workload_bench.py`, also CLI
+- **Python harness defaults** (`benchmarks/real_workload_bench.py`, also CLI
   `--accounts`, `--products`, `--seed-orders`): 5,000 accounts / 1,000 products /
   5,000 seeded orders (was 100/100/500). Worker-count probes: NVMe 4w=614,
   8w=1,056, 12w=1,200 req/s → **12 workers**; tmpfs 4w≈1,859, 6w≈1,845,
@@ -1884,7 +1884,7 @@ median of 3:
 `--bench-profile 16 2000` commit breakdown after Phase 1: `begin_tx` avg 1–4 µs
 (was 92–98 µs), commit_tx ~150–160 µs dominated by lock wait (~140 µs) — the
 commit publish lock remains the next bottleneck (Phase 2, not yet done).
-Verification: `blood check`, `blood lint *.blood` (0 findings), 151 Blood tests
+Verification: `blood check`, `blood lint` (0 findings), 151 Blood tests
 (2 new: lock-free registry capacity/ABA/epoch/checkpoint/dead-owner stress and
 lock-free read fast path across checkpoint races), differential 85 statements ×
 4 seeds, 23 Python + 10 Node + 11 Go driver tests, C ABI examples and header
@@ -1937,7 +1937,7 @@ G2 measurements (same 12-core host, tmpfs, median-of-3; Phase 1 binary
 
 G2 gates: critical section **4 µs ≤ 5 µs**; 16-worker disjoint **1.66× 1-worker
 ≥ 1.5×**; hot/ranges/queue/auto/indexed/mixed no regressions (all improved).
-Verification: `blood check`, `blood lint *.blood` (0 findings), 151 Blood tests,
+Verification: `blood check`, `blood lint` (0 findings), 151 Blood tests,
 differential 85 statements × 4 seeds, 23 Python + 10 Node + 11 Go driver tests,
 C ABI examples and header identical, tmpfs soak (8 workers × 2 s, balance
 conserved), `perf_gate` PASS (~3,000 req/s vs min 600). `--bench-profile` and
@@ -2002,7 +2002,7 @@ C call (`sqlpp_shm_pub_read`) instead of four FFI calls.
   0.05/0.40 ms; orders 64,512) = **0.66×** (previous 1,414/2,260 = 0.63×;
   retries 17→9).
 
-Verification after the follow-up fixes: `blood check`, `blood lint *.blood`
+Verification after the follow-up fixes: `blood check`, `blood lint`
 (0 findings), **151/151 Blood tests**, differential 85 statements × 4 seeds,
 23 Python + 10 Node + 11 Go driver tests, C ABI examples and header identical,
 tmpfs soak (8 workers × 2 s, balance conserved), `perf_gate` PASS (~2,949 req/s
@@ -2013,7 +2013,7 @@ vs min 600), and `npm run build` for the site.
 ### Pass 6 (2026-12-30): core statement/catalog cache + streaming aggregate read path — P1 gap closure
 
 No on-disk or API changes; all measurements on the same 12-core host, tmpfs
-`/dev/shm`, Python DB-API driver, seed 42 (`examples/real_workload_bench.py`).
+`/dev/shm`, Python DB-API driver, seed 42 (`benchmarks/real_workload_bench.py`).
 
 **Changes:**
 
@@ -2061,7 +2061,7 @@ No on-disk or API changes; all measurements on the same 12-core host, tmpfs
 - **Aggregate query micro (5,000 seed orders, `GROUP BY product_id ORDER BY
   revenue DESC LIMIT 5`):** 1.77–1.98 ms → **1.14–1.25 ms** (~40% faster).
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **153/153
+**Verification:** `blood check`, `blood lint` (0 findings), **153/153
 Blood tests** (2 new: core statement cache + cross-transaction catalog reuse;
 streaming aggregate fast path incl. overflow fallback and indexed predicate),
 differential 85 statements × 4 seeds, 23 Python + 10 Node + 11 Go driver
@@ -2140,7 +2140,7 @@ read p50/p95 0.12/17.37 ms vs 0.03/19.92 ms; write p50/p95 0.17/0.43 ms vs
 4 KiB pages are still written per dirty page; the fix removed sparse allocator
 gaps and bounded the lane footprint first). This is the next Pass 7 slice.
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **155/155
+**Verification:** `blood check`, `blood lint` (0 findings), **155/155
 Blood tests** (2 new: allocator spare reuse across transactions; global lane
 quota across engines + deferred GC), differential 85 statements × 4 seeds,
 23 Python + 10 Node + 11 Go driver tests, C ABI examples and header identical,
@@ -2156,7 +2156,7 @@ payloads), yet every dirty page previously wrote a full 4 KiB.
 
 **Changes:**
 
-- **Page frame codec** (`sqlpp_page_encode`/`sqlpp_page_decode` in `shm_lock.c`,
+- **Page frame codec** (`sqlpp_page_encode`/`sqlpp_page_decode` in `engine/native/shm_lock.c`,
   pure memory): 8-byte frame header (`magic`, stored `payload_len`) + PackBits-
   style RLE payload. Runs >= 3 bytes become 2-byte repeat tokens; literal runs
   up to 128 bytes use 1-byte control. If the compressed payload is not smaller
@@ -2201,7 +2201,7 @@ run due to encode/decode CPU; the 60 s paired run remains ahead of SQLite3
 tests and uses the same frame codec; an NVMe paired rerun is the honest next
 measurement (NVMe spread ±15%).
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **157/157
+**Verification:** `blood check`, `blood lint` (0 findings), **157/157
 Blood tests**, differential 85 statements × 4 seeds, 23 Python + 10 Node + 11 Go
 driver tests, C ABI examples and header identical, tmpfs soak (8 workers × 2 s:
 29,373 commits, balance conserved), `perf_gate` PASS (**7,701 req/s** vs min
@@ -2318,7 +2318,7 @@ worktree, same benchmark harness copied to both):**
   commit-lock band (~14–22k tx/s paired; noise dominated by commit
   serialization), while `disjoint`/`ranges`/`hot` modes were within noise
   (median 166k / 147k / 14k tx/s vs 167k / 144k / 13k).
-- **Concurrent balance transfers (`examples/soak_test.py --workers 8 --seconds
+- **Concurrent balance transfers (`benchmarks/soak_test.py --workers 8 --seconds
   3 --accounts 2 --kill-every 0`, 3 runs, tmpfs):** median baseline
   **20,936 commits / 3 s (~6,979 tx/s)** with **17,122 conflicts**, exact sum
   2,000, min ≥ 0; Pass 9 **101,533 commits / 3 s (~33,844 tx/s)** with
@@ -2338,7 +2338,7 @@ worktree, same benchmark harness copied to both):**
   9 5,151/5,311 req/s with 10/9 retries (p95 5.6–5.7 vs 5.3–5.5 ms, failures
   0, invariants OK).
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **166/166
+**Verification:** `blood check`, `blood lint` (0 findings), **166/166
 Blood tests**, differential 85 statements × 4 seeds, 24 Python + 10 Node + 11
 Go driver tests, C ABI examples and header identical, tmpfs soak (8 workers ×
 3 s, exact sum/min), `perf_gate` PASS (~7k req/s vs min 600), site build green.
@@ -2412,7 +2412,7 @@ updates conflicted and retried.
 - **Stability:** 25 consecutive `--bench-mw2 16 300` runs on the new binary
   with 0 worker failures.
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **167/167
+**Verification:** `blood check`, `blood lint` (0 findings), **167/167
 Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
 soak, site build green.
@@ -2465,7 +2465,7 @@ serialized with inserts in hot leaves.
 - **Normal Python mixed (4 workers × 5 s):** parity (6,362 → 6,576 req/s;
   retries 10 both; p95 4.07 → 4.02 ms).
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **169/169
+**Verification:** `blood check`, `blood lint` (0 findings), **169/169
 Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
 soak (32-account kill/respawn + 2-account hot transfers), site build green.
@@ -2519,7 +2519,7 @@ changes belonged safely to the left leaf's new range.
   the new right sibling still conflict, as do `la_full` merged-page overflow and
   index/root structural splits.
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **171/171
+**Verification:** `blood check`, `blood lint` (0 findings), **171/171
 Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
 soak (32-account kill/respawn + 2-account hot transfers), site build green.
@@ -2561,7 +2561,7 @@ sibling. Pass 12 conflicted to avoid placing out-of-range keys in the left leaf.
   bound, keys below the left lower bound, root splits and `la_full` merged-page
   overflow still conflict.
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **172/172
+**Verification:** `blood check`, `blood lint` (0 findings), **172/172
 Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
 soak (32-account kill/respawn + 2-account hot transfers), site build green.
@@ -2602,7 +2602,7 @@ their merged table rows exceed `PAGE_SIZE` by one or more entries.
   win. Kept as an experimental branch; default `main` remains Pass 13 optimized
   for throughput.
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **173/173
+**Verification:** `blood check`, `blood lint` (0 findings), **173/173
 Blood tests**, differential 85 statements × 4 seeds, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS, tmpfs
 soak, site build green.
@@ -2669,7 +2669,7 @@ host):**
   retryable read/snapshot-pressure statuses are now retried by the stress
   harness, while hard errors remain failures.
 
-**Verification:** `blood check`, `blood lint *.blood` (0 findings), **174/174
+**Verification:** `blood check`, `blood lint` (0 findings), **174/174
 Blood tests**, differential 85 statements x 4 seeds, C ABI header identical +
 examples, 24 Python + 10 Node + 11 Go driver tests, `perf_gate` PASS (8,012
 req/s vs floor 600), tmpfs soak (8x5 s 32-account kill/respawn 22,296 commits

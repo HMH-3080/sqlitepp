@@ -1,7 +1,7 @@
 /* Stateful C ABI example/test for Sqlite++.
  * Build:
  *   blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
- *   cc -Iinclude examples/c_api_state_example.c /tmp/libsqlpp.so -Wl,-rpath,/tmp -o /tmp/c_api_state_example
+ *   cc -Iinclude examples/c/c_api_state_example.c /tmp/libsqlpp.so -Wl,-rpath,/tmp -o /tmp/c_api_state_example
  * Run: /tmp/c_api_state_example /tmp/sqlpp_state_example.db
  */
 #include <stdio.h>

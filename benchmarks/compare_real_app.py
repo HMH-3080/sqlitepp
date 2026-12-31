@@ -17,7 +17,7 @@ So SQLite3 serializes the whole transaction including think time, while
 Sqlite++ overlaps think/SQL work and merges disjoint-row leaf updates at commit.
 
 Usage:
-    python3 examples/compare_real_app.py [--workers N] [--txns T]
+    python3 benchmarks/compare_real_app.py [--workers N] [--txns T]
         [--think-us U] [--sqlpp /tmp/sqlpp] [--mode immediate|deferred]
 """
 import argparse

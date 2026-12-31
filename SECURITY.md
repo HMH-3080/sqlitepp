@@ -59,7 +59,7 @@ In scope:
 - The storage engine: optimistic commit/validation, WAL and recovery,
   snapshot/checkpoint/GC, checksum and sidecar handling, and shared-memory
   locking (`engine.blood`, `wal.blood`, `storage.blood`, `btree.blood`,
-  `shm_lock.c`).
+  `engine/native/shm_lock.c`).
 - Data integrity bugs reachable through normal API use, such as committed-data
   loss, silent corruption, cross-transaction isolation violations, or backup and
   restore producing inconsistent databases.
@@ -84,7 +84,7 @@ Out of scope:
   Linux-only locking/liveness, no migration from CAT7 and earlier formats,
   backup requiring no active transaction, and the durability trade-offs of
   `NORMAL`/`OFF` sync modes (see [README.md](README.md) and
-  [DESIGN.md](DESIGN.md)).
+  [DESIGN.md](docs/DESIGN.md)).
 - Denial of service caused by a trusted local caller deliberately issuing
   expensive queries or writing unbounded data.
 - Reports produced solely by automated scanners without a demonstrated,
@@ -103,4 +103,4 @@ explicit permission to test.
 Sqlite++ has not undergone an independent security audit and is not production
 software. Its documented threat model is an embedded, single-server database
 used by trusted local application code. Reports that help close the documented
-gaps in [README.md](README.md) and [DESIGN.md](DESIGN.md) are welcome.
+gaps in [README.md](README.md) and [DESIGN.md](docs/DESIGN.md) are welcome.

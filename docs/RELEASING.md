@@ -12,7 +12,7 @@ separately by its magic number and is documented in [DESIGN.md](DESIGN.md).
 ## Release checklist
 
 1. **Confirm `main` is green.** All jobs in
-   [`.github/workflows/ci.yml`](.github/workflows/ci.yml) must pass on the
+   [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) must pass on the
    commit being released, including the full Blood suite, differential SQL
    tests, C ABI examples, Python/Node/Go driver suites, and the site build.
 2. **Update `CHANGELOG.md`.**
@@ -58,7 +58,7 @@ For a security or critical correctness fix on a released version, branch from
 the release tag (`fix/x.y.z-...`), apply the minimal fix with tests, update the
 patch version and changelog, run the full CI suite, and follow the same tagging
 and release steps. Coordinate disclosure with the reporter per
-[SECURITY.md](SECURITY.md).
+[SECURITY.md](../SECURITY.md).
 
 ## Format changes
 

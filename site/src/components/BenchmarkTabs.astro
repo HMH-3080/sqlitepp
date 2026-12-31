@@ -37,7 +37,7 @@ const panels = [
     unit: 'transfer commits',
     ratio: '101.5k vs 20.9k / 3 s',
     columns: ['Pass 9', 'Baseline'],
-    context: 'Pass 9 (2026-12-30), base ea6e901 vs Pass 9: examples/soak_test.py --workers 8 --seconds 3 --accounts 2 --kill-every 0 on /dev/shm tmpfs, median-of-3. Workers run explicit optimistic transfers on one hot account pair; Pass 9 merges same-key additive balance deltas as well as disjoint rows. Also shown: --bench-writers 16 2000 delta (median-of-3) and Go direct stress 10 s paired runs.',
+    context: 'Pass 9 (2026-12-30), base ea6e901 vs Pass 9: benchmarks/soak_test.py --workers 8 --seconds 3 --accounts 2 --kill-every 0 on /dev/shm tmpfs, median-of-3. Workers run explicit optimistic transfers on one hot account pair; Pass 9 merges same-key additive balance deltas as well as disjoint rows. Also shown: --bench-writers 16 2000 delta (median-of-3) and Go direct stress 10 s paired runs.',
     bars: [
       { label: 'Pass 9 · transfers / 3 s', value: 101533, display: '101.5k commits', own: true },
       { label: 'baseline · transfers / 3 s', value: 20936, display: '20.9k commits', own: false },
@@ -199,7 +199,7 @@ const panels = [
 
         <div class="bench-foot">
           <p>{panel.foot}</p>
-          <a class="text-link" href="https://github.com/HMH-3080/sqlitepp/blob/main/BENCHMARKS.md">benchmark methodology and raw runs</a>
+          <a class="text-link" href="https://github.com/HMH-3080/sqlitepp/blob/main/docs/BENCHMARKS.md">benchmark methodology and raw runs</a>
         </div>
       </section>
     );

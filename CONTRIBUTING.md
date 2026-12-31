@@ -20,9 +20,9 @@ requests.** Follow [SECURITY.md](SECURITY.md) and email
 - **Bug reports:** use the bug report issue template with a minimal reproducer.
 - **Feature requests / design feedback:** open an issue before writing a large
   change and check the documented limitations in [README.md](README.md) and
-  [DESIGN.md](DESIGN.md) first.
-- **SQL conformance:** add cases to `examples/differential_test.py` or
-  `sql_tests.blood` for behavior SQLite3 supports.
+  [DESIGN.md](docs/DESIGN.md) first.
+- **SQL conformance:** add cases to `tools/differential_test.py` or
+  `sql/sql_tests.blood` for behavior SQLite3 supports.
 - **Drivers & examples:** improve Python/Node/Go drivers or web samples.
 - **Benchmarks:** performance PRs are welcome when they include repeatable
   methodology, before/after results, and note host/disk caveats.
@@ -96,7 +96,7 @@ Quick sanity check:
 ```sh
 blood pkg fetch
 blood check
-blood lint *.blood
+blood lint
 blood test
 ```
 
@@ -109,22 +109,22 @@ CI):
 # Core Blood checks
 blood pkg fetch
 blood check
-blood lint *.blood
+blood lint
 blood test
 
 # CLI + differential SQL conformance against SQLite3
 blood build sqlpp.main -o /tmp/sqlpp
 for seed in 1 7 42 99; do
-  python3 examples/differential_test.py --sqlpp /tmp/sqlpp --seed "$seed"
+  python3 tools/differential_test.py --sqlpp /tmp/sqlpp --seed "$seed"
 done
 
 # C ABI library, generated header, and C examples
 blood build sqlpp --emit cdylib --emit-header include/sqlpp.h -o /tmp/libsqlpp.so
 blood build sqlpp --emit cdylib --emit-header /tmp/sqlpp.h -o /tmp/libsqlpp.so
 diff -u include/sqlpp.h /tmp/sqlpp.h
-cc -std=c11 -Iinclude examples/c_api_example.c \
+cc -std=c11 -Iinclude examples/c/c_api_example.c \
   -L/tmp -lsqlpp -Wl,-rpath,/tmp -o /tmp/c_api_example && /tmp/c_api_example
-cc -std=c11 -Iinclude examples/c_api_state_example.c \
+cc -std=c11 -Iinclude examples/c/c_api_state_example.c \
   -L/tmp -lsqlpp -Wl,-rpath,/tmp -o /tmp/c_api_state_example
 /tmp/c_api_state_example /tmp/sqlpp_state_example.db
 
@@ -142,23 +142,23 @@ node --test node/test/sqlpp.test.mjs
 
 Testing expectations:
 
-- **SQL behavior changes:** add regression coverage to `sql_tests.blood` and,
+- **SQL behavior changes:** add regression coverage to `sql/sql_tests.blood` and,
   when the feature is comparable to SQLite3, a statement to
-  `examples/differential_test.py`.
+  `tools/differential_test.py`.
 - **Engine/storage/recovery changes:** add or extend tests in the relevant
   `*_tests.blood` suite. Recovery, locking, checkpoint, fault, or GC changes
   should consider `fault_tests.blood`, `crash_tests.blood`, `shared_tests.blood`,
-  and the model checks in `model_tests.blood`; run `examples/soak_test.py` for
+  and the model checks in `engine/model_tests.blood`; run `benchmarks/soak_test.py` for
   concurrency-sensitive work.
 - **C ABI changes:** keep `include/sqlpp.h` in sync with the compiler output,
   update `c_api_state.blood`/C tests, and update all affected drivers
   (`python/`, `node/`, `go/sqlpp/`).
 - **On-disk format changes:** bump the catalog/file magic where required, update
-  [DESIGN.md](DESIGN.md), and add tests verifying older formats are rejected or
+  [DESIGN.md](docs/DESIGN.md), and add tests verifying older formats are rejected or
   migrated safely. There is currently no migration guarantee.
 - **Performance claims:** include methodology, hardware/filesystem, worker
   counts, and multiple runs or medians. Do not compare unlike workloads; update
-  [BENCHMARKS.md](BENCHMARKS.md) if results are recorded there.
+  [BENCHMARKS.md](docs/BENCHMARKS.md) if results are recorded there.
 
 ## Coding guidelines
 
@@ -166,13 +166,13 @@ Testing expectations:
   small and explicit about `needs`/`fails` effects.
 - Prefer the existing `Db`/`Engine`/`Storage` layering; avoid exposing new
   public API without a use case and tests.
-- Keep C code (`shm_lock.c`, N-API addon, C ABI shim) warning-clean and portable
+- Keep C code (`engine/native/shm_lock.c`, N-API addon, C ABI shim) warning-clean and portable
   where practical; document Linux-specific assumptions.
 - Never commit generated artifacts or local files: `*.so`, `node/build/`,
   `node_modules/`, `site/dist/`, `.astro/`, `__pycache__/`, `.blood/`, or `.db`
   files. The repository `.gitignore` covers the common cases.
 - Update documentation when behavior or limits change:
-  [README.md](README.md), [DESIGN.md](DESIGN.md), [BENCHMARKS.md](BENCHMARKS.md),
+  [README.md](README.md), [DESIGN.md](docs/DESIGN.md), [BENCHMARKS.md](docs/BENCHMARKS.md),
   and driver READMEs.
 - Add user-facing changes to the `[Unreleased]` section of
   [CHANGELOG.md](CHANGELOG.md) following Keep a Changelog conventions.

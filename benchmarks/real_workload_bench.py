@@ -23,12 +23,12 @@ Measurement methodology:
 Usage:
   # fixed request count (default dataset 5,000 accounts / 1,000 products / 5,000 orders)
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-    python3 examples/real_workload_bench.py --workers 4 --requests 5000 \
+    python3 benchmarks/real_workload_bench.py --workers 4 --requests 5000 \
       --warmup 20 --dir /tmp --json-out /tmp/bench.json
 
   # exact 60-second measurement window per worker
   PYTHONPATH=python SQLPP_LIBRARY=/tmp/libsqlpp.so \
-    python3 examples/real_workload_bench.py --workers 12 --duration 60 \
+    python3 benchmarks/real_workload_bench.py --workers 12 --duration 60 \
       --accounts 5000 --products 1000 --seed-orders 5000 \
       --warmup 20 --seed 42 --dir /path/on/NVMe --json-out /tmp/bench.json
 """

@@ -114,7 +114,7 @@ python3 examples/web/loadtest.py --app fastapi-sqlite --python /tmp/sqlpp-web-ve
 ```
 
 All 8 goes: 0 HTTP failures, balance conserved, checkpoint during traffic Done,
-backup/restore PASS. See `BENCHMARKS.md` for full caveats.
+backup/restore PASS. See `../../docs/BENCHMARKS.md` for full caveats.
 
 ### Strong stress test: 16 app workers × 3,000 virtual clients (local NVMe)
 

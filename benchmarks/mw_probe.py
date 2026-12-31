@@ -13,7 +13,7 @@ short UPDATE phases of `sqlpp --bench-writers` never produce:
   queue         steady-state insert + delete (freelist traffic)
 
 Usage:
-  python3 examples/mw_probe.py [--workload W ...] [--workers 8] [--txns 400]
+  python3 benchmarks/mw_probe.py [--workload W ...] [--workers 8] [--txns 400]
                                 [--per-tx 8] [--repeat 1] [--dir DIR]
                                 [--max-conflicts RATE]
 

@@ -55,7 +55,7 @@ jobs:
         run: blood check
 
       - name: Lint
-        run: blood lint *.blood
+        run: blood lint
 
       - name: Blood test suite
         run: blood test
@@ -66,7 +66,7 @@ jobs:
       - name: Differential SQL tests against SQLite3
         run: |
           for seed in 1 7 42 99; do
-            python3 examples/differential_test.py --sqlpp /tmp/sqlpp --seed "$seed"
+            python3 tools/differential_test.py --sqlpp /tmp/sqlpp --seed "$seed"
           done
 
       - name: Build C shared library and verify header is up to date
@@ -76,9 +76,9 @@ jobs:
 
       - name: Build and run C ABI examples
         run: |
-          cc -std=c11 -Iinclude examples/c_api_example.c \
+          cc -std=c11 -Iinclude examples/c/c_api_example.c \
             -L/tmp -lsqlpp -Wl,-rpath,/tmp -o /tmp/c_api_example
-          cc -std=c11 -Iinclude examples/c_api_state_example.c \
+          cc -std=c11 -Iinclude examples/c/c_api_state_example.c \
             -L/tmp -lsqlpp -Wl,-rpath,/tmp -o /tmp/c_api_state_example
           rm -f /tmp/sqlpp-c-api-example.db* /tmp/sqlpp_state_example.db*
           /tmp/c_api_example
@@ -197,7 +197,7 @@ jobs:
         env:
           PYTHONPATH: python
           SQLPP_LIBRARY: /tmp/libsqlpp.so
-        run: python3 examples/perf_gate.py --min-rate 600 --workers 4 --requests 5000 --warmup 20
+        run: python3 benchmarks/perf_gate.py --min-rate 600 --workers 4 --requests 5000 --warmup 20
 
   site:
     name: Landing page build

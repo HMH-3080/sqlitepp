@@ -76,14 +76,14 @@ jobs:
 
       - name: Differential SQL smoke
         run: |
-          python examples/differential_test.py --sqlpp "$env:RUNNER_TEMP\sqlpp.exe" --seed 42
+          python tools/differential_test.py --sqlpp "$env:RUNNER_TEMP\sqlpp.exe" --seed 42
 
       - name: Cross-process queue probe
         env:
           PYTHONPATH: python
         run: |
           $env:SQLPP_LIBRARY = Join-Path $env:RUNNER_TEMP "libsqlpp.dll"
-          python examples/mw_probe.py --workload queue --workers 4 --txns 40 --per-tx 4 --repeat 1 --dir "$env:RUNNER_TEMP"
+          python benchmarks/mw_probe.py --workload queue --workers 4 --txns 40 --per-tx 4 --repeat 1 --dir "$env:RUNNER_TEMP"
 
       - name: C ABI examples
         run: |
@@ -91,11 +91,11 @@ jobs:
           $lib = Get-ChildItem $env:RUNNER_TEMP -File | Where-Object { $_.Name -like "*sqlpp*.lib" -or $_.Name -like "*sqlpp*.a" } | Select-Object -First 1
           if (!$lib) { throw "no import library found in $env:RUNNER_TEMP" }
           Write-Host "import library: $($lib.FullName)"
-          clang -std=c11 -Iinclude examples/c_api_example.c $lib.FullName -o "$env:RUNNER_TEMP\c_api_example.exe"
+          clang -std=c11 -Iinclude examples/c/c_api_example.c $lib.FullName -o "$env:RUNNER_TEMP\c_api_example.exe"
           if ($LASTEXITCODE -ne 0) { throw "c_api_example build failed" }
           & "$env:RUNNER_TEMP\c_api_example.exe" "$env:RUNNER_TEMP\c_api_example.db"
           if ($LASTEXITCODE -ne 0) { throw "c_api_example failed" }
-          clang -std=c11 -Iinclude examples/c_api_state_example.c $lib.FullName -o "$env:RUNNER_TEMP\c_api_state_example.exe"
+          clang -std=c11 -Iinclude examples/c/c_api_state_example.c $lib.FullName -o "$env:RUNNER_TEMP\c_api_state_example.exe"
           if ($LASTEXITCODE -ne 0) { throw "c_api_state_example build failed" }
           & "$env:RUNNER_TEMP\c_api_state_example.exe" "$env:RUNNER_TEMP\state_example.db"
           if ($LASTEXITCODE -ne 0) { throw "c_api_state_example failed" }
