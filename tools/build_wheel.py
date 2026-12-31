@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import re
 import zipfile
 from pathlib import Path
 
@@ -30,6 +31,20 @@ PLATFORMS = {
     "linux-x86_64": ("linux_x86_64", "libsqlpp.so"),
     "windows-x86_64": ("win_amd64", "libsqlpp.dll"),
 }
+
+_VERSION_RE = re.compile(r"^(\d+(?:\.\d+)*)(?:-?(a|alpha|b|beta|rc)\.?(\d+))?$")
+
+
+def wheel_version(version: str) -> str:
+    """Normalize a release version to PEP 440 for wheel metadata/filenames."""
+    match = _VERSION_RE.fullmatch(version)
+    if not match:
+        raise SystemExit(f"cannot normalize version {version!r} to a PEP 440 wheel version")
+    base, label, pre_number = match.groups()
+    if not label:
+        return base
+    label = {"alpha": "a", "beta": "b"}.get(label, label)
+    return f"{base}{label}{pre_number}"
 
 
 def record_hash(data: bytes) -> str:
@@ -54,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"missing native library: {lib_src}")
 
     plat_tag, lib_name = PLATFORMS[args.platform]
-    version = args.version
+    version = wheel_version(args.version)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     wheel_path = out_dir / f"sqlpp-{version}-py3-none-{plat_tag}.whl"

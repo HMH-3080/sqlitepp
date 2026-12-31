@@ -251,7 +251,7 @@ with release-mode binaries and smoke-tested before publishing:
 
 - `sqlpp-<version>-linux-x86_64.tar.gz` — `bin/sqlpp`, `lib/libsqlpp.so`, `include/sqlpp.h`, C examples, docs.
 - `sqlpp-<version>-windows-x86_64.zip` — `bin/sqlpp.exe`, `bin/libsqlpp.dll`, `lib/libsqlpp.lib`, header, C examples, docs.
-- `sqlpp-<version>-py3-none-linux_x86_64.whl` / `sqlpp-<version>-py3-none-win_amd64.whl` — Python DB-API wheels with the native library bundled (`python -m pip install <wheel>`).
+- `sqlpp-<wheel-version>-py3-none-linux_x86_64.whl` / `sqlpp-<wheel-version>-py3-none-win_amd64.whl` — Python DB-API wheels with the native library bundled (`python -m pip install <wheel>`; wheel versions are PEP 440 normalized, e.g. `0.1.0-rc.1` → `0.1.0rc1`).
 - `SHA256SUMS` — verify with `sha256sum -c SHA256SUMS`.
 
 Release candidates use tags such as `v0.1.0-rc.1` (marked pre-release); the
