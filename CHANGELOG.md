@@ -9,6 +9,8 @@ releases.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 ### Added
 
 - Pass 22 (release packaging + distribution workflow): added
@@ -27,6 +29,9 @@ releases.
   pre-release versions to PEP 440 for wheel metadata/filenames (`0.1.0-rc.1` →
   `0.1.0rc1`) and the release workflow finds the platform wheel by pattern so
   `-rc.N` tag builds smoke-test and publish correctly.
+- Release publish fix: the `publish` job checks out the repository and passes
+  `--repo "$GITHUB_REPOSITORY"` to `gh release create`, fixing
+  `--generate-notes` failing outside a Git checkout.
 - Pass 21 (site + benchmark refresh): redesigned `site/` with a black/red
   editorial lander inspired by blood-lang.org (giant Anton lockup, ink grain,
   stamp highlights, rail sections, mono ledger benchmark panels); centralized
@@ -293,8 +298,6 @@ releases.
 - `BENCHMARKS.md`: same-host baseline matrix for the multi-writer work
   ("Pass 4 baseline", 2026-12-25).
 
-### Added
-
 - C ABI `sqlpp_schema_version` (schema-change token for driver metadata
   caches) and `sqlpp_fetch_row_pack` (packed row fetch + cursor advance used by
   the Python driver; additive exports in `include/sqlpp.h`).
@@ -379,6 +382,7 @@ releases.
   4,932→2,061). Final exact 60-second panels (`BENCHMARKS.md`): Go **975 vs
   325 req/s (3.00×)**, Python NVMe **1,104 vs 306 (3.61×)**, FastAPI **2,012
   vs 285 (7.06×)**, tmpfs mixed **1,414 vs 2,260 (0.63×, growing table)**.
+
 ### Fixed
 
 - Shared freelist snapshot reuse: `Engine.claim_shared_free_page` could return
@@ -479,8 +483,6 @@ releases.
   move is deferred to a separate C2b step pending its crash-recovery
   rebuild design.
 
-### Fixed
-
 - A CRC-valid WAL header written by an unsupported WAL version, page size or
   format stamp is refused with an explicit `unsupported WAL format ...` error
   instead of being treated as a torn header and reset to the main file, which
@@ -493,7 +495,14 @@ releases.
   page-0 `autoinc_next` write per transaction is gone (see the batched
   allocator under Changed); the starvation did not reproduce in B1 testing.
 
-## [0.1.0] - 2026-12-25
+### Security
+
+- Added `SECURITY.md` with private vulnerability reporting and coordinated disclosure; no independent security audit has been performed. Release artifacts include SHA-256 checksums only and are not code-signed yet (see `docs/RELEASING.md`).
+
+## [0.0.1] - 2026-12-25
+
+Initial prototype snapshot before the public 0.1.0 release.
+
 
 Initial public prototype of Sqlite++: an optimistic multi-writer embedded SQL
 database for single-server applications, written in Blood.
