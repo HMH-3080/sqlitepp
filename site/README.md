@@ -19,9 +19,11 @@ Pages URL. Source files live in `src/`, static assets (mark, favicon, official
 logo) in `public/`, benchmark numbers/metadata in `src/data/benchmarks.ts`,
 strict-type comparison rows in `src/data/types.ts`, and the black/red ink-print
 stylesheet in `src/styles/global.css`. Keep benchmark panel dates, sample kind
-and caveats in sync with `docs/BENCHMARKS.md` (the mixed-tmpfs 1.15× result is
-intentionally shown as an honest weak spot) and type claims in sync with
-`docs/SQL_CONFORMANCE.md` and `sql/sql_tests.blood`.
+and caveats in sync with `docs/BENCHMARKS.md` (the multi-writer write panel is
+the featured/default panel: `compare_sqlite3.py` 16×2000 disjoint/ranges/hot on
+local NVMe single sample 4.2–5.0× with the closer tmpfs history documented; the
+mixed-tmpfs 1.15× result is intentionally shown as an honest weak spot) and type
+claims in sync with `docs/SQL_CONFORMANCE.md` and `sql/sql_tests.blood`.
 
 ## Deployment
 

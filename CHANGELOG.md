@@ -20,7 +20,10 @@ releases.
   FastAPI 8.07×, Python 4.52×, 147.6k tx/s multi-writer), added Windows
   event-wait panel, added a strict-type comparison table against SQLite3
   (`site/src/data/types.ts` + `TypeCompare.astro`: BOOLEAN, UUID,
-  DATE/TIME/TIMESTAMP, JSON, DECIMAL with honest scope caveats), refreshed
+  DATE/TIME/TIMESTAMP, JSON, DECIMAL with honest scope caveats), **promoted the
+  direct multi-writer write comparison vs SQLite3 WAL** (`compare_sqlite3.py`
+  16×2000 disjoint/ranges/hot, 4.2–5.0× NVMe single sample with tmpfs caveat)
+  to a wide featured headline card and the default benchmark panel, refreshed
   platform/SQL/limits copy and executable Linux/Windows/Python/Node/Go
   quickstarts. See BENCHMARKS.md Pass 21.
 - Pass 20 (Windows Node + Go driver parity): added `node/binding.gyp` and

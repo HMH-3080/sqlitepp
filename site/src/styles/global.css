@@ -525,7 +525,7 @@ p {
 /* metrics cards */
 .metric-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
 }
 
@@ -631,6 +631,69 @@ p {
 
 .metric-card.is-honest .metric-value {
   color: var(--honest);
+}
+
+.metric-card.is-featured {
+  grid-column: span 2;
+  min-height: 288px;
+  border-color: var(--rule-strong);
+  background:
+    linear-gradient(135deg, rgb(220 31 58 / 0.14) 0%, transparent 48%),
+    var(--panel);
+}
+
+.metric-card.is-featured::before {
+  transform: scaleX(1);
+}
+
+.metric-card.is-featured:hover {
+  background:
+    linear-gradient(135deg, rgb(220 31 58 / 0.18) 0%, transparent 48%),
+    var(--panel-2);
+}
+
+.metric-card.is-featured .metric-value {
+  font-size: clamp(3.4rem, 5vw, 4.9rem);
+  margin-top: 16px;
+}
+
+.metric-card.is-featured .metric-label {
+  margin-top: 10px;
+  font-size: var(--step-0);
+}
+
+.metric-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  margin-top: 14px;
+  border: 1px solid var(--rule);
+  background: var(--rule);
+}
+
+.metric-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--bg-soft);
+}
+
+.metric-stat span {
+  color: var(--dim);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.metric-stat strong {
+  color: var(--ink);
+  font-family: var(--font-display);
+  font-size: 1.45rem;
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: 0.01em;
 }
 
 .metric-unit {
@@ -1541,6 +1604,13 @@ p {
   }
   .metric-card {
     min-height: 170px;
+  }
+  .metric-card.is-featured {
+    grid-column: auto;
+    min-height: 240px;
+  }
+  .metric-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .bar-row {
     grid-template-columns: minmax(0, 1fr) max-content;

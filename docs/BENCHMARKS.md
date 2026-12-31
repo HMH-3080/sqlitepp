@@ -2830,5 +2830,11 @@ labeled single-sample/median and dated. Linux + Windows support, 175/175 tests,
 on the site; limits copy was corrected (Windows is supported, SQL gaps match
 `docs/SQL_CONFORMANCE.md`). Also added a strict-type comparison table against
 SQLite3 (`site/src/data/types.ts` + `TypeCompare.astro`) covering BOOLEAN, UUID,
-DATE/TIME/TIMESTAMP, JSON and DECIMAL with honest scope caveats.
+DATE/TIME/TIMESTAMP, JSON and DECIMAL with honest scope caveats. Promoted the
+direct multi-writer write comparison (`benchmarks/compare_sqlite3.py`, 16
+workers × 2,000 explicit tx, disjoint / ranges / hot leaf: NVMe single-sample
+788 / 668 / 698 vs 158 / 159 / 156 tx/s = 4.20–4.99×, 0 conflicts vs 158–161M
+SQLite busy retries) to the wide featured headline card and default benchmark
+panel, labeled with the single-sample caveat and the much closer tmpfs history
+(1.4–1.7× historical, 1.02–1.10× later paired run).
 

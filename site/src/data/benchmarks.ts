@@ -32,9 +32,25 @@ export interface Highlight {
   note: string;
   bench: string;
   kind: 'vs-sqlite' | 'engineering' | 'honest';
+  featured?: boolean;
+  stats?: { label: string; value: string }[];
 }
 
 export const highlights: Highlight[] = [
+  {
+    value: '4.2–5.0',
+    unit: '×',
+    label: 'Multi-writer writes vs SQLite3 WAL',
+    note: '16 workers × 2,000 explicit tx · NVMe single sample · 0 conflicts vs ~159M SQLite busy retries',
+    bench: 'multi-writer-writes',
+    kind: 'vs-sqlite',
+    featured: true,
+    stats: [
+      { label: 'disjoint', value: '4.99×' },
+      { label: 'ranges', value: '4.20×' },
+      { label: 'hot leaf', value: '4.47×' },
+    ],
+  },
   {
     value: '5.86',
     unit: '×',
@@ -73,6 +89,37 @@ export const highlights: Highlight[] = [
 // sample kind and caveat next to the number so the site never looks newer than
 // the evidence behind it.
 export const panels: BenchPanel[] = [
+  {
+    id: 'multi-writer-writes',
+    label: 'Multi-writer writes',
+    group: 'vs-sqlite',
+    badge: 'vs SQLite3 · pure write contention',
+    title: 'Multi-writer explicit writes',
+    number: '4.2–5.0×',
+    unit: '16 writers × 2,000 tx · local NVMe single sample',
+    ratio: '788 / 668 / 698 vs 158 / 159 / 156 tx/s',
+    context:
+      'benchmarks/compare_sqlite3.py: 16 worker processes × 2,000 explicit transactions each (32,000 tx/phase), identical prepared UPDATE ... WHERE id = ? with bound parameters and rowcount == 1 checked. disjoint = one table per worker; ranges = disjoint row ranges in one shared table; hot leaf = one row per worker on a shared leaf page. SQLite3 3.53.4 uses WAL + synchronous=FULL + wal_autocheckpoint=0 + busy_timeout=0 with immediate busy retry.',
+    bars: [
+      { label: 'disjoint · Sqlite++', value: 788, display: '788 tx/s', own: true },
+      { label: 'disjoint · SQLite3 WAL', value: 158, display: '158 tx/s' },
+      { label: 'ranges · Sqlite++', value: 668, display: '668 tx/s', own: true },
+      { label: 'ranges · SQLite3 WAL', value: 159, display: '159 tx/s' },
+      { label: 'hot leaf · Sqlite++', value: 698, display: '698 tx/s', own: true },
+      { label: 'hot leaf · SQLite3 WAL', value: 156, display: '156 tx/s' },
+    ],
+    metrics: [
+      ['disjoint', '788 tx/s · 4.99×', '158 tx/s'],
+      ['ranges', '668 tx/s · 4.20×', '159 tx/s'],
+      ['hot leaf', '698 tx/s · 4.47×', '156 tx/s'],
+      ['SQLite busy retries', '0 conflicts', '158–161M retries'],
+      ['transactions', '32,000 / phase', '32,000 / phase'],
+      ['workload', '16 workers × 2,000 tx', 'same SQL · WAL FULL'],
+    ],
+    foot: 'Single run on local encrypted-btrfs NVMe (SQLite3 3.53.4); SQLite busy counts are retry loops, not failed commits. Tmpfs is much closer: a historical paired run measured 1.4–1.7× and a later paired tmpfs run 1.02–1.10×. Reproduce: python3 benchmarks/compare_sqlite3.py --workers 16 --txns 2000 --sqlpp /tmp/sqlpp.',
+    recorded: '2026-12-23',
+    sample: 'single sample, local encrypted-btrfs NVMe',
+  },
   {
     id: 'go-stress',
     label: 'Go stress',

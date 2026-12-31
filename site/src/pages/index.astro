@@ -100,25 +100,25 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
         <div class="rail">
           <span class="rail-num">01</span>
           <h2>benchmarks</h2>
-          <p>what the harness measured. strongest numbers first, weak spots included.</p>
+          <p>multi-writer writes first. strongest numbers and honest weak spots.</p>
         </div>
         <div class="band-body">
           <div class="section-head">
-            <h3 class="band-title">really fast where it counts.</h3>
-            <p>No hand picked demos: the same workload runs on both engines, with balance, stock and final-table invariants checked. Every panel carries its date, sample kind and caveat.</p>
+            <h3 class="band-title">writes don't queue behind one lock.</h3>
+            <p>The first panel is the direct write test: 16 worker processes doing identical explicit updates against Sqlite++ and SQLite3 WAL on the same schema. Go, Python, FastAPI and mixed-read panels follow — with the honest weak spots kept in view. Every panel carries its date, sample kind and caveat.</p>
           </div>
 
           <div class="metric-grid" aria-label="Headline benchmark results">
             {highlights.map((card) => (
               <a
-                class:list={['metric-card', `is-${card.kind}`]}
+                class:list={['metric-card', `is-${card.kind}`, { 'is-featured': card.featured }]}
                 href={`#panel-${card.bench}`}
                 data-open-bench={card.bench}
                 aria-label={`${card.label}: ${card.value}${card.unit}. Open benchmark panel.`}
               >
                 <span class="metric-top">
                   <span class="metric-kind">
-                    {card.kind === 'vs-sqlite' ? 'vs SQLite3' : card.kind === 'honest' ? 'honest weak spot' : 'same-engine scaling'}
+                    {card.kind === 'vs-sqlite' ? (card.featured ? 'vs SQLite3 · write contention' : 'vs SQLite3') : card.kind === 'honest' ? 'honest weak spot' : 'same-engine scaling'}
                   </span>
                   <span class="metric-go" aria-hidden="true">↗</span>
                 </span>
@@ -127,6 +127,16 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
                   <span class="metric-unit">{card.unit}</span>
                 </strong>
                 <span class="metric-label">{card.label}</span>
+                {card.stats && (
+                  <span class="metric-stats">
+                    {card.stats.map((stat) => (
+                      <span class="metric-stat">
+                        <span>{stat.label}</span>
+                        <strong>{stat.value}</strong>
+                      </span>
+                    ))}
+                  </span>
+                )}
                 <span class="metric-note">{card.note}</span>
               </a>
             ))}
@@ -135,7 +145,7 @@ ORDER BY o.id DESC LIMIT 5;</code></pre>
           <BenchmarkTabs />
 
           <p class="method-line">
-            Recorded on a 12-core local host with NVMe / tmpfs; single-run panels are marked. The mixed tmpfs panel is our honest weak spot: +15% throughput, better max latency, slower read p50.
+            Recorded on a 12-core local host with NVMe / tmpfs; single-run and CI samples are marked. The multi-writer write panel is a single NVMe sample; tmpfs is much closer (1.4–1.7× historical, 1.02–1.10× in a later paired run). The mixed tmpfs panel is our honest weak spot: +15% throughput, better max latency, slower read p50.
             Full methodology and raw runs live in <a class="text-link" href={docs.benchmarks}>BENCHMARKS.md</a>.
           </p>
         </div>
