@@ -2,7 +2,7 @@
 namespace sqlpp
 
 test "stateful C ABI: open exec prepare bind step columns tx errors close" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-capi-state")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -122,7 +122,7 @@ test "stateful C ABI: open exec prepare bind step columns tx errors close" {
 }
 
 test "stateful C ABI: last_insert_rowid follows inserts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-capi-rowid")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?

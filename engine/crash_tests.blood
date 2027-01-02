@@ -22,7 +22,7 @@ priv fn cr_main(p1: Vec<u8>, p2: Vec<u8>) -> Vec<u8> {
 }
 
 test "crash injection over MemFs: WAL append truncation at every record phase" {
-    provide { std.sys.MemFs, ShmLockSys } {
+    provide { std.sys.MemFs, ShmLockSys, std.os.Libc } {
         let path = "/crash-append.db"
         let wal_path = "$path-wal"
         let p1a = cr_page(11)
@@ -105,7 +105,7 @@ test "crash injection over MemFs: WAL append truncation at every record phase" {
 }
 
 test "crash injection over MemFs: partial checkpoint, stale WAL tail and torn header" {
-    provide { std.sys.MemFs, ShmLockSys } {
+    provide { std.sys.MemFs, ShmLockSys, std.os.Libc } {
         let path = "/crash-ckpt.db"
         let wal_path = "$path-wal"
         let p1a = cr_page(31)
@@ -230,7 +230,7 @@ priv fn fmt_wal_with_header(move wal: Vec<u8>, move header: Vec<u8>) -> Vec<u8> 
 }
 
 test "readable WAL header from an unsupported version, page size or format is refused, not reset" {
-    provide { std.sys.MemFs, ShmLockSys } {
+    provide { std.sys.MemFs, ShmLockSys, std.os.Libc } {
         let path = "/crash-fmt.db"
         let wal_path = "$path-wal"
         let page = cr_page(61)
@@ -297,7 +297,7 @@ test "readable WAL header from an unsupported version, page size or format is re
 }
 
 test "main-file checksum sidecar detects corrupted checkpointed pages" {
-    provide { std.sys.MemFs, ShmLockSys } {
+    provide { std.sys.MemFs, ShmLockSys, std.os.Libc } {
         let path = "/checksum.db"
         let sum_path = "$path-sum"
         let p1 = cr_page(51)

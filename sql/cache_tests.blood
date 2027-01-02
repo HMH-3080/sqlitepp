@@ -15,7 +15,7 @@ priv fn cache_page(tag: u8) -> Vec<u8> {
 }
 
 test "WriteTx page cache hits, dirty precedence and bounded LRU eviction" {
-    provide { std.sys.MemFs, ShmLockSys } {
+    provide { std.sys.MemFs, ShmLockSys, std.os.Libc } {
         let e = Engine.open("/cache.db")?
         let seed = e.begin_write(.Snapshot)?
         let i: u64 = 1
@@ -76,7 +76,7 @@ test "WriteTx page cache hits, dirty precedence and bounded LRU eviction" {
 }
 
 test "versioned page cache survives read transactions and rejects stale entries" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-page-cache")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -128,7 +128,7 @@ test "versioned page cache survives read transactions and rejects stale entries"
 }
 
 test "auto-commit reads reuse a validated page cache across writes and VACUUM" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-db-pagecache")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -182,7 +182,7 @@ test "auto-commit reads reuse a validated page cache across writes and VACUUM" {
 }
 
 test "page cache persists across commits, explicit transactions and savepoint rollback" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-page-cache-persist")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "engine.db")?
@@ -282,7 +282,7 @@ test "page cache persists across commits, explicit transactions and savepoint ro
 }
 
 test "benchmark report runs a small workload over MemFs" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, ShmLockSys } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, ShmLockSys, std.os.Libc } {
         let report = benchmark_report("/bench.db", 20)?
         assert report.contains("bulk_insert")
         assert report.contains("ipk_point_select")
@@ -299,7 +299,7 @@ test "benchmark report runs a small workload over MemFs" {
 
 
 test "multiwriter worker runs explicit shared transactions and reports raw stats" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-mw-worker")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "mw.db")?
@@ -343,7 +343,7 @@ test "multiwriter worker runs explicit shared transactions and reports raw stats
 }
 
 test "real app worker preserves per-row balance and reports latency stats" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-app-worker")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "app.db")?
@@ -372,7 +372,7 @@ test "real app worker preserves per-row balance and reports latency stats" {
 }
 
 test "profile worker reports begin/exec/commit stats on a shared DB" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-profile-worker")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "prof.db")?
@@ -391,7 +391,7 @@ test "profile worker reports begin/exec/commit stats on a shared DB" {
 }
 
 test "heavy worker reports batch update stats and writes rows on a shared DB" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-heavy-worker")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "heavy.db")?
@@ -420,7 +420,7 @@ test "heavy worker reports batch update stats and writes rows on a shared DB" {
     }
 }
 
-priv fn mw2_scalar(path: str, sql: str) -> Value needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn mw2_scalar(path: str, sql: str) -> Value needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let check = Db.open_shared(path)?
     let rows = check.exec(sql)?
     Db.close(move check)
@@ -434,7 +434,7 @@ priv fn mw2_scalar(path: str, sql: str) -> Value needs { std.sys.Fs, ShmLockSys 
 }
 
 test "mw2 workers write the ids, auto, indexed, queue and mixed workloads and mark completion" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-mw2-worker")?
         defer std.r#test.TempDir.close_quiet(move tmp)
 

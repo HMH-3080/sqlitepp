@@ -187,7 +187,7 @@ priv fn set_stmt_error(mut s: CStmt, code: i32, msg: str) {
     s.last_msg = msg.clone()
 }
 
-priv fn close_conn_slots(move slots: Vec<CConn>) needs { std.sys.Fs, ShmLockSys } {
+priv fn close_conn_slots(move slots: Vec<CConn>) needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     for c in move slots {
         let CConn { db, .. } = move c
         Db.close(move db)
@@ -200,7 +200,7 @@ priv fn drop_stmt_slots(move slots: Vec<CStmt>) {
     }
 }
 
-priv fn open_impl(path: str, flags: u32, mut conn: u64) -> i32 needs { std.sys.Fs, ShmLockSys } {
+priv fn open_impl(path: str, flags: u32, mut conn: u64) -> i32 needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     conn = 0
     let opened: Result<Db, Error> = if (flags & 1) != 0 {
         try { .Ok(Db.open_shared(path)?) } catch { err => .Err(err) }
@@ -223,12 +223,12 @@ priv fn open_impl(path: str, flags: u32, mut conn: u64) -> i32 needs { std.sys.F
 pub fn c_open(path: [u8], flags: u32, mut conn: u64) -> i32 {
     conn = 0
     let p = match bytes_to_strish(path) { .Ok(p) => p, .Err(code) => return code }
-    provide { std.sys.SystemFs, ShmLockSys } { open_impl(p, flags, mut conn) }
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } { open_impl(p, flags, mut conn) }
 }
 
 @export("sqlpp_close")
 pub fn c_close(conn: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         let ConnClaim { lease, data } = move c
         let _ = std.hot.box_retire(move lease)
@@ -237,7 +237,7 @@ pub fn c_close(conn: u64) -> i32 {
     }
 }
 
-priv fn exec_impl(mut conn: CConn, sql_str: str) -> i32 needs { std.sys.Fs, ShmLockSys } {
+priv fn exec_impl(mut conn: CConn, sql_str: str) -> i32 needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     let res: Result<u64, Error> = try {
         let outs = Db.exec_script(mut conn.db, sql_str)?
         let total: u64 = 0
@@ -269,7 +269,7 @@ priv fn exec_impl(mut conn: CConn, sql_str: str) -> i32 needs { std.sys.Fs, ShmL
 
 @export("sqlpp_exec")
 pub fn c_exec(conn: u64, sql: [u8]) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let sql_str = match bytes_to_strish(sql) { .Ok(s) => s, .Err(code) => return code }
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         let code = exec_impl(mut c.data[0], sql_str)
@@ -328,7 +328,7 @@ priv fn prepare_impl(mut conn: CConn, conn_handle: u64, sql_str: str, mut out: u
 @export("sqlpp_prepare")
 pub fn c_prepare(conn: u64, sql: [u8], mut stmt: u64) -> i32 {
     stmt = 0
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let sql_str = match bytes_to_strish(sql) { .Ok(s) => s, .Err(code) => return code }
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         let code = prepare_impl(mut c.data[0], conn, sql_str, mut stmt)
@@ -339,7 +339,7 @@ pub fn c_prepare(conn: u64, sql: [u8], mut stmt: u64) -> i32 {
 
 @export("sqlpp_stmt_close")
 pub fn c_stmt_close(stmt: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
         let StmtClaim { lease, data } = move s
         let _ = std.hot.box_retire(move lease)
@@ -359,7 +359,7 @@ priv fn set_param(mut st: CStmt, idx: u32, v: Value) -> i32 {
 
 @export("sqlpp_bind_i64")
 pub fn c_bind_i64(stmt: u64, idx: u32, val: i64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
         let code = set_param(mut s.data[0], idx, Value.Int(val))
         put_stmt(move s)
@@ -369,7 +369,7 @@ pub fn c_bind_i64(stmt: u64, idx: u32, val: i64) -> i32 {
 
 @export("sqlpp_bind_text")
 pub fn c_bind_text(stmt: u64, idx: u32, text: [u8]) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let t = match bytes_to_strish(text) { .Ok(s) => s, .Err(code) => return code }
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
         let code = set_param(mut s.data[0], idx, Value.Text(t))
@@ -380,7 +380,7 @@ pub fn c_bind_text(stmt: u64, idx: u32, text: [u8]) -> i32 {
 
 @export("sqlpp_bind_null")
 pub fn c_bind_null(stmt: u64, idx: u32) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
         let code = set_param(mut s.data[0], idx, Value.Null)
         put_stmt(move s)
@@ -412,7 +412,7 @@ pub fn c_bind_blob(stmt: u64, idx: u32, data: [u8]) -> i32 {
 
 @export("sqlpp_bind_count")
 pub fn c_bind_count(stmt: u64) -> u32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return 0 }
         let n = s.data[0].params.len().to_u32()
         put_stmt(move s)
@@ -422,7 +422,7 @@ pub fn c_bind_count(stmt: u64) -> u32 {
 
 @export("sqlpp_reset")
 pub fn c_reset(stmt: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
         s.data[0].columns = []
         s.data[0].rows = []
@@ -438,7 +438,7 @@ pub fn c_reset(stmt: u64) -> i32 {
 
 @export("sqlpp_clear_bindings")
 pub fn c_clear_bindings(stmt: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
         let i: u64 = 0
         while i < s.data[0].params.len() {
@@ -452,7 +452,7 @@ pub fn c_clear_bindings(stmt: u64) -> i32 {
 
 priv fn open_stmt_conn(st: CStmt) -> u64 { st.parent }
 
-priv fn step_impl(mut st: CStmt, mut conn: CConn) -> i32 needs { std.sys.Fs, ShmLockSys } {
+priv fn step_impl(mut st: CStmt, mut conn: CConn) -> i32 needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     if st.done { return CSQL_DONE }
     if !st.has_result {
         let res: Result<ExecResult, Error> = try {
@@ -512,7 +512,7 @@ priv fn step_impl(mut st: CStmt, mut conn: CConn) -> i32 needs { std.sys.Fs, Shm
 
 @export("sqlpp_step")
 pub fn c_step(stmt: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
         let parent = s.data[0].parent
         let c = match claim_conn(parent) {
@@ -540,7 +540,7 @@ priv fn current_value(st: CStmt, col: u32) -> Option<Value> {
 
 @export("sqlpp_fetch_row_pack")
 pub fn c_fetch_row_pack(stmt: u64, mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
         if !s.data[0].has_result || s.data[0].done || s.data[0].row_idx >= s.data[0].rows.len() {
             put_stmt(move s)
@@ -590,7 +590,7 @@ pub fn c_fetch_row_pack(stmt: u64, mut out: [u8]) -> i64 {
 
 @export("sqlpp_column_count")
 pub fn c_column_count(stmt: u64) -> u32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return 0 }
         let n: u32 = if s.data[0].has_result { s.data[0].columns.len().to_u32() } else { 0 }
         put_stmt(move s)
@@ -600,7 +600,7 @@ pub fn c_column_count(stmt: u64) -> u32 {
 
 @export("sqlpp_column_name")
 pub fn c_column_name(stmt: u64, col: u32, mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
         let n: i64 = if col.to_u64() < s.data[0].columns.len() {
             let b = str_to_bytes(s.data[0].columns[col.to_u64()])
@@ -613,7 +613,7 @@ pub fn c_column_name(stmt: u64, col: u32, mut out: [u8]) -> i64 {
 
 @export("sqlpp_column_type")
 pub fn c_column_type(stmt: u64, col: u32) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(code) => return code }
         let t: i32 = match current_value(s.data[0], col) {
             .Some(Value.Null) => CSQL_NULL,
@@ -631,7 +631,7 @@ pub fn c_column_type(stmt: u64, col: u32) -> i32 {
 
 @export("sqlpp_column_i64")
 pub fn c_column_i64(stmt: u64, col: u32) -> i64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return 0 }
         let v: i64 = match current_value(s.data[0], col) {
             .Some(Value.Int(n)) => n,
@@ -645,7 +645,7 @@ pub fn c_column_i64(stmt: u64, col: u32) -> i64 {
 
 @export("sqlpp_column_real")
 pub fn c_column_real(stmt: u64, col: u32) -> f64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return 0.0 }
         let v: f64 = match current_value(s.data[0], col) {
             .Some(Value.Real(x)) => x,
@@ -659,7 +659,7 @@ pub fn c_column_real(stmt: u64, col: u32) -> f64 {
 
 @export("sqlpp_column_blob")
 pub fn c_column_blob(stmt: u64, col: u32, mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
         let n: i64 = match current_value(s.data[0], col) {
             .Some(Value.Blob(b)) => copy_bytes_out(b.view_of(), mut out),
@@ -672,7 +672,7 @@ pub fn c_column_blob(stmt: u64, col: u32, mut out: [u8]) -> i64 {
 
 @export("sqlpp_column_text")
 pub fn c_column_text(stmt: u64, col: u32, mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
         let n: i64 = match current_value(s.data[0], col) {
             .Some(v) => {
@@ -689,7 +689,7 @@ pub fn c_column_text(stmt: u64, col: u32, mut out: [u8]) -> i64 {
 
 @export("sqlpp_changes")
 pub fn c_changes(conn: u64) -> u64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
         let n = c.data[0].changes
         put_conn(move c)
@@ -699,7 +699,7 @@ pub fn c_changes(conn: u64) -> u64 {
 
 @export("sqlpp_last_insert_rowid")
 pub fn c_last_insert_rowid(conn: u64) -> i64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
         let v = Db.last_insert_rowid(c.data[0].db)
         put_conn(move c)
@@ -709,7 +709,7 @@ pub fn c_last_insert_rowid(conn: u64) -> i64 {
 
 @export("sqlpp_errmsg")
 pub fn c_errmsg(conn: u64, mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return -1 }
         let b = str_to_bytes(c.data[0].last_msg)
         let n = copy_bytes_out(b.view_of(), mut out)
@@ -720,7 +720,7 @@ pub fn c_errmsg(conn: u64, mut out: [u8]) -> i64 {
 
 @export("sqlpp_stmt_errmsg")
 pub fn c_stmt_errmsg(stmt: u64, mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let s = match claim_stmt(stmt) { .Ok(s) => s, .Err(_) => return -1 }
         let b = str_to_bytes(s.data[0].last_msg)
         let n = copy_bytes_out(b.view_of(), mut out)
@@ -729,13 +729,13 @@ pub fn c_stmt_errmsg(stmt: u64, mut out: [u8]) -> i64 {
     }
 }
 
-priv fn tx_stmt(mut conn: CConn, sql_str: str) -> i32 needs { std.sys.Fs, ShmLockSys } {
+priv fn tx_stmt(mut conn: CConn, sql_str: str) -> i32 needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     exec_impl(mut conn, sql_str)
 }
 
 @export("sqlpp_begin")
 pub fn c_begin(conn: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         let code = tx_stmt(mut c.data[0], "BEGIN")
         put_conn(move c)
@@ -745,7 +745,7 @@ pub fn c_begin(conn: u64) -> i32 {
 
 @export("sqlpp_commit")
 pub fn c_commit(conn: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         let code = tx_stmt(mut c.data[0], "COMMIT")
         put_conn(move c)
@@ -755,7 +755,7 @@ pub fn c_commit(conn: u64) -> i32 {
 
 @export("sqlpp_rollback")
 pub fn c_rollback(conn: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         let code = tx_stmt(mut c.data[0], "ROLLBACK")
         put_conn(move c)
@@ -765,7 +765,7 @@ pub fn c_rollback(conn: u64) -> i32 {
 
 @export("sqlpp_in_transaction")
 pub fn c_in_transaction(conn: u64) -> u32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
         let active = if Db.in_transaction(c.data[0].db) { 1u32 } else { 0u32 }
         put_conn(move c)
@@ -775,7 +775,7 @@ pub fn c_in_transaction(conn: u64) -> u32 {
 
 @export("sqlpp_schema_version")
 pub fn c_schema_version(conn: u64) -> u64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
         let v = Db.schema_version(c.data[0].db)
         put_conn(move c)
@@ -785,7 +785,7 @@ pub fn c_schema_version(conn: u64) -> u64 {
 
 @export("sqlpp_checkpoint")
 pub fn c_checkpoint(conn: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         let res: Result<CheckpointOutcome, Error> = try {
             .Ok(Db.checkpoint(mut c.data[0].db)?)
@@ -811,7 +811,7 @@ pub fn c_checkpoint(conn: u64) -> i32 {
 
 @export("sqlpp_set_lane_quota")
 pub fn c_set_lane_quota(conn: u64, bytes: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         Db.set_lane_quota(mut c.data[0].db, bytes)
         put_conn(move c)
@@ -821,7 +821,7 @@ pub fn c_set_lane_quota(conn: u64, bytes: u64) -> i32 {
 
 @export("sqlpp_set_tx_quota")
 pub fn c_set_tx_quota(conn: u64, pages: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         Db.set_tx_quota_pages(mut c.data[0].db, pages)
         put_conn(move c)
@@ -831,7 +831,7 @@ pub fn c_set_tx_quota(conn: u64, pages: u64) -> i32 {
 
 @export("sqlpp_set_page_quota")
 pub fn c_set_page_quota(conn: u64, pages: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         Db.set_page_quota_pages(mut c.data[0].db, pages)
         put_conn(move c)
@@ -841,7 +841,7 @@ pub fn c_set_page_quota(conn: u64, pages: u64) -> i32 {
 
 @export("sqlpp_set_sync_mode")
 pub fn c_set_sync_mode(conn: u64, mode: i32) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         let sm: SyncMode = if mode == 0 {
             SyncMode.Full
@@ -861,7 +861,7 @@ pub fn c_set_sync_mode(conn: u64, mode: i32) -> i32 {
 
 @export("sqlpp_sync_mode")
 pub fn c_sync_mode(conn: u64) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return CSQL_MISUSE }
         let m = match Db.sync_mode(c.data[0].db) {
             .Full => CSQL_SYNC_FULL,
@@ -875,7 +875,7 @@ pub fn c_sync_mode(conn: u64) -> i32 {
 
 @export("sqlpp_lane_bytes")
 pub fn c_lane_bytes(conn: u64) -> u64 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(_) => return 0 }
         let n = Db.lane_bytes(c.data[0].db)
         put_conn(move c)
@@ -885,7 +885,7 @@ pub fn c_lane_bytes(conn: u64) -> u64 {
 
 @export("sqlpp_backup")
 pub fn c_backup(conn: u64, dest: [u8]) -> i32 {
-    provide { std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let p = match bytes_to_strish(dest) { .Ok(s) => s, .Err(code) => return code }
         let c = match claim_conn(conn) { .Ok(c) => c, .Err(code) => return code }
         let res: Result<(), Error> = try {

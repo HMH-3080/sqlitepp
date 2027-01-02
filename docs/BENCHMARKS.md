@@ -2838,3 +2838,28 @@ SQLite busy retries) to the wide featured headline card and default benchmark
 panel, labeled with the single-sample caveat and the much closer tmpfs history
 (1.4–1.7× historical, 1.02–1.10× later paired run).
 
+
+
+### Pass 24 (2027-01-02): Blood 0.0.30 toolchain upgrade
+
+Upgraded the pinned Blood toolchain **0.0.28 → 0.0.30** (`package.blood`
+toolchain, `verify` lock tag `v0.0.30` commit `c28f0905`, CI/release
+`BLOOD_VERSION`, CONTRIBUTING, bug template, site quickstart). Blood 0.0.29
+tightens capability wiring: `std.os.from_raw` now requires
+`needs { std.os.Libc }`. Raw-descriptor helpers in `engine/engine.blood`
+(`file_size_raw`, `read_into_raw`, `write_at_raw`, `truncate_raw`,
+`sync_raw`, `lock_raw`, `unlock_quiet_raw`, `try_lock_raw`,
+`rollback_tail_raw`, `close_raw`, ...) and their call chains through
+`engine/`, `sql/`, `api/` and `cli/` now declare `std.os.Libc`; roots provide
+it explicitly (`main` in `cli/main.blood`, every `@export` body in
+`api/c_api.blood`/`api/c_api_state.blood`, and test `provide` blocks).
+Blood 0.0.30 itself is a point release with no public `std`/`pkg` signature
+changes (api-diff 0/0/0): staged-build constant-digest layout binding,
+ownership tightening for rebinding lent locals, and a Clang 18+ floor only
+for non-Windows AArch64 (our Linux x86_64 / Windows x64 targets keep the
+Clang 16+ floor). No engine, SQL-dialect or on-disk format changes.
+
+**Verification (Linux, Blood 0.0.30):** `blood check` ok, `blood lint` 0
+findings, **175/175** Blood tests, release cdylib build with generated
+header byte-identical to `include/sqlpp.h`, CLI build ok. Differential,
+driver, perf-gate, soak and site verification run in CI (Linux + Windows).

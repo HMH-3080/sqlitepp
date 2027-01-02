@@ -76,9 +76,9 @@ Prerequisites:
 - Linux x86-64 or arm64 (primary), or Windows x86-64 (core engine, CLI, C ABI
   and Python driver covered by the Windows CI workflow; Node/Go driver
   packaging on Windows is still in progress).
-- [Blood](https://github.com/anomalyco/blood) toolchain **0.0.28** (pinned in
+- [Blood](https://github.com/anomalyco/blood) toolchain **0.0.30** (pinned in
   `package.blood`), Clang 16+, and Python 3 for the differential harness.
-  On Windows install the experimental `blood-0.0.28-windows-x86_64.zip`
+  On Windows install the experimental `blood-0.0.30-windows-x86_64.zip`
   release archive manually (see `.github/workflows/windows.yml`).
 - Optional for driver work: Python 3, Node.js 22+, Go 1.21+.
 
@@ -86,7 +86,7 @@ Install Blood on Linux/macOS:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.28
+sh install.sh --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```

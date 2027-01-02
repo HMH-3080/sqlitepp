@@ -16,11 +16,11 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows x64 (Blood 0.0.28)
+    name: Windows x64 (Blood 0.0.30)
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      BLOOD_VERSION: "0.0.28"
+      BLOOD_VERSION: "0.0.30"
       BLOOD_TEST_TIMEOUT_MS: "120000"
     defaults:
       run:
@@ -34,7 +34,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.28 (experimental Windows x64)
+      - name: Install Blood 0.0.30 (experimental Windows x64)
         run: |
           $ErrorActionPreference = "Stop"
           $ver = $env:BLOOD_VERSION
