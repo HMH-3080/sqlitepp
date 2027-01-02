@@ -1,1 +1,9 @@
-{"allow": ["unwired_export"]}
+{
+  "allow": [
+    "unwired_export",
+    "forwarding_twin",
+    "bool_param_flag",
+    "too_many_params"
+  ],
+  "lexicon": true
+}

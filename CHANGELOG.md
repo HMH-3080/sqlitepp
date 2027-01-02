@@ -11,6 +11,16 @@ releases.
 
 ### Added
 
+- Pass 25 (Blood 0.0.29/0.0.30 feature adoption audit): migrated `package.blood`
+  to the modern `Ffi.links` form via the official `ffi-links` rewrite pass
+  (unconditional C source/flags + per-target linux/windows entries); sealed
+  the `Engine` struct with `@sealed` (`@sealed` on the `ShmLockSys` extern
+  service was tried and rejected by the compiler, recorded in BENCHMARKS.md);
+  enabled lexicon lint (`blood-lint.json`) and fixed its code findings
+  (`SubEval.None` -> `SubEval.Absent`, `DEFAULT_LANE_QUOTA` now `priv`), with
+  `bool_param_flag`/`too_many_params`/`forwarding_twin` advice allow-listed as
+  documented structural exceptions. Full adopted/rejected/not-applicable audit
+  in `docs/BENCHMARKS.md` Pass 25. No engine, SQL, or format changes.
 - Pass 24 (Blood 0.0.30 toolchain upgrade): pinned Blood **0.0.30** in
   `package.blood`/`package.lock` (`verify` tag `v0.0.30`, commit `c28f0905`)
   and in Linux/Windows/release CI, CONTRIBUTING, the bug template and the site

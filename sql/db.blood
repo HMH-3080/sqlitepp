@@ -4941,7 +4941,7 @@ priv fn normalize_planner_preds(cols: Vec<Column>, preds: Vec<Pred>, pred_idx: V
 }
 
 priv enum SubEval {
-    None
+    Absent
     Values { values: Vec<Value> }
     Exists { yes: bool }
     Scalar { value: Value }
@@ -5212,7 +5212,7 @@ priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, e
                 }
                 out.push(SubEval.Exists { yes })
             },
-            _ => out.push(SubEval.None),
+            _ => out.push(SubEval.Absent),
         }
         i += 1
     }
@@ -5251,7 +5251,7 @@ priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Wh
                 let inner = prepare_scalar_subs(e, mut tx, catalog, expr, outer_scope, outer_row, params)?
                 out.push(SubEval.ScalarSubs { subs: inner })
             },
-            _ => out.push(SubEval.None),
+            _ => out.push(SubEval.Absent),
         }
         i += 1
     }

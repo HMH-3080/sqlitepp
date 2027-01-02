@@ -7,16 +7,11 @@ Package {
     test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
         symbols: ["sqlpp_*", "SQLPP_*"]
-        common: Link {
-            c_sources: ["engine/native/shm_lock.c"]
-            c_flags: ["-std=c11"]
-        }
-        linux: Link {
-            ld_flags: ["-pthread"]
-        }
-        windows: Link {
-            libs: ["bcrypt"]
-        }
+        links: [
+            Link { c_sources: ["engine/native/shm_lock.c"], c_flags: ["-std=c11"] }
+            Link { target: "linux", ld_flags: ["-pthread"] }
+            Link { target: "windows", libs: ["bcrypt"] }
+        ]
     }
     toolchain: "0.0.30"
 }

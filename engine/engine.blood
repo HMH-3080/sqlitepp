@@ -104,7 +104,7 @@ pub const PAGE_CACHE_PAGES: u64 = 512
 /// Default global WAL footprint budget; a successful shared commit above it
 /// try-locks the checkpoint mutex and runs an online/quiescent checkpoint
 /// (0 disables automatic checkpoints). API name remains lane_quota.
-pub const DEFAULT_LANE_QUOTA: u64 = 64 * 1024 * 1024
+priv const DEFAULT_LANE_QUOTA: u64 = 64 * 1024 * 1024
 priv const WAL_IDX_HEADER: u64 = 64
 priv const WAL_IDX_ENTRY: u64 = 48
 priv const WAL_IDX_MAGIC: u64 = 0x5844_4953_5050_4c53
@@ -288,6 +288,7 @@ pub struct WriteTx {
 
 /// An open database. Holds raw descriptors so the engine stays an ordinary
 /// affine handle; `Engine.close` releases them.
+@sealed
 pub struct Engine {
     priv db_raw: i32
     priv wal_raw: i32

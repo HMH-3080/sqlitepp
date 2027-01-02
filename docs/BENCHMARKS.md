@@ -2863,3 +2863,48 @@ Clang 16+ floor). No engine, SQL-dialect or on-disk format changes.
 findings, **175/175** Blood tests, release cdylib build with generated
 header byte-identical to `include/sqlpp.h`, CLI build ok. Differential,
 driver, perf-gate, soak and site verification run in CI (Linux + Windows).
+
+
+### Pass 25 (2027-01-02): Blood 0.0.29/0.0.30 feature adoption audit
+
+Audit of the Blood 0.0.29 + 0.0.30 (Pass 24 pin) language/toolchain surface
+against this codebase, adopting what applies and recording why the rest does
+not. No engine semantics, SQL dialect, or on-disk format changes.
+
+**Adopted**
+
+| Item | Adoption |
+|---|---|
+| `Ffi.links` (0.0.29) | `package.blood` migrated with the official `blood rewrite --pass ffi-links --apply` pass: unconditional `common` C source/flags plus per-target `linux` (`-pthread`) and `windows` (`bcrypt`) entries. Linux build verified locally; Windows link verified by CI. |
+| `@sealed` struct (0.0.29) | `Engine` is now `@sealed` (constructed only in `open_engine`; all fields were already `priv`). Check + 175/175 tests pass. |
+| `std.os.Libc` wiring (0.0.29) | Done in Pass 24 (compiler-verified propagation). |
+| Scoped `check`/`test`/`build` (0.0.29), `OLDEST_CHECKOUT_PIN` floor 0.0.30, `BLOOD_ALIGNAS` header emission, preserved host allocator in cdylib | Automatic with the 0.0.30 pin; generated `include/sqlpp.h` byte-identical (Pass 24). |
+| Lexicon lint rules (0.0.29) | Enabled `lexicon: true` in `blood-lint.json`. Fixed its two code findings properly: `enum_none_variant` (`SubEval.None` → `SubEval.Absent`) and `default_boilerplate` (`DEFAULT_LANE_QUOTA` is now package-`priv`). Lint stays at 0 findings. |
+
+**Evaluated and rejected (with reason)**
+
+| Item | Reason |
+|---|---|
+| `@sealed` on `ShmLockSys` | Compiler rejects it: "`@sealed` is not allowed on an `extern service`" (tried, reverted). |
+| `bool_param_flag` / `too_many_params` advice (7 + 11 findings, all on priv hot-path helpers such as `exec_select_ctx`, `publish_lane_tx`) | Refactoring into parameter structs is large churn on the commit/execute hot paths for advice-level signal; allow-listed in `blood-lint.json` and recorded here instead. |
+| `forwarding_twin` advice (`Db.schema_sql`, `run_benchmark`) | Deliberate stable convenience APIs (2 internal callers of `run_benchmark`, driver-facing `schema_sql`); dropping them would churn callers for no behavior gain. Allow-listed. |
+| `Vec.sorted_by_key` | No key-extraction site: `sort_full_rows` already uses std `sort_by` with the custom full-row comparator, which is the ORDER BY hot path. |
+| `std.hash.crc32c_raw_u64` | CRC-32C (Castagnoli) is a different polynomial from the WAL/checksum CRC-32 (IEEE) used on disk; substituting it would break the format. The existing `std.hash.crc32`/`crc32_from` calls already use the std implementation. |
+| `std.test.assert_contains` / `wait_until` mass adoption | Zero current uses and no polling sites in Blood tests; cosmetic churn across 175 tests for no behavior gain. Helpers remain available for new tests. |
+| `std.mem.offset_of` | Engine offsets are documented file-format byte constants, not in-memory struct field offsets. |
+| `Ffi.archives` (musl triples) / Android staticlib | No prebuilt native archives or Android target today; the C shim is built from source per platform. Revisit with arm64/musl artifacts. |
+
+**Not applicable**
+
+| Item | Reason |
+|---|---|
+| `std.Log.Sim` / logging | Engine uses no `std.Log`; diagnostics are `.stats` text. Adding a logging subsystem is a feature, not a migration. |
+| `Poller` move-only, `CStr` scope-bound, `pal_watch_*` Libc rules | Grep-verified: none of these APIs are used in `engine/ sql/ api/ cli/`. |
+| New first-party packages (`s3.sigv4`, `epub`, `bibtex`, html/xml/pdf), RSA/ECDSA crypto, UI/HTTP/gRPC packages | Not used by an embedded single-node database; adopting them would add dependency surface without benefit. |
+| Traits (`@sealed` trait/service forms) | Codebase declares no traits. |
+
+**Verification:** `blood check` ok, `blood lint` 0 findings (lexicon on),
+175/175 Blood tests; release cdylib/CLI builds and header diff in CI
+(Linux + Windows, plus release-artifact workflow). No benchmark numbers are
+claimed for this pass: Pass 24's paired same-source measurement showed the
+toolchain bump itself is performance-neutral within host variance.
