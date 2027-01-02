@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
 
 jobs:
   linux-artifacts:
@@ -166,7 +166,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.30
         run: |
           $ErrorActionPreference = "Stop"
           $ver = $env:BLOOD_VERSION

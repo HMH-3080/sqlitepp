@@ -3,7 +3,7 @@
 namespace sqlpp
 
 test "shared engines: disjoint page commits refresh each other" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared1")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -52,7 +52,7 @@ test "shared engines: disjoint page commits refresh each other" {
 }
 
 test "shared engines: same-page commit conflicts after refreshing the WAL" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared2")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -104,7 +104,7 @@ test "shared engines: same-page commit conflicts after refreshing the WAL" {
 }
 
 test "shared engines: snapshots and conservative checkpoint coordination" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared3")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -185,7 +185,7 @@ test "shared engines: snapshots and conservative checkpoint coordination" {
 }
 
 test "shared Db handles run SQL transactions across engines" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared4")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -231,7 +231,7 @@ test "shared Db handles run SQL transactions across engines" {
 }
 
 test "shared mode: stale snapshot slots from dead processes are reclaimed" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-stale")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -284,7 +284,7 @@ test "shared mode: stale snapshot slots from dead processes are reclaimed" {
 }
 
 test "shared engines: compact WAL index refreshes commits and tolerates reset sidecar" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-walidx")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -333,7 +333,7 @@ test "shared engines: compact WAL index refreshes commits and tolerates reset si
 }
 
 test "shared engines allocate unique page ids across processes without conflicts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-alloc")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -359,7 +359,7 @@ test "shared engines allocate unique page ids across processes without conflicts
 }
 
 test "shared page-id batches stay unique across batch boundaries and racing extenders" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-allocbatch")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -415,7 +415,7 @@ test "shared page-id batches stay unique across batch boundaries and racing exte
 }
 
 test "shared engines recover from corrupted WAL index and missing allocator sidecars" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-sidecars")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -463,7 +463,7 @@ test "shared engines recover from corrupted WAL index and missing allocator side
 }
 
 test "shared checkpoint checksum detects corrupted main page on reopen" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-cksum")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -495,7 +495,7 @@ test "shared checkpoint checksum detects corrupted main page on reopen" {
 }
 
 test "shared engines: root splits on separate tables write per-table meta pages without conflicts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-meta")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -533,7 +533,7 @@ test "shared engines: root splits on separate tables write per-table meta pages 
 }
 
 test "shared engines: index root splits also use per-index meta pages without conflicts" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-idxmeta")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -574,7 +574,7 @@ test "shared engines: index root splits also use per-index meta pages without co
 }
 
 test "shared engines: torn WAL tail and torn WAL header recover from main and continue commits" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-torn")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -638,7 +638,7 @@ test "shared engines: torn WAL tail and torn WAL header recover from main and co
 }
 
 test "shared lanes grow beyond 16MiB per engine and checkpoint resets lane files" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-lanegrow")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -695,7 +695,7 @@ test "shared lanes grow beyond 16MiB per engine and checkpoint resets lane files
 }
 
 test "online incremental checkpoint preserves old snapshots, compacts WAL/lanes and GCs" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-online-ckpt")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -803,7 +803,7 @@ test "online incremental checkpoint preserves old snapshots, compacts WAL/lanes 
 }
 
 test "shared lane quota triggers automatic checkpoint on next write" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-lane-quota")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -848,7 +848,7 @@ test "shared lane quota triggers automatic checkpoint on next write" {
 }
 
 test "shm lock recovers from a dead owner pid" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-dead")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "lock.shm")?
@@ -876,7 +876,7 @@ test "shm lock recovers from a dead owner pid" {
 
 
 test "shared sync modes and WAL-direct commit path" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-syncmode")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -944,7 +944,7 @@ test "shared sync modes and WAL-direct commit path" {
 
 
 test "shared snapshot registry supports more than 64 active snapshots" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-many-snaps")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -970,7 +970,7 @@ test "shared snapshot registry supports more than 64 active snapshots" {
 }
 
 test "shared shm registry supports more than 256 active snapshots" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-snaps")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -998,7 +998,7 @@ test "shared shm registry supports more than 256 active snapshots" {
 }
 
 test "shm snapshot registry: lock-free claim/release, epoch and checkpoint guards, dead owner reclaim" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shm-snap-lf")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "snap.shm")?
@@ -1092,7 +1092,7 @@ test "shm snapshot registry: lock-free claim/release, epoch and checkpoint guard
 }
 
 test "shared engines: lock-free read fast path stays epoch-safe across checkpoint races" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-fast-read")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1196,7 +1196,7 @@ priv fn t_assert_unique(ids: Vec<i64>) {
 }
 
 test "shared batched rowid: interleaved transactions draw unique automatic ids" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-batch-rowid")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1287,7 +1287,7 @@ test "shared batched rowid: interleaved transactions draw unique automatic ids" 
 }
 
 test "shared batched rowid: explicit id inside a reserved batch is skipped" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-batch-skip")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1326,7 +1326,7 @@ test "shared batched rowid: explicit id inside a reserved batch is skipped" {
 }
 
 test "shared batched rowid: seq_hw survives VACUUM and reopen" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-batch-vacuum")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1369,7 +1369,7 @@ test "shared batched rowid: seq_hw survives VACUUM and reopen" {
 }
 
 test "freelist batches: freed pages are reused without file growth" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-freelist-batch")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1408,7 +1408,7 @@ test "freelist batches: freed pages are reused without file growth" {
 }
 
 test "shared freelist: reuse across connections, rollback return and VACUUM reset" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-freelist")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1475,7 +1475,7 @@ test "shared freelist: reuse across connections, rollback return and VACUUM rese
 }
 
 test "checkpoint D1 incremental checksum preserves unchanged CRCs and rebuilds missing sidecar" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-ckpt-d1")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1542,7 +1542,7 @@ test "checkpoint D1 incremental checksum preserves unchanged CRCs and rebuilds m
 }
 
 test "checkpoint D2/D3 global WAL quota, nonzero lock-stat and disabled quota" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-ckpt-d23")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1582,7 +1582,7 @@ test "checkpoint D2/D3 global WAL quota, nonzero lock-stat and disabled quota" {
 }
 
 test "shared freelist claim defers pages freed after the transaction snapshot" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-freelist-snap")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1638,7 +1638,7 @@ test "shared freelist claim defers pages freed after the transaction snapshot" {
 
 
 test "shared allocator reuses unused batch page ids across transactions" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-shared-alloc-spare")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1670,7 +1670,7 @@ test "shared allocator reuses unused batch page ids across transactions" {
 }
 
 test "global lane quota aggregates footprint across engines and defers lane GC" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-global-lane-quota")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1713,7 +1713,7 @@ test "global lane quota aggregates footprint across engines and defers lane GC" 
 
 
 test "lane page frames compress zero-heavy pages and round-trip raw/compressed pages" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-lane-frame")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1777,7 +1777,7 @@ test "lane page frames compress zero-heavy pages and round-trip raw/compressed p
 
 
 test "WAL-direct page records use framed compression and round-trip" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-wal-frame")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1822,7 +1822,7 @@ test "WAL-direct page records use framed compression and round-trip" {
 
 
 test "online backup snapshots latest committed state while another connection holds a transaction" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-online-backup")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let round: u64 = 0
@@ -1868,7 +1868,7 @@ test "online backup snapshots latest committed state while another connection ho
 
 
 test "resource quotas reject oversized transactions and page growth with Error.Quota" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-quota")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1920,7 +1920,7 @@ test "resource quotas reject oversized transactions and page growth with Error.Q
 }
 
 test "snapshot registry exhaustion returns Error.TooManySnapshots" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-snap-full")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1956,7 +1956,7 @@ test "snapshot registry exhaustion returns Error.TooManySnapshots" {
 
 
 test "commutative index rowid-list merge combines concurrent inserts on the same index key" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-index-merge")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -1991,7 +1991,7 @@ test "commutative index rowid-list merge combines concurrent inserts on the same
 
 
 test "commutative integer UPDATE deltas merge on hot row and respect CHECK bounds" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-commutative-row")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?

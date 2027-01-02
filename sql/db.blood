@@ -211,17 +211,17 @@ pub struct SqlTx {
     priv batches_at_begin: Vec<RowidBatch>
 }
 
-pub fn Db.open(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.open(path: str) -> Db needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let engine = Engine.open(path)?
     Db { engine, path: path.clone(), session: .None, shared: false, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [], last_rowid: 0, savepoints: [], savepoint_implicit: false, schema_version: 0, schema_fp: 0, stmt_cache: [], stmt_cache_next: 0 }
 }
 
-pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.open_shared(path: str) -> Db needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let engine = Engine.open_shared(path)?
     Db { engine, path: path.clone(), session: .None, shared: true, cat_cache: .None, session_cache: .None, page_cache: .None, rowid_batches: [], session_batches: [], last_rowid: 0, savepoints: [], savepoint_implicit: false, schema_version: 0, schema_fp: 0, stmt_cache: [], stmt_cache_next: 0 }
 }
 
-pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
+pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     let Db { engine, path, session, shared: _, cat_cache: _, session_cache: _, page_cache: _, rowid_batches: _, session_batches: _, last_rowid: _, savepoints: _, savepoint_implicit: _, schema_version: _, schema_fp: _, stmt_cache: _, stmt_cache_next: _ } = db
     let _ = path
     let e = engine
@@ -232,7 +232,7 @@ pub fn Db.close(move db: Db) needs { std.sys.Fs, ShmLockSys } {
     Engine.close(move e)
 }
 
-pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let wt = Engine.begin_write(mut db.engine, mode)?
     let cache_opt: Option<PageCache> = move db.page_cache
     db.page_cache = .None
@@ -243,7 +243,7 @@ pub fn Db.begin_tx(mut db: Db, mode: Isolation) -> SqlTx needs { std.sys.Fs, Shm
     SqlTx { tx: wt, cat_cache: .None, batches_at_begin: db.rowid_batches.clone() }
 }
 
-pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let SqlTx { tx: wt, cat_cache: _, batches_at_begin } = tx
     let outcome = Engine.commit(mut db.engine, move wt)?
     match Engine.take_last_commit_cache(mut db.engine) {
@@ -258,7 +258,7 @@ pub fn Db.commit_tx(mut db: Db, move tx: SqlTx) -> CommitOutcome needs { std.sys
     outcome
 }
 
-pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs, ShmLockSys } {
+pub fn Db.rollback_tx(mut db: Db, move tx: SqlTx) needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     let SqlTx { tx: wt, cat_cache: _, batches_at_begin } = tx
     let cache_back = Engine.rollback_return_cache(mut db.engine, move wt)
     db.page_cache = .Some(cache_back)
@@ -279,7 +279,7 @@ pub fn Db.last_insert_rowid(db: Db) -> i64 {
 
 /// Materializes the committed state into the main file and resets the WAL when
 /// no active snapshot blocks it (in shared mode: no active transaction).
-pub fn Db.checkpoint(mut db: Db) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.checkpoint(mut db: Db) -> CheckpointOutcome needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     Engine.checkpoint(mut db.engine)?
 }
 
@@ -369,7 +369,7 @@ pub fn Db.stats_text(db: Db) -> str {
     out
 }
 
-priv fn verify_index_tree(e: view Engine, mut tx: WriteTx, root: u64, tinfo: TableInfo, iinfo: IndexInfo, depth: u64, path_keys: Vec<u64>) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn verify_index_tree(e: view Engine, mut tx: WriteTx, root: u64, tinfo: TableInfo, iinfo: IndexInfo, depth: u64, path_keys: Vec<u64>) -> u64 needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let count: u64 = 0
     let entries = btree_collect(e, mut tx, root)?
     for ent in move entries {
@@ -403,7 +403,7 @@ priv fn verify_index_tree(e: view Engine, mut tx: WriteTx, root: u64, tinfo: Tab
     count
 }
 
-pub fn Db.integrity_check(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.integrity_check(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if Db.in_transaction(db) { fail Error.Sql { msg: "integrity_check requires no active transaction" } }
     let wt = Engine.begin_write(mut db.engine, .Snapshot)?
     let res: Result<(u64, u64, u64, u64), Error> = try {
@@ -493,7 +493,7 @@ priv fn note_catalog_schema(mut db: Db, cat: Catalog) -> () fails { Error } {
 
 /// Loads the current catalog using the active session transaction when present
 /// (so metadata commands see uncommitted DDL) or a fresh snapshot otherwise.
-priv fn read_catalog_now(mut db: Db) -> Catalog needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn read_catalog_now(mut db: Db) -> Catalog needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     match session {
@@ -523,7 +523,7 @@ priv fn read_catalog_now(mut db: Db) -> Catalog needs { std.sys.Fs, ShmLockSys }
 
 /// Sorted list of table names currently visible on `db` (including uncommitted
 /// DDL inside an active SQL session transaction).
-pub fn Db.table_names(mut db: Db) -> Vec<str> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.table_names(mut db: Db) -> Vec<str> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let cat = read_catalog_now(mut db)?
     let names: Vec<str> = []
     let i: u64 = 0
@@ -687,12 +687,12 @@ priv fn render_schema(catalog: Catalog, table_filter: str) -> str fails { Error 
 }
 
 /// CREATE TABLE / CREATE INDEX DDL for all tables.
-pub fn Db.schema_sql(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.schema_sql(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     Db.schema_sql_for(mut db, "")?
 }
 
 /// DDL for one table (empty string = all tables).
-pub fn Db.schema_sql_for(mut db: Db, table: str) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.schema_sql_for(mut db: Db, table: str) -> str needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let cat = read_catalog_now(mut db)?
     render_schema(cat, table)?
 }
@@ -732,7 +732,7 @@ priv fn sql_literal(v: Value) -> str fails { Error } {
     }
 }
 
-priv fn dump_with_tx(e: view Engine, mut tx: WriteTx, catalog: Catalog) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn dump_with_tx(e: view Engine, mut tx: WriteTx, catalog: Catalog) -> str needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let out: str = "BEGIN TRANSACTION;\n"
     out.push(render_schema(catalog, "")?)
     let ti: u64 = 0
@@ -762,7 +762,7 @@ priv fn dump_with_tx(e: view Engine, mut tx: WriteTx, catalog: Catalog) -> str n
 }
 
 /// Full SQL dump (schema + INSERT statements, wrapped in BEGIN/COMMIT).
-pub fn Db.dump_sql(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.dump_sql(mut db: Db) -> str needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     match session {
@@ -802,7 +802,7 @@ priv fn backup_remove_quiet(path: str) needs { std.sys.Fs } {
 
 /// Writes the main file pages and checksum sidecar for `r.snapshot` to temp
 /// files, streaming page-by-page without modifying the live main/WAL.
-priv fn backup_write_snapshot(e: view Engine, r: ReadTx, tmp: str, tmp_sum: str) -> Result<(), Error> needs { std.sys.Fs, ShmLockSys } {
+priv fn backup_write_snapshot(e: view Engine, r: ReadTx, tmp: str, tmp_sum: str) -> Result<(), Error> needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     let snap = ReadTx.snapshot(r)
     let pages = Engine.pages_visible(e, snap)
     let fd_res: Result<i32, Error> = try { Result.Ok(open_file_raw(tmp, .ReadWriteCreate)?) } catch { err => .Err(err) }
@@ -856,7 +856,7 @@ priv fn backup_write_snapshot(e: view Engine, r: ReadTx, tmp: str, tmp_sum: str)
 /// snapshot, so other connections/transactions may keep reading and writing
 /// while the backup runs. The snapshot is materialized to temporary files and
 /// atomically renamed into place with an accurate `<dest>-sum` sidecar.
-pub fn Db.backup_to(mut db: Db, dest: str) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.backup_to(mut db: Db, dest: str) -> () needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if Db.in_transaction(db) {
         fail Error.Sql { msg: "cannot backup while a transaction is active" }
     }
@@ -912,7 +912,7 @@ pub fn Db.backup_to(mut db: Db, dest: str) -> () needs { std.sys.Fs, ShmLockSys 
 
 /// Restores `db` from a SQL dump file or a binary backup created by
 /// `.backup`: existing tables are dropped, then the recovered SQL script runs.
-pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.restore_from(mut db: Db, source: str) -> () needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if Db.in_transaction(db) {
         fail Error.Sql { msg: "cannot restore while a transaction is active" }
     }
@@ -1010,7 +1010,7 @@ const DOT_HELP: str = ".help              show this help\n.tables            lis
 
 /// Executes one CLI dot command line (starting with `.`), returning output or
 /// `.Quit`. Used by the interactive REPL and testable without stdio.
-pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let raw = std.text.trim(line)
     if raw.len() == 0 || raw.byte(0) != '.' { fail Error.Sql { msg: "not a dot command" } }
     let i: u64 = 1
@@ -1093,7 +1093,7 @@ pub fn Db.dot_command(mut db: Db, line: str) -> DotResult needs { std.sys.Fs, Sh
 
 /// Runs one statement inside the explicit transaction. SQL transaction-control
 /// statements are rejected here because the handle itself is the transaction.
-pub fn SqlTx.exec(mut tx: SqlTx, mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn SqlTx.exec(mut tx: SqlTx, mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let stmt = parse_sql(sql)?
     exec_sql_tx_stmt(mut tx, mut db, stmt, [])?
 }
@@ -1101,7 +1101,7 @@ pub fn SqlTx.exec(mut tx: SqlTx, mut db: Db, sql: str) -> ExecResult needs { std
 /// Executes a prepared statement inside the explicit transaction, resolving
 /// `params` against the immutable parsed AST without cloning or re-parsing.
 /// Transaction-control statements are rejected like `SqlTx.exec`.
-pub fn SqlTx.exec_prepared(mut tx: SqlTx, mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn SqlTx.exec_prepared(mut tx: SqlTx, mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     Prepared.check_params(p, params)?
     exec_sql_tx_stmt(mut tx, mut db, Prepared.stmt(p), params)?
 }
@@ -1123,7 +1123,7 @@ priv fn sql_cache_invalid(wtx: WriteTx, cat: Catalog) -> bool {
     false
 }
 
-priv fn exec_sql_tx_stmt(mut tx: SqlTx, mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_sql_tx_stmt(mut tx: SqlTx, mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match stmt {
         .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
         .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
@@ -1223,7 +1223,7 @@ priv fn core_stmt_cache_find(cache: Vec<CoreStmtCache>, sql: str, hash: u64) -> 
     .None
 }
 
-pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let hash = std.hash.xxh64(sql, 0x9e37_79b9_7f4a_7c15)
     let hit = core_stmt_cache_find(db.stmt_cache, sql, hash)
     let entry: CoreStmtCache = match hit {
@@ -1266,7 +1266,7 @@ pub fn Db.exec(mut db: Db, sql: str) -> ExecResult needs { std.sys.Fs, ShmLockSy
 /// semantics identical to `Db.exec`, without re-parsing or cloning the AST).
 /// Parameters are resolved at runtime against the immutable parsed statement.
 /// EXPLAIN QUERY PLAN prepared statements return plan rows without executing.
-pub fn Db.exec_prepared(mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.exec_prepared(mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     Prepared.check_params(p, params)?
     let is_explain = Prepared.is_explain(p)
     let stmt = Prepared.stmt(p)
@@ -1278,7 +1278,7 @@ pub fn Db.exec_prepared(mut db: Db, p: Prepared, params: Vec<Value>) -> ExecResu
     }
 }
 
-priv fn exec_dispatch(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_dispatch(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if stmt_is_ddl(stmt) { db.schema_version += 1 }
     match stmt {
         .Begin => exec_session_begin(mut db)?,
@@ -1301,7 +1301,7 @@ priv fn exec_dispatch(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult 
     }
 }
 
-priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let active = match db.session {
         .Some(_) => true,
         .None => false,
@@ -1329,7 +1329,7 @@ priv fn exec_session_begin(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLock
     .Changed { affected: 0 }
 }
 
-priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     db.session_cache = .None
@@ -1357,7 +1357,7 @@ priv fn exec_session_commit(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLoc
     }
 }
 
-priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_session_rollback(mut db: Db) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     db.session_cache = .None
@@ -1407,7 +1407,7 @@ priv fn clone_savepoint(sp: SessionSavepoint) -> SessionSavepoint {
     }
 }
 
-priv fn exec_savepoint(mut db: Db, name: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_savepoint(mut db: Db, name: str) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let had = match db.session { .Some(_) => true, .None => false }
     if !had {
         let _ = exec_session_begin(mut db)?
@@ -1435,7 +1435,7 @@ priv fn savepoint_index(savepoints: Vec<SessionSavepoint>, name: str) -> Option<
     .None
 }
 
-priv fn exec_rollback_to_savepoint(mut db: Db, name: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_rollback_to_savepoint(mut db: Db, name: str) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let idx_opt = savepoint_index(db.savepoints, name)
     let idx = match idx_opt { .Some(i) => i, .None => fail Error.Sql { msg: "no such savepoint: $name" } }
     let sess: Option<WriteTx> = move db.session
@@ -1463,7 +1463,7 @@ priv fn exec_rollback_to_savepoint(mut db: Db, name: str) -> ExecResult needs { 
     }
 }
 
-priv fn exec_release_savepoint(mut db: Db, name: str) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_release_savepoint(mut db: Db, name: str) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let idx_opt = savepoint_index(db.savepoints, name)
     let idx = match idx_opt { .Some(i) => i, .None => fail Error.Sql { msg: "no such savepoint: $name" } }
     let new_sp: Vec<SessionSavepoint> = []
@@ -1480,7 +1480,7 @@ priv fn exec_release_savepoint(mut db: Db, name: str) -> ExecResult needs { std.
     .Changed { affected: 0 }
 }
 
-priv fn exec_session_stmt(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_session_stmt(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let session: Option<WriteTx> = move db.session
     db.session = .None
     match session {
@@ -1500,7 +1500,7 @@ priv fn exec_session_stmt(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecRes
 
 /// Runs one statement in an auto-commit transaction. Writes retry up to 16
 /// times on optimistic conflicts; SELECT runs on a snapshot and leaves no trace.
-priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_auto_commit(mut db: Db, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let saved_last = db.last_rowid
     if stmt_is_read(stmt) {
         let cache_opt: Option<PageCache> = move db.page_cache
@@ -1588,7 +1588,7 @@ pub fn format_result(res: ExecResult) -> str {
     }
 }
 
-priv fn exec_chunk(mut db: Db, buf: std.bytes.Bytes, mut out: Vec<ExecResult>) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_chunk(mut db: Db, buf: std.bytes.Bytes, mut out: Vec<ExecResult>) -> () needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let raw: str = try {
         buf.to_str()?
     } catch { std.Malformed { .. } => fail Error.Sql { msg: "invalid UTF-8 in script" } }
@@ -1601,7 +1601,7 @@ priv fn exec_chunk(mut db: Db, buf: std.bytes.Bytes, mut out: Vec<ExecResult>) -
 
 /// Runs a SQL script of semicolon-separated statements. Semicolons inside
 /// single-quoted strings (including doubled quotes) do not split statements.
-pub fn Db.exec_script(mut db: Db, sql: str) -> Vec<ExecResult> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+pub fn Db.exec_script(mut db: Db, sql: str) -> Vec<ExecResult> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let results: Vec<ExecResult> = []
     let cur = std.bytes.Bytes.new()
     let in_str = false
@@ -1646,7 +1646,7 @@ priv fn stmt_is_read(stmt: Stmt) -> bool {
     }
 }
 
-priv fn run_in_tx(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
+priv fn run_in_tx(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     try {
         .Ok(exec_stmt(mut e, mut tx, stmt, params, mut batches, mut last_rowid)?)
     } catch { err => .Err(err) }
@@ -1681,7 +1681,7 @@ priv fn catalog_cache_matches(e: view Engine, snapshot: u64, cc: CatalogCache) -
 
 /// Returns the catalog visible to `tx`, reusing the persistent cache when all
 /// catalog/meta page version keys still match this transaction's snapshot.
-priv fn cached_catalog_for(mut db: Db, mut tx: WriteTx) -> Catalog needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn cached_catalog_for(mut db: Db, mut tx: WriteTx) -> Catalog needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let snapshot = WriteTx.snapshot(tx)
     let hit = match db.cat_cache {
         .Some(cc) => catalog_cache_matches(db.engine, snapshot, cc),
@@ -1702,7 +1702,7 @@ priv fn cached_catalog_for(mut db: Db, mut tx: WriteTx) -> Catalog needs { std.s
 
 /// Runs a statement inside the active SQL session using the session catalog
 /// cache. Control statements are rejected here (handled by `exec_dispatch`).
-priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match stmt {
         .Begin => fail Error.Sql { msg: "BEGIN is not allowed inside an explicit transaction handle" },
         .Commit => fail Error.Sql { msg: "COMMIT is not allowed inside an explicit transaction handle" },
@@ -1765,7 +1765,7 @@ priv fn exec_session_cached_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params
 }
 
 /// Runs one auto-commit statement with catalog cache support.
-priv fn run_auto_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys } {
+priv fn run_auto_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>) -> Result<ExecResult, Error> needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     try {
         match stmt {
             .Vacuum => {
@@ -1798,7 +1798,7 @@ priv fn run_auto_stmt(mut db: Db, mut tx: WriteTx, stmt: Stmt, params: Vec<Value
     } catch { err => .Err(err) }
 }
 
-priv fn load_catalog(e: view Engine, mut tx: WriteTx) -> Catalog needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn load_catalog(e: view Engine, mut tx: WriteTx) -> Catalog needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let page_opt: Option<Vec<u8>> = try {
         .Some(tx.read(e, 0)?)
     } catch {
@@ -1872,7 +1872,7 @@ priv fn write_catalog(mut tx: WriteTx, catalog: Catalog) fails { Error } {
 /// freelist head (updated by B-tree page alloc/free during the statement) is
 /// preserved instead of overwritten by the stale in-memory value.
 /// Current `seq_hw` of a meta page as visible to `tx` (0 when unreadable).
-priv fn meta_seq_of(e: view Engine, mut tx: WriteTx, meta_page: u64) -> u64 needs { std.sys.Fs, ShmLockSys } {
+priv fn meta_seq_of(e: view Engine, mut tx: WriteTx, meta_page: u64) -> u64 needs { std.sys.Fs, ShmLockSys, std.os.Libc } {
     let res: Result<u64, Error> = try {
         let pv = tx.read(e, meta_page)?
         .Ok(match decode_meta_page_full(std.bytes.Bytes.from_vec(move pv)) {
@@ -1892,7 +1892,7 @@ priv fn write_meta_root(e: view Engine, mut tx: WriteTx, meta_page: u64, root: u
 /// Persists table root changes into each table's own metadata page (avoiding
 /// shared catalog page 0); legacy tables without meta pages and secondary
 /// index roots still use page 0.
-priv fn write_catalog_roots(e: view Engine, mut tx: WriteTx, catalog: Catalog) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn write_catalog_roots(e: view Engine, mut tx: WriteTx, catalog: Catalog) needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let fresh = load_catalog(e, mut tx)?
     let page0_dirty = false
     let i: u64 = 0
@@ -2280,7 +2280,7 @@ priv fn resolve_like_pattern(v: Value, params: Vec<Value>) -> Value fails { Erro
     }
 }
 
-priv fn exec_stmt(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_stmt(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match stmt {
         .Vacuum => exec_vacuum(e, mut tx)?,
         other => {
@@ -2290,7 +2290,7 @@ priv fn exec_stmt(mut e: Engine, mut tx: WriteTx, stmt: Stmt, params: Vec<Value>
     }
 }
 
-priv fn exec_stmt_with_catalog(mut e: Engine, mut tx: WriteTx, stmt: Stmt, catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_stmt_with_catalog(mut e: Engine, mut tx: WriteTx, stmt: Stmt, catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match stmt {
         .Create { table, cols, if_not_exists, checks, fks } => exec_create(e, mut tx, table, cols, if_not_exists, checks, fks, catalog)?,
         .CreateIndex { name, table, cols, unique, if_not_exists } => exec_create_index(e, mut tx, name, table, cols, unique, if_not_exists, catalog)?,
@@ -2460,7 +2460,7 @@ priv fn fk_child_ordinals(cols: Vec<Column>, fk: ForeignKey) -> Vec<u64> fails {
     out
 }
 
-priv fn fk_parent_exists(e: view Engine, mut tx: WriteTx, catalog: Catalog, target: FkTarget, vals: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn fk_parent_exists(e: view Engine, mut tx: WriteTx, catalog: Catalog, target: FkTarget, vals: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let root = catalog.tables[target.ti].root
     let plen = catalog.tables[target.ti].cols.len()
     let entries = btree_collect(e, mut tx, root)?
@@ -2481,7 +2481,7 @@ priv fn fk_parent_exists(e: view Engine, mut tx: WriteTx, catalog: Catalog, targ
     false
 }
 
-priv fn check_child_fks(e: view Engine, mut tx: WriteTx, catalog: Catalog, fks: Vec<ForeignKey>, cols: Vec<Column>, rows: Vec<PreparedInsert>) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn check_child_fks(e: view Engine, mut tx: WriteTx, catalog: Catalog, fks: Vec<ForeignKey>, cols: Vec<Column>, rows: Vec<PreparedInsert>) needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let fi: u64 = 0
     while fi < fks.len() {
         let fk = fks[fi]
@@ -2509,7 +2509,7 @@ priv fn check_child_fks(e: view Engine, mut tx: WriteTx, catalog: Catalog, fks: 
     }
 }
 
-priv fn check_parent_refs(e: view Engine, mut tx: WriteTx, catalog: Catalog, parent_name: str, old_row: Vec<Value>, new_row: Vec<Value>, has_new: bool) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn check_parent_refs(e: view Engine, mut tx: WriteTx, catalog: Catalog, parent_name: str, old_row: Vec<Value>, new_row: Vec<Value>, has_new: bool) needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let cti: u64 = 0
     while cti < catalog.tables.len() {
         let child = catalog.tables[cti]
@@ -2641,7 +2641,7 @@ priv fn exec_returning(table_name: str, cols: Vec<Column>, move ret: SelectList,
 }
 
 /// Collects child rows whose FK columns match the parent key tuple `vals`.
-priv fn find_fk_child_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, child_ti: u64, child_ord: Vec<u64>, vals: Vec<Value>) -> Vec<PreparedInsert> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn find_fk_child_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, child_ti: u64, child_ord: Vec<u64>, vals: Vec<Value>) -> Vec<PreparedInsert> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let out: Vec<PreparedInsert> = []
     let child = catalog.tables[child_ti]
     let clen = child.cols.len()
@@ -2670,7 +2670,7 @@ priv fn find_fk_child_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, ch
 /// rows (honouring their own FK actions); SET NULL rewrites child FK columns
 /// to NULL with index maintenance and constraint checks. Returns whether any
 /// catalog root changed.
-priv fn apply_fk_on_delete(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, parent_name: str, parent_row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn apply_fk_on_delete(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, parent_name: str, parent_row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let changed = false
     // Pass 1: RESTRICT preflight before any mutation.
     let cti: u64 = 0
@@ -2797,7 +2797,7 @@ priv fn apply_fk_on_delete(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
     changed
 }
 
-priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, if_not_exists: bool, checks: Vec<str>, fks: Vec<ForeignKey>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_create(e: view Engine, mut tx: WriteTx, table: str, cols: Vec<ColSpec>, if_not_exists: bool, checks: Vec<str>, fks: Vec<ForeignKey>, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let i: u64 = 0
     while i < catalog.tables.len() {
         if catalog.tables[i].name == table {
@@ -3009,14 +3009,14 @@ priv fn index_root_value(root: u64) -> Vec<u8> {
     b.into_vec()
 }
 
-priv fn index_new_empty_tree(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_new_empty_tree(e: view Engine, mut tx: WriteTx) -> u64 needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let root = btree_alloc_page(e, mut tx)?
     let emp = btree_empty_leaf()
     tx.write(root, emp.view_of())?
     root
 }
 
-priv fn index_insert_tree(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, depth: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_insert_tree(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, depth: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let key = match index_key_for(vals[depth], cols[ci_list[depth]].kind) {
         .Some(k) => k,
         .None => return root,
@@ -3057,7 +3057,7 @@ priv fn index_insert_tree(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<
     btree_put(e, mut tx, root, key, rv.view_of())?
 }
 
-priv fn index_remove_tree(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, depth: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_remove_tree(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, depth: u64, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let key = match index_key_for(vals[depth], cols[ci_list[depth]].kind) {
         .Some(k) => k,
         .None => return root,
@@ -3106,7 +3106,7 @@ priv fn index_remove_tree(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<
     }
 }
 
-priv fn index_lookup_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>) -> Vec<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_lookup_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>) -> Vec<u64> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let cur = root
     let depth: u64 = 0
     while depth < ci_list.len() {
@@ -3132,7 +3132,7 @@ priv fn index_lookup_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: Ve
 /// predicates at `depth` (range/equality keys at that level, then recurses).
 /// Returns a superset of matching rows; full WHERE rechecking resolves prefix
 /// collisions and unsupported predicate shapes.
-priv fn index_collect_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, preds: Vec<Pred>, pred_idx: Vec<u64>, depth: u64) -> Vec<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_collect_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, preds: Vec<Pred>, pred_idx: Vec<u64>, depth: u64) -> Vec<u64> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let ids: Vec<u64> = []
     let ci = ci_list[depth]
     let kind = cols[ci].kind
@@ -3168,7 +3168,7 @@ priv fn index_collect_rowids(e: view Engine, mut tx: WriteTx, root: u64, cols: V
     ids
 }
 
-priv fn index_free_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64) -> () needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_free_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64) -> () needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if depth + 1 < ci_list.len() {
         let entries = btree_collect(e, mut tx, root)?
         for ent in move entries {
@@ -3179,7 +3179,7 @@ priv fn index_free_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec
     btree_free_tree(e, mut tx, root)?
 }
 
-priv fn index_collect_subtree_rowids(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64) -> Vec<u64> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_collect_subtree_rowids(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64) -> Vec<u64> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let ids: Vec<u64> = []
     let entries = btree_collect(e, mut tx, root)?
     for ent in move entries {
@@ -3207,13 +3207,13 @@ priv fn same_index_tuple(a: Vec<Value>, b: Vec<Value>) -> bool {
 
 /// Adds an index entry; single-column indexes are one B-tree level, composite
 /// indexes nest one B-tree level per indexed column.
-priv fn index_add(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_add(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if ci_list.len() == 0 { return root }
     index_insert_tree(e, mut tx, root, cols, ci_list, vals, 0, rowid_key)?
 }
 
 /// Removes an index entry from a nested single/composite index tree.
-priv fn index_remove(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_remove(e: view Engine, mut tx: WriteTx, root: u64, cols: Vec<Column>, ci_list: Vec<u64>, vals: Vec<Value>, rowid_key: u64) -> u64 needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if ci_list.len() == 0 { return root }
     index_remove_tree(e, mut tx, root, cols, ci_list, vals, 0, rowid_key)?
 }
@@ -3265,7 +3265,7 @@ priv fn same_col_value(a: Value, b: Value) -> bool {
 /// replaced by UPDATE). Existing rows are fetched and compared by full tuple
 /// values so single-column buckets and composite hash collisions do not
 /// reject distinct tuples.
-priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: IndexInfo, cols: Vec<Column>, new_vals: Vec<Value>, old_ids: Set<u64>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: IndexInfo, cols: Vec<Column>, new_vals: Vec<Value>, old_ids: Set<u64>) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let ci_list = idx.cols
     let ids = index_lookup_rowids(e, mut tx, idx.root, cols, ci_list, new_vals)?
     for rid in move ids {
@@ -3296,7 +3296,7 @@ priv fn index_conflicts(e: view Engine, mut tx: WriteTx, table_root: u64, idx: I
 /// Inserts index entries for `row` into every index of `table_name`, updating
 /// `catalog.indexes[*].root` when an index tree splits/grows; answers whether
 /// any root changed.
-priv fn add_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table_name: str, cols: Vec<Column>, rowid_key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn add_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table_name: str, cols: Vec<Column>, rowid_key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let changed = false
     let ti = table_index(catalog.tables, table_name)?
     let table_root = catalog.tables[ti].root
@@ -3353,7 +3353,7 @@ priv fn indexed_values_changed(cols: Vec<Column>, catalog: Catalog, table_name: 
 }
 
 /// Removes index entries for `row` from every index of `table_name`.
-priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table_name: str, cols: Vec<Column>, rowid_key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, table_name: str, cols: Vec<Column>, rowid_key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let changed = false
     let i: u64 = 0
     while i < catalog.indexes.len() {
@@ -3382,7 +3382,7 @@ priv fn remove_row_indexes(e: view Engine, mut tx: WriteTx, mut catalog: Catalog
     changed
 }
 
-priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str, colnames: Vec<str>, unique: bool, if_not_exists: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str, colnames: Vec<str>, unique: bool, if_not_exists: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let i: u64 = 0
     while i < catalog.indexes.len() {
         if catalog.indexes[i].name == name {
@@ -3470,7 +3470,7 @@ priv fn exec_create_index(e: view Engine, mut tx: WriteTx, name: str, table: str
     .Changed { affected: 0 }
 }
 
-priv fn exec_drop_index(e: view Engine, mut tx: WriteTx, name: str, if_exists: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_drop_index(e: view Engine, mut tx: WriteTx, name: str, if_exists: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let i: u64 = 0
     while i < catalog.indexes.len() {
         if catalog.indexes[i].name == name { break }
@@ -3501,7 +3501,7 @@ priv fn exec_drop_index(e: view Engine, mut tx: WriteTx, name: str, if_exists: b
     .Changed { affected: 0 }
 }
 
-priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, if_exists: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, if_exists: bool, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let te: u64 = 0
     while te < catalog.tables.len() {
         if catalog.tables[te].name == table { break }
@@ -3541,7 +3541,7 @@ priv fn exec_drop_table(e: view Engine, mut tx: WriteTx, table: str, if_exists: 
     .Changed { affected: 0 }
 }
 
-priv fn exec_alter_rename(e: view Engine, mut tx: WriteTx, table: str, new_name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_alter_rename(e: view Engine, mut tx: WriteTx, table: str, new_name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let _ti = table_index(catalog.tables, table)?
     if !(new_name == table) {
         let k: u64 = 0
@@ -3564,7 +3564,7 @@ priv fn exec_alter_rename(e: view Engine, mut tx: WriteTx, table: str, new_name:
     .Changed { affected: 0 }
 }
 
-priv fn exec_alter_rename_column(e: view Engine, mut tx: WriteTx, table: str, old_name: str, new_name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_alter_rename_column(e: view Engine, mut tx: WriteTx, table: str, old_name: str, new_name: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let cols = catalog.tables[ti].cols
     let ci = column_index(cols, old_name)?
@@ -3582,7 +3582,7 @@ priv fn exec_alter_rename_column(e: view Engine, mut tx: WriteTx, table: str, ol
     .Changed { affected: 0 }
 }
 
-priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: str, kind: ColKind, scale: u8, precision: u8, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: str, kind: ColKind, scale: u8, precision: u8, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let old_cols = catalog.tables[ti].cols.len()
     let ci: u64 = 0
@@ -3623,7 +3623,7 @@ priv fn exec_alter_add_column(e: view Engine, mut tx: WriteTx, table: str, col: 
     .Changed { affected: 0 }
 }
 
-priv fn exec_alter_drop_column(e: view Engine, mut tx: WriteTx, table: str, col: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_alter_drop_column(e: view Engine, mut tx: WriteTx, table: str, col: str, catalog: Catalog) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let ti = table_index(catalog.tables, table)?
     let old_cols_n = catalog.tables[ti].cols.len()
     if old_cols_n <= 1 { fail Error.Sql { msg: "cannot drop the only column of table ${table}" } }
@@ -3750,7 +3750,7 @@ priv fn exec_alter_drop_column(e: view Engine, mut tx: WriteTx, table: str, col:
     .Changed { affected: 0 }
 }
 
-priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match btree_max_key(e, mut tx, root)? {
         .Some(k) => {
             let n = btree_rowid_of_key(k)
@@ -3766,7 +3766,7 @@ priv fn next_rowid(e: view Engine, mut tx: WriteTx, root: u64) -> i64 needs { st
 /// transaction commits; see `Db.commit_tx`). Concurrent reservers
 /// serialize on the meta page at COMMIT instead of handing out
 /// overlapping ranges that both survive.
-priv fn reserve_rowid_batch_in_tx(e: view Engine, mut tx: WriteTx, table: str, meta_page: u64, cur_root: u64) -> RowidBatch needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn reserve_rowid_batch_in_tx(e: view Engine, mut tx: WriteTx, table: str, meta_page: u64, cur_root: u64) -> RowidBatch needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let decoded: Option<(u64, u64)> = try {
         let pv = tx.read(e, meta_page)?
         decode_meta_page_full(std.bytes.Bytes.from_vec(move pv))
@@ -3799,7 +3799,7 @@ priv fn reserve_rowid_batch_in_tx(e: view Engine, mut tx: WriteTx, table: str, m
 /// reserved batch (reserving a fresh batch when exhausted). Ids already
 /// taken by explicit inserts inside the batch range are skipped, never
 /// handed out twice.
-priv fn draw_auto_rowid(e: view Engine, mut tx: WriteTx, mut batches: Vec<RowidBatch>, table: str, meta_page: u64, root: u64) -> i64 needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn draw_auto_rowid(e: view Engine, mut tx: WriteTx, mut batches: Vec<RowidBatch>, table: str, meta_page: u64, root: u64) -> i64 needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let done = false
     let result: i64 = 0
     while !done {
@@ -3849,7 +3849,7 @@ priv fn check_not_null_rows(table_name: str, cols: Vec<Column>, rows: Vec<Prepar
     }
 }
 
-priv fn check_unique_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, table_root: u64, table_name: str, cols: Vec<Column>, rows: Vec<PreparedInsert>, old_ids: Set<u64>) needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn check_unique_rows(e: view Engine, mut tx: WriteTx, catalog: Catalog, table_root: u64, table_name: str, cols: Vec<Column>, rows: Vec<PreparedInsert>, old_ids: Set<u64>) needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let ii: u64 = 0
     while ii < catalog.indexes.len() {
         if catalog.indexes[ii].table == table_name && catalog.indexes[ii].unique {
@@ -3954,7 +3954,7 @@ priv fn index_matches_target(idx: IndexInfo, target: Vec<u64>) -> bool {
     true
 }
 
-priv fn find_conflict_upsert(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, target_any: bool, check_pk: bool, target_idx: Option<u64>, row: Vec<Value>) -> Option<PreparedInsert> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn find_conflict_upsert(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, target_any: bool, check_pk: bool, target_idx: Option<u64>, row: Vec<Value>) -> Option<PreparedInsert> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let table_name = catalog.tables[ti].name.clone()
     let cols_meta = catalog.tables[ti].cols.clone()
     let table_root = catalog.tables[ti].root
@@ -4020,7 +4020,7 @@ priv fn find_conflict_upsert(e: view Engine, mut tx: WriteTx, catalog: Catalog, 
     .None
 }
 
-priv fn insert_upsert_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn insert_upsert_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, key: u64, row: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let check_rows: Vec<PreparedInsert> = [PreparedInsert { key, row: row.clone() }]
     check_not_null_rows(table_name, cols, check_rows)?
     if catalog.tables[ti].parsed_checks.len() > 0 {
@@ -4058,7 +4058,7 @@ priv fn insert_upsert_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog,
     true
 }
 
-priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, old_key: u64, old_row: Vec<Value>, new_row: Vec<Value>, cols: Vec<Column>, table_name: str) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, old_key: u64, old_row: Vec<Value>, new_row: Vec<Value>, cols: Vec<Column>, table_name: str) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let pk_col = catalog.tables[ti].pk_col
     let table_root = catalog.tables[ti].root
     let new_key = old_key
@@ -4120,7 +4120,7 @@ priv fn apply_upsert_update_row(e: view Engine, mut tx: WriteTx, mut catalog: Ca
     true
 }
 
-priv fn exec_insert(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, select: Vec<Stmt>, on_conflict: Option<OnConflict>, or_action: InsertOr, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, select: Vec<Stmt>, on_conflict: Option<OnConflict>, or_action: InsertOr, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let input_rows: Vec<Vec<Option<Value>>> = if select.len() > 0 {
         let res = run_subquery(e, mut tx, catalog, select[0].clone(), params, last_rowid)?
         match res {
@@ -4144,7 +4144,7 @@ priv fn exec_insert(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option
     }
 }
 
-priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict, returning: Option<SelectList>, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, oc: OnConflict, returning: Option<SelectList>, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let last_inserted: i64 = last_rowid
     let returned: Vec<Vec<Value>> = []
     let ti = table_index(catalog.tables, table)?
@@ -4331,7 +4331,7 @@ priv fn exec_insert_upsert(mut e: Engine, mut tx: WriteTx, mut catalog: Catalog,
 
 /// Finds existing rows that conflict with `row` on any PRIMARY KEY or UNIQUE
 /// index (used by INSERT OR REPLACE). Returned keys are distinct.
-priv fn collect_replace_conflicts(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, key: u64, row: Vec<Value>) -> Vec<PreparedInsert> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn collect_replace_conflicts(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, key: u64, row: Vec<Value>) -> Vec<PreparedInsert> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let out: Vec<PreparedInsert> = []
     let seen: Set<u64> = Set.new()
     let root = catalog.tables[ti].root
@@ -4390,7 +4390,7 @@ priv fn collect_replace_conflicts(e: view Engine, mut tx: WriteTx, catalog: Cata
     out
 }
 
-priv fn remove_replace_conflict(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, conf: PreparedInsert) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn remove_replace_conflict(e: view Engine, mut tx: WriteTx, mut catalog: Catalog, ti: u64, table_name: str, cols: Vec<Column>, conf: PreparedInsert) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let changed = false
     if remove_row_indexes(e, mut tx, mut catalog, table_name, cols, conf.key, conf.row)? {
         changed = true
@@ -4404,7 +4404,7 @@ priv fn remove_replace_conflict(e: view Engine, mut tx: WriteTx, mut catalog: Ca
     changed
 }
 
-priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, or_action: InsertOr, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_insert_plain(mut e: Engine, mut tx: WriteTx, table: str, colnames: Option<Vec<str>>, rows: Vec<Vec<Option<Value>>>, or_action: InsertOr, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, mut batches: Vec<RowidBatch>, mut last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let returned: Vec<Vec<Value>> = []
     let ti = table_index(catalog.tables, table)?
     let root = catalog.tables[ti].root
@@ -5159,11 +5159,11 @@ priv fn conjunct_preds_outer(scope: ColumnScope, cond: Where, params: Vec<Value>
     out
 }
 
-priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn run_subquery(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     run_subquery_ctx(e, mut tx, catalog, sub, false, empty_scope(), [], params, last_rowid)?
 }
 
-priv fn run_subquery_ctx(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn run_subquery_ctx(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub: Stmt, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match sub {
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } =>
             exec_select_ctx(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, has_outer, outer_scope, outer_row, params, last_rowid)?,
@@ -5173,7 +5173,7 @@ priv fn run_subquery_ctx(e: view Engine, mut tx: WriteTx, catalog: Catalog, sub:
     }
 }
 
-priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, expr: ScalarExpr, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, expr: ScalarExpr, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let out: Vec<SubEval> = []
     let i: u64 = 0
     while i < expr.nodes.len() {
@@ -5219,7 +5219,7 @@ priv fn prepare_scalar_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, e
     out
 }
 
-priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Where, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Where, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let out: Vec<SubEval> = []
     let i: u64 = 0
     while i < cond.nodes.len() {
@@ -5258,7 +5258,7 @@ priv fn prepare_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, cond: Wh
     out
 }
 
-priv fn prepare_projection_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, projections: Vec<ProjItem>, scope: ColumnScope, row: Vec<Value>, params: Vec<Value>) -> Vec<Vec<SubEval>> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn prepare_projection_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, projections: Vec<ProjItem>, scope: ColumnScope, row: Vec<Value>, params: Vec<Value>) -> Vec<Vec<SubEval>> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let out: Vec<Vec<SubEval>> = []
     let j: u64 = 0
     while j < projections.len() {
@@ -5271,7 +5271,7 @@ priv fn prepare_projection_subs(e: view Engine, mut tx: WriteTx, catalog: Catalo
     out
 }
 
-priv fn prepare_order_key_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, key: OrderKey, scope: ColumnScope, row: Vec<Value>, params: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn prepare_order_key_subs(e: view Engine, mut tx: WriteTx, catalog: Catalog, key: OrderKey, scope: ColumnScope, row: Vec<Value>, params: Vec<Value>) -> Vec<SubEval> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match key {
         .Expr { expr } => prepare_scalar_subs(e, mut tx, catalog, expr, scope, row, params)?,
         _ => [],
@@ -6124,7 +6124,7 @@ priv fn commutative_update_candidate(sets: Vec<Assignment>, cols: Vec<Column>, s
     })
 }
 
-priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_update(e: view Engine, mut tx: WriteTx, table: str, sets: Vec<Assignment>, cond: Where, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let returned: Vec<Vec<Value>> = []
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
@@ -6591,7 +6591,7 @@ priv fn text_key_range(col_idx: u64, preds: Vec<Pred>, pred_idx: Vec<u64>) -> Ke
 }
 
 /// Fetches table rows for the given rowid keys in ascending key order.
-priv fn fetch_rows_by_ids(e: view Engine, mut tx: WriteTx, table_root: u64, mut ids: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn fetch_rows_by_ids(e: view Engine, mut tx: WriteTx, table_root: u64, mut ids: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     ids.sort()
     let out: Vec<LeafEntry> = []
     let i: u64 = 0
@@ -6634,7 +6634,7 @@ priv fn comp_index_null_safe(ci_list: Vec<u64>, cols: Vec<Column>, pk_col: u64, 
     true
 }
 
-priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, preds_in: Vec<Pred>, pred_idx: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti: u64, preds_in: Vec<Pred>, pred_idx: Vec<u64>) -> Vec<LeafEntry> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let table_root = catalog.tables[ti].root
     let pk_col = catalog.tables[ti].pk_col
     let meta_cols = catalog.tables[ti].cols
@@ -6683,7 +6683,7 @@ priv fn candidate_entries(e: view Engine, mut tx: WriteTx, catalog: Catalog, ti:
     btree_collect(e, mut tx, table_root)?
 }
 
-priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_delete(e: view Engine, mut tx: WriteTx, table: str, cond: Where, returning: Option<SelectList>, mut catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let returned: Vec<Vec<Value>> = []
     if where_has_agg(cond) { fail Error.Sql { msg: "aggregate functions are not allowed in WHERE" } }
     let ti = table_index(catalog.tables, table)?
@@ -6823,7 +6823,7 @@ priv fn bulk_build_index_level(e: view Engine, mut tx: WriteTx, entries: Vec<Ind
 /// Compacts every table and secondary index B+tree into sequential page ids
 /// starting at 1, clears the freelist, marks old tail pages dirty for conflict
 /// validation, rewrites the catalog and shrinks the committed page count.
-priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_vacuum(e: view Engine, mut tx: WriteTx) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     // Deferred frees from earlier statements in this transaction must be
     // stamped before the dense rebuild starts reusing page ids.
     btree_flush_free_pending(e, mut tx)?
@@ -7110,7 +7110,7 @@ priv struct LoadedRef {
     data: SourceData
 }
 
-priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: TableRef, params: Vec<Value>, last_rowid: i64) -> LoadedRef needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: TableRef, params: Vec<Value>, last_rowid: i64) -> LoadedRef needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if tr.subs.len() > 0 {
         let res = run_subquery(e, mut tx, catalog, tr.subs[0], params, last_rowid)?
         match res {
@@ -7176,7 +7176,7 @@ priv fn load_table_ref(e: view Engine, mut tx: WriteTx, catalog: Catalog, tr: Ta
     }
 }
 
-priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>, params: Vec<Value>, last_rowid: i64) -> ScopeBuild needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn build_scope(e: view Engine, mut tx: WriteTx, catalog: Catalog, table: TableRef, joins: Vec<JoinClause>, params: Vec<Value>, last_rowid: i64) -> ScopeBuild needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let cols: Vec<Column> = []
     let sources: Vec<JoinSource> = []
     let join_data: Vec<SourceData> = []
@@ -8731,7 +8731,7 @@ priv fn find_out_col(out_names: Vec<str>, name: str) -> Option<u64> {
     .None
 }
 
-priv fn run_compound_arm(e: view Engine, mut tx: WriteTx, catalog: Catalog, arm: Stmt, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn run_compound_arm(e: view Engine, mut tx: WriteTx, catalog: Catalog, arm: Stmt, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match arm {
         .Select { table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset } =>
             exec_select(e, mut tx, table, joins, cols, distinct, cond, group_by, having, order_by, limit, offset, catalog, params, last_rowid)?,
@@ -8741,7 +8741,7 @@ priv fn run_compound_arm(e: view Engine, mut tx: WriteTx, catalog: Catalog, arm:
     }
 }
 
-priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp, all: bool, left: Vec<Stmt>, right: Vec<Stmt>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_setop(e: view Engine, mut tx: WriteTx, catalog: Catalog, op: SetOp, all: bool, left: Vec<Stmt>, right: Vec<Stmt>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if left.len() == 0 || right.len() == 0 { fail Error.Sql { msg: "empty compound SELECT arm" } }
     let lres = run_compound_arm(e, mut tx, catalog, left[0], params, last_rowid)?
     let rres = run_compound_arm(e, mut tx, catalog, right[0], params, last_rowid)?
@@ -9324,7 +9324,7 @@ priv fn explain_stmt(catalog: Catalog, stmt: Stmt, params: Vec<Value>) -> ExecRe
     .Rows { columns: ["id", "parent", "notused", "detail"], rows }
 }
 
-priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     exec_select_ctx(e, mut tx, table, joins, sel, distinct, cond, group_by, having, order_by, limit, offset, catalog, false, empty_scope(), [], params, last_rowid)?
 }
 
@@ -9373,7 +9373,7 @@ priv fn order_terms_match_index(scope: ColumnScope, bs: u64, base_ncols: u64, ci
 
 /// Walks a nested ordered index tree in key order (or reverse) and emits table
 /// rows that pass WHERE, stopping once the LIMIT+OFFSET cap is reached.
-priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64, desc: bool, table_root: u64, outer_row: Vec<Value>, local_start: u64, cond: Where, scope: ColumnScope, col_map: Vec<ResolvedCols>, catalog: Catalog, cap_opt: Option<u64>, mut matched: Vec<Vec<Value>>, params: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn order_scan_index_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64, desc: bool, table_root: u64, outer_row: Vec<Value>, local_start: u64, cond: Where, scope: ColumnScope, col_map: Vec<ResolvedCols>, catalog: Catalog, cap_opt: Option<u64>, mut matched: Vec<Vec<Value>>, params: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match cap_opt {
         .Some(0) => return true,
         _ => {},
@@ -9530,7 +9530,7 @@ priv fn where_has_subquery(cond: Where) -> bool {
     false
 }
 
-priv fn order_join_pk_scan_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64, desc: bool, table_root: u64, base_ncols: u64, right_root: u64, right_ncols: u64, right_lidx: u64, left_join: bool, cond: Where, scope: ColumnScope, col_map: Vec<ResolvedCols>, cap_opt: Option<u64>, mut matched: Vec<Vec<Value>>, params: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn order_join_pk_scan_tree(e: view Engine, mut tx: WriteTx, root: u64, ci_list: Vec<u64>, depth: u64, desc: bool, table_root: u64, base_ncols: u64, right_root: u64, right_ncols: u64, right_lidx: u64, left_join: bool, cond: Where, scope: ColumnScope, col_map: Vec<ResolvedCols>, cap_opt: Option<u64>, mut matched: Vec<Vec<Value>>, params: Vec<Value>) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match cap_opt {
         .Some(0) => return true,
         _ => {},
@@ -9637,7 +9637,7 @@ priv fn fast_resolve_col_opt(cols: Vec<Column>, qual: str, name: str) -> Option<
 /// columns (no expressions/aggregates), no joins/GROUP BY/HAVING/ORDER BY/
 /// LIMIT/DISTINCT/outer scope, and an optional single simple predicate.
 /// Reuses the existing index/range planner plus row decoding.
-priv fn fast_simple_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, params: Vec<Value>) -> Option<ExecResult> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn fast_simple_select(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, params: Vec<Value>) -> Option<ExecResult> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if has_outer || joins.len() > 0 || distinct || group_by.len() > 0 || having.root is .Some(_) || order_by.len() > 0 || limit is .Some(_) || offset is .Some(_) { return .None }
     if table.subs.len() > 0 { return .None }
     let ti_opt = table_index_opt(catalog.tables, table.name)
@@ -9880,7 +9880,7 @@ priv fn fast_agg_accept_row(scope: ColumnScope, projections: Vec<ProjItem>, npro
     }
 }
 
-priv fn fast_agg_scan_leaf_pages(e: view Engine, mut tx: WriteTx, table_root: u64, base_ncols: u64, scope: ColumnScope, projections: Vec<ProjItem>, nproj: u64, gi: u64, fast_pred_opt: Option<FastPred>, cond: Where, col_map: Vec<ResolvedCols>, params: Vec<Value>, keep_mask: Vec<bool>, mut row_buf: Vec<Value>, mut gmap: Map<i64, u64>, mut null_gid: Option<u64>, mut gvals: Vec<Value>, mut states: Vec<FastAggState>) -> bool needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn fast_agg_scan_leaf_pages(e: view Engine, mut tx: WriteTx, table_root: u64, base_ncols: u64, scope: ColumnScope, projections: Vec<ProjItem>, nproj: u64, gi: u64, fast_pred_opt: Option<FastPred>, cond: Where, col_map: Vec<ResolvedCols>, params: Vec<Value>, keep_mask: Vec<bool>, mut row_buf: Vec<Value>, mut gmap: Map<i64, u64>, mut null_gid: Option<u64>, mut gvals: Vec<Value>, mut states: Vec<FastAggState>) -> bool needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     let pages = btree_collect_leaf_pages(e, mut tx, table_root)?
     for pv in pages {
         let count = slice_u16(pv, 2).to_u64()
@@ -9909,7 +9909,7 @@ priv fn fast_agg_scan_leaf_pages(e: view Engine, mut tx: WriteTx, table_root: u6
 /// output-column ORDER BY. Accumulates per-group states directly while
 /// scanning rows instead of materializing every matched row and per-group
 /// index vectors.
-priv fn try_fast_group_aggregate(e: view Engine, mut tx: WriteTx, scope: ColumnScope, base_ti: u64, base_ncols: u64, projections: Vec<ProjItem>, out_names: Vec<str>, group_idx: Vec<u64>, group_by: Vec<ScalarExpr>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, cond: Where, col_map: Vec<ResolvedCols>, catalog: Catalog, params: Vec<Value>) -> Option<ExecResult> needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn try_fast_group_aggregate(e: view Engine, mut tx: WriteTx, scope: ColumnScope, base_ti: u64, base_ncols: u64, projections: Vec<ProjItem>, out_names: Vec<str>, group_idx: Vec<u64>, group_by: Vec<ScalarExpr>, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, cond: Where, col_map: Vec<ResolvedCols>, catalog: Catalog, params: Vec<Value>) -> Option<ExecResult> needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     if group_by.len() != 1 || group_idx.len() != 1 { return .None }
     let gi = group_idx[0]
     if !(scope.cols[gi].kind is .Int) { return .None }
@@ -10086,7 +10086,7 @@ priv fn try_fast_group_aggregate(e: view Engine, mut tx: WriteTx, scope: ColumnS
     .Some(.Rows { columns: out_names.clone(), rows: sliced })
 }
 
-priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys } fails { Error } {
+priv fn exec_select_ctx(e: view Engine, mut tx: WriteTx, table: TableRef, joins: Vec<JoinClause>, sel: SelectList, distinct: bool, cond: Where, group_by: Vec<ScalarExpr>, having: Where, order_by: Vec<OrderTerm>, limit: Option<Value>, offset: Option<Value>, catalog: Catalog, has_outer: bool, outer_scope: ColumnScope, outer_row: Vec<Value>, params: Vec<Value>, last_rowid: i64) -> ExecResult needs { std.sys.Fs, ShmLockSys, std.os.Libc } fails { Error } {
     match fast_simple_select(e, mut tx, table, joins, sel, distinct, cond, group_by, having, order_by, limit, offset, catalog, has_outer, params)? {
         .Some(r) => return r,
         .None => {},

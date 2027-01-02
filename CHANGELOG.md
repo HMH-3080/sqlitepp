@@ -11,6 +11,14 @@ releases.
 
 ### Added
 
+- Pass 24 (Blood 0.0.30 toolchain upgrade): pinned Blood **0.0.30** in
+  `package.blood`/`package.lock` (`verify` tag `v0.0.30`, commit `c28f0905`)
+  and in Linux/Windows/release CI, CONTRIBUTING, the bug template and the site
+  quickstart. Blood 0.0.29 requires `std.os.Libc` in `needs` for
+  `std.os.from_raw`; raw-descriptor helpers and their call chains now declare
+  it, and roots (`main`, C ABI exports, tests) provide it explicitly — no
+  engine, SQL-dialect or on-disk format changes. Generated `include/sqlpp.h`
+  is byte-identical. Verified locally: `blood check`, lint 0, 175/175 tests.
 - Pass 23 (site release page): added `/releases/` using the same ink/red
   editorial language as the landing page — giant `v0.1.0` lockup, Linux/Windows
   core archive and Python wheel download cards, `SHA256SUMS` verification,

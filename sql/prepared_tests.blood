@@ -45,7 +45,7 @@ priv fn pr_err_msg(err: Error) -> str {
 }
 
 test "prepared runtime params: DML, WHERE, scalar, LIMIT/OFFSET, LIKE, EXPLAIN" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-pr3-params")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -146,7 +146,7 @@ test "prepared runtime params: DML, WHERE, scalar, LIMIT/OFFSET, LIKE, EXPLAIN" 
 }
 
 test "prepared runtime params: aggregates, HAVING, GROUP/ORDER, subqueries, CTE, SetOp, UPSERT" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-pr3-complex")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -248,7 +248,7 @@ test "prepared runtime params: aggregates, HAVING, GROUP/ORDER, subqueries, CTE,
 }
 
 test "prepared statements follow DDL and shared-peer schema changes" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-pr3-schema")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
@@ -303,7 +303,7 @@ test "prepared statements follow DDL and shared-peer schema changes" {
 }
 
 test "parsed CHECK cache enforces constraints across DDL and cached catalogs" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ShmLockSys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("sqlpp-pr3-checks")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = std.r#test.TempDir.join(tmp, "main.db")?
